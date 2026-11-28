@@ -1,0 +1,69 @@
+// Copyright (C) 2026 Ilton Salvador
+//
+// This file is part of nestor.
+//
+// nestor is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// nestor is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with nestor.  If not, see <https://www.gnu.org/licenses/>.
+
+//! Persistência local em SQLite, gravação atômica, recuperação, migrações e trava de arquivo.
+
+pub mod lock;
+pub mod sqlite;
+
+pub use lock::{
+    detect_sync_or_network_path, is_likely_synced_or_network_path, DocumentLock, SyncWarningKind,
+};
+pub use sqlite::SqliteStore;
+
+use nestor_core::Document;
+use nestor_view::ViewState;
+use std::path::Path;
+use thiserror::Error;
+
+pub const DOCUMENT_EXTENSION: &str = "eda";
+pub const FORMAT_VERSION: i64 = 1;
+pub const DOCUMENT_MODE_LOCAL: &str = "local";
+/// Número mágico SQLite (`"EDA1"` = 0x45444131).
+pub const SQLITE_APP_ID: i32 = 0x4544_4131;
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("o arquivo já está aberto para escrita por outra instância ({detail})")]
+    LockedByAnotherInstance { detail: String },
+    #[error("este documento foi criado por uma versão mais nova (formato v{0}); atualize o aplicativo para editá-lo")]
+    UnsupportedFutureVersion(i64),
+    #[error("arquivo inválido ou incompatível com o nestor")]
+    InvalidFileFormat,
+    #[error("corrupção detectada no arquivo SQLite: {0}")]
+    CorruptedDocument(String),
+    #[error("erro de entrada/saída: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("erro no banco SQLite: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("erro de serialização: {0}")]
+    Serde(#[from] serde_json::Error),
+}
+
+/// Interface de armazenamento (abstração para preparar futura sincronização na v2).
+pub trait Store {
+    fn load(&self, path: &Path) -> Result<(Document, ViewState), StoreError>;
+    fn save(&self, path: &Path, doc: &Document, view: &ViewState) -> Result<(), StoreError>;
+    fn save_recovery(
+        &self,
+        path: &Path,
+        doc: &Document,
+        view: &ViewState,
+    ) -> Result<(), StoreError>;
+    fn load_recovery(&self, path: &Path) -> Result<Option<(Document, ViewState)>, StoreError>;
+    fn clear_recovery(&self, path: &Path) -> Result<(), StoreError>;
+}

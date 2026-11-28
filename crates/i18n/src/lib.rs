@@ -1,0 +1,711 @@
+// Copyright (C) 2026 Ilton Salvador
+//
+// This file is part of nestor.
+//
+// nestor is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// nestor is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with nestor.  If not, see <https://www.gnu.org/licenses/>.
+
+//! Internacionalização (`pt-BR` e `en`) para o aplicativo `nestor` (Nested Data Editor).
+
+use serde::Deserialize;
+use std::sync::OnceLock;
+
+const PT_BR_JSON: &str = include_str!("../locales/pt-BR.json");
+const EN_JSON: &str = include_str!("../locales/en.json");
+
+static PT_BR_BUNDLE: OnceLock<Translations> = OnceLock::new();
+static EN_BUNDLE: OnceLock<Translations> = OnceLock::new();
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Locale {
+    PtBr,
+    En,
+}
+
+impl Locale {
+    #[must_use]
+    pub const fn all() -> &'static [Self] {
+        &[Self::PtBr, Self::En]
+    }
+
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::PtBr => "pt-BR",
+            Self::En => "en",
+        }
+    }
+
+    #[must_use]
+    pub const fn short_badge(self) -> &'static str {
+        match self {
+            Self::PtBr => "PT-BR",
+            Self::En => "EN",
+        }
+    }
+
+    #[must_use]
+    pub const fn native_name(self) -> &'static str {
+        match self {
+            Self::PtBr => "Português (Brasil)",
+            Self::En => "English",
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::PtBr => Self::En,
+            Self::En => Self::PtBr,
+        }
+    }
+
+    #[must_use]
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        let norm = tag
+            .trim()
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .split('@')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .replace('_', "-");
+        if norm == "pt" || norm.starts_with("pt-") {
+            Some(Self::PtBr)
+        } else if norm == "en" || norm.starts_with("en-") {
+            Some(Self::En)
+        } else {
+            None
+        }
+    }
+
+    /// Detecta idioma por `--lang <tag>` / `--lang=<tag>` nos argumentos ou variáveis de ambiente (`NESTOR_LANG`, `LC_ALL`, `LC_MESSAGES`, `LANG`).
+    #[must_use]
+    pub fn detect(cli_args: &[String]) -> Self {
+        let mut iter = cli_args.iter().skip(1);
+        while let Some(arg) = iter.next() {
+            if let Some(val) = arg.strip_prefix("--lang=") {
+                if let Some(loc) = Self::from_tag(val) {
+                    return loc;
+                }
+            } else if arg == "--lang" {
+                if let Some(val) = iter.next() {
+                    if let Some(loc) = Self::from_tag(val) {
+                        return loc;
+                    }
+                }
+            }
+        }
+        for var in ["NESTOR_LANG", "LC_ALL", "LC_MESSAGES", "LANG"] {
+            if let Ok(val) = std::env::var(var) {
+                if let Some(loc) = Self::from_tag(&val) {
+                    return loc;
+                }
+            }
+        }
+        Self::En
+    }
+
+    #[must_use]
+    pub fn strings(self) -> &'static Translations {
+        match self {
+            Self::PtBr => PT_BR_BUNDLE.get_or_init(|| {
+                Translations::from_json_str(PT_BR_JSON).expect("valid pt-BR locale JSON")
+            }),
+            Self::En => EN_BUNDLE.get_or_init(|| {
+                Translations::from_json_str(EN_JSON).expect("valid en locale JSON")
+            }),
+        }
+    }
+}
+
+#[must_use]
+pub fn fmt1(template: &str, a: impl std::fmt::Display) -> String {
+    template.replace("{0}", &a.to_string())
+}
+
+#[must_use]
+pub fn fmt2(template: &str, a: impl std::fmt::Display, b: impl std::fmt::Display) -> String {
+    template
+        .replace("{0}", &a.to_string())
+        .replace("{1}", &b.to_string())
+}
+
+#[must_use]
+pub fn fmt3(
+    template: &str,
+    a: impl std::fmt::Display,
+    b: impl std::fmt::Display,
+    c: impl std::fmt::Display,
+) -> String {
+    template
+        .replace("{0}", &a.to_string())
+        .replace("{1}", &b.to_string())
+        .replace("{2}", &c.to_string())
+}
+
+#[must_use]
+pub fn fmt4(
+    template: &str,
+    a: impl std::fmt::Display,
+    b: impl std::fmt::Display,
+    c: impl std::fmt::Display,
+    d: impl std::fmt::Display,
+) -> String {
+    template
+        .replace("{0}", &a.to_string())
+        .replace("{1}", &b.to_string())
+        .replace("{2}", &c.to_string())
+        .replace("{3}", &d.to_string())
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Translations {
+    pub app: AppStrings,
+    pub title_bar: TitleBarStrings,
+    pub ribbon: RibbonStrings,
+    pub address_bar: AddressBarStrings,
+    pub grid: GridStrings,
+    pub filter: FilterStrings,
+    pub aggregations: AggregationStrings,
+    pub context_menu: ContextMenuStrings,
+    pub colors: ColorStrings,
+    pub dialogs: DialogStrings,
+    pub status_bar: StatusBarStrings,
+    pub messages: MessageStrings,
+    pub errors: ErrorStrings,
+    pub schema_defaults: SchemaDefaultStrings,
+}
+
+impl Translations {
+    pub fn from_json_str(raw: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(raw)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppStrings {
+    pub name: String,
+    pub description: String,
+    pub untitled: String,
+    pub file_filter_name: String,
+    pub theme_system: String,
+    pub theme_light: String,
+    pub theme_dark: String,
+    pub kind_text: String,
+    pub kind_number: String,
+    pub kind_date: String,
+    pub kind_boolean: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TitleBarStrings {
+    pub save_tooltip: String,
+    pub undo_tooltip: String,
+    pub redo_tooltip: String,
+    pub theme_btn: String,
+    pub theme_tooltip: String,
+    pub lang_tooltip: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RibbonStrings {
+    pub group_file: String,
+    pub new: String,
+    pub new_tip: String,
+    pub open: String,
+    pub open_tip: String,
+    pub save: String,
+    pub save_dirty: String,
+    pub save_tip: String,
+    pub imp_exp: String,
+    pub imp_exp_tip: String,
+    pub group_clipboard: String,
+    pub copy: String,
+    pub copy_tip: String,
+    pub paste: String,
+    pub paste_tip: String,
+    pub group_font: String,
+    pub bold_symbol: String,
+    pub bold_tip: String,
+    pub italic_symbol: String,
+    pub italic_tip: String,
+    pub text_color_apply_tip: String,
+    pub text_color_pick_tip: String,
+    pub fill_color_apply_tip: String,
+    pub fill_color_pick_tip: String,
+    pub clear_format: String,
+    pub clear_format_tip: String,
+    pub group_alignment: String,
+    pub align_left_tip: String,
+    pub align_center_tip: String,
+    pub align_right_tip: String,
+    pub wrap_text: String,
+    pub wrap_text_tip: String,
+    pub group_number: String,
+    pub fmt_date: String,
+    pub fmt_currency: String,
+    pub fmt_decimal: String,
+    pub fmt_integer: String,
+    pub fmt_general: String,
+    pub fmt_tip: String,
+    pub decimal_btn: String,
+    pub decimal_tip: String,
+    pub date_btn: String,
+    pub date_tip: String,
+    pub group_nested: String,
+    pub collapse_all: String,
+    pub collapse_all_tip: String,
+    pub expand_all: String,
+    pub expand_all_tip: String,
+    pub to_level: String,
+    pub more_levels_tip: String,
+    pub group_data_totals: String,
+    pub totals: String,
+    pub totals_tip: String,
+    pub clear_filters: String,
+    pub clear_filters_tip: String,
+    pub more_options_tip: String,
+    pub hint_edit_prefix: String,
+    pub hint_edit_bold1: String,
+    pub hint_edit_mid: String,
+    pub hint_edit_bold2: String,
+    pub hint_edit_suffix: String,
+    pub hint_nav_prefix: String,
+    pub hint_nav_bold1: String,
+    pub hint_nav_mid: String,
+    pub hint_ctx_prefix: String,
+    pub hint_ctx_bold1: String,
+    pub hint_ctx_mid: String,
+    pub imp_open_demo: String,
+    pub imp_json: String,
+    pub imp_csv: String,
+    pub exp_json_all: String,
+    pub exp_json_visible: String,
+    pub exp_csv_block: String,
+    pub save_as: String,
+    pub color_no_fill: String,
+    pub color_auto: String,
+    pub color_theme: String,
+    pub color_standard: String,
+    pub color_more_hex: String,
+    pub color_apply: String,
+    pub num_general: String,
+    pub num_integer: String,
+    pub num_decimal_2: String,
+    pub num_currency: String,
+    pub currency_symbol: String,
+    pub date_pt_br: String,
+    pub date_month_year: String,
+    pub date_iso: String,
+    pub level_up_to: String,
+    pub new_root_record: String,
+    pub totals_of: String,
+    pub totals_select_hint: String,
+    pub totals_include_hidden: String,
+    pub more_unhide_rows: String,
+    pub more_clear_all_filters: String,
+    pub more_include_hidden_totals: String,
+    pub more_language: String,
+    pub more_about: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddressBarStrings {
+    pub no_selection: String,
+    pub selected_count: String,
+    pub col_single: String,
+    pub col_multi: String,
+    pub fallback_column: String,
+    pub fallback_collection: String,
+    pub fallback_block: String,
+    pub add_in: String,
+    pub collapsed_item: String,
+    pub value_label: String,
+    pub input_hint: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GridStrings {
+    pub subtotal_default: String,
+    pub subtotal_named: String,
+    pub subtotal_numbered: String,
+    pub add_child_slot: String,
+    pub fallback_item: String,
+    pub height_badge: String,
+    pub empty_schema_hint: String,
+    pub no_records_yet: String,
+    pub add_first_record: String,
+    pub hover_insert_child_tip: String,
+    pub hover_delete_record_tip: String,
+    pub block_collapsed_badge: String,
+    pub add_column_placeholder: String,
+    pub grand_total_with_hidden: String,
+    pub grand_total_visible: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FilterStrings {
+    pub title_named: String,
+    pub title_default: String,
+    pub sort_az: String,
+    pub sort_za: String,
+    pub clear_column_filter: String,
+    pub condition_label: String,
+    pub none_option: String,
+    pub value_hint: String,
+    pub operators_hint: String,
+    pub search_hint: String,
+    pub select_all: String,
+    pub empty_search_keyword: String,
+    pub empty_item: String,
+    pub show_empty_parents: String,
+    pub cancel: String,
+    pub ok: String,
+    pub op_eq: String,
+    pub op_ne: String,
+    pub op_gt: String,
+    pub op_ge: String,
+    pub op_lt: String,
+    pub op_le: String,
+    pub op_contains: String,
+    pub op_is_empty: String,
+    pub op_not_empty: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AggregationStrings {
+    pub title: String,
+    pub include_hidden: String,
+    pub close: String,
+    pub count: String,
+    pub sum: String,
+    pub avg: String,
+    pub min: String,
+    pub max: String,
+    pub distinct: String,
+    pub short_count: String,
+    pub short_sum: String,
+    pub short_avg: String,
+    pub short_min: String,
+    pub short_max: String,
+    pub short_distinct: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextMenuStrings {
+    pub cut: String,
+    pub copy_tsv: String,
+    pub paste: String,
+    pub clear_content: String,
+    pub clear_cell_format: String,
+    pub format_or_change_type: String,
+    pub record_bar_title: String,
+    pub fallback_record: String,
+    pub insert_above: String,
+    pub insert_below: String,
+    pub insert_at_end: String,
+    pub insert_child: String,
+    pub select_record: String,
+    pub copy_record: String,
+    pub paste_in_record: String,
+    pub row_height: String,
+    pub fit_content: String,
+    pub hide_row: String,
+    pub unhide_rows: String,
+    pub delete_with_children: String,
+    pub delete_record: String,
+    pub delete_shortcut_fmt: String,
+    pub sorted_insert_hint: String,
+    pub select_column: String,
+    pub copy_column: String,
+    pub paste_in_column: String,
+    pub clear_column_format: String,
+    pub rename_column: String,
+    pub change_column_type: String,
+    pub totals_ellipsis: String,
+    pub remove_column_ellipsis: String,
+    pub add_column: String,
+    pub add_child_collection: String,
+    pub default_first_col_name: String,
+    pub rename_block: String,
+    pub expand_block: String,
+    pub collapse_block: String,
+    pub remove_block: String,
+    pub insert_new_root: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColorStrings {
+    pub theme_names: [[String; 10]; 6],
+    pub standard_names: [String; 10],
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DialogStrings {
+    pub add_field_title: String,
+    pub name_label: String,
+    pub type_label: String,
+    pub add_btn: String,
+    pub cancel_btn: String,
+    pub rename_field_title: String,
+    pub save_btn: String,
+    pub change_kind_title: String,
+    pub current_type: String,
+    pub change_kind_warning: String,
+    pub convert_btn: String,
+    pub add_collection_title: String,
+    pub collection_name_label: String,
+    pub first_column_label: String,
+    pub create_btn: String,
+    pub rename_block_title: String,
+    pub delete_field_title: String,
+    pub delete_field_confirm: String,
+    pub remove_btn: String,
+    pub json_preview_title: String,
+    pub file_label: String,
+    pub json_root_count: String,
+    pub json_type_summary: String,
+    pub json_type_conflicts: String,
+    pub json_scalar_arrays: String,
+    pub json_skip_scalar_arrays: String,
+    pub import_btn: String,
+    pub csv_preview_title: String,
+    pub csv_rows_detected: String,
+    pub delimiter_label: String,
+    pub semicolon_label: String,
+    pub comma_label: String,
+    pub csv_columns_label: String,
+    pub csv_export_title: String,
+    pub csv_export_desc: String,
+    pub semicolon_export_label: String,
+    pub comma_export_label: String,
+    pub export_only_visible: String,
+    pub export_btn: String,
+    pub paste_extra_title: String,
+    pub paste_extra_prompt: String,
+    pub paste_extra_yes: String,
+    pub paste_extra_only_existing: String,
+    pub recovery_title: String,
+    pub recovery_prompt: String,
+    pub restore_btn: String,
+    pub discard_recovery_btn: String,
+    pub row_height_title: String,
+    pub height_px_label: String,
+    pub apply_btn: String,
+    pub default_height_btn: String,
+    pub about_title: String,
+    pub about_heading: String,
+    pub about_desc: String,
+    pub about_subtitle: String,
+    pub about_license: String,
+    pub about_repo: String,
+    pub about_libs: String,
+    pub close_btn: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatusBarStrings {
+    pub close: String,
+    pub counts_filtered: String,
+    pub counts_total: String,
+    pub fallback_records_plural: String,
+    pub unhide_btn: String,
+    pub unhide_tip: String,
+    pub local_mode: String,
+    pub unsaved: String,
+    pub saved: String,
+    pub undo_pos: String,
+    pub quick_count_sum: String,
+    pub quick_count: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MessageStrings {
+    pub demo_loaded: String,
+    pub demo_loaded_short: String,
+    pub empty_doc_ready: String,
+    pub new_doc_created: String,
+    pub undone: String,
+    pub redone: String,
+    pub opened_path: String,
+    pub saved_path: String,
+    pub saved_as_path: String,
+    pub invalid_cell_inline: String,
+    pub invalid_cell_bar: String,
+    pub op_edit_cell: String,
+    pub op_edit_cell_bar: String,
+    pub op_new_root: String,
+    pub op_new_child: String,
+    pub op_clear_cell: String,
+    pub op_clear_cells: String,
+    pub op_format_col: String,
+    pub op_format_cell: String,
+    pub op_format_sel: String,
+    pub op_clear_col_fmt: String,
+    pub op_clear_fmt: String,
+    pub copied_tsv: String,
+    pub copy_error: String,
+    pub clipboard_read_error: String,
+    pub op_paste_sel: String,
+    pub op_paste_col: String,
+    pub op_paste_rows: String,
+    pub op_paste_tsv: String,
+    pub json_imported: String,
+    pub json_exported: String,
+    pub csv_imported: String,
+    pub csv_exported: String,
+    pub csv_omitted: String,
+    pub op_insert_root_sorted: String,
+    pub op_insert_root_after: String,
+    pub op_insert_root_before: String,
+    pub op_insert_child_sorted: String,
+    pub op_insert_child_after: String,
+    pub op_insert_child_before: String,
+    pub row_height_adjusted: String,
+    pub row_hidden: String,
+    pub rows_unhidden: String,
+    pub op_delete_record: String,
+    pub op_delete_records: String,
+    pub op_toggle_bool: String,
+    pub op_rename_col: String,
+    pub op_reorder_cols: String,
+    pub op_add_col: String,
+    pub op_change_col_type: String,
+    pub op_add_collection: String,
+    pub op_rename_block: String,
+    pub op_remove_col: String,
+    pub op_remove_collection: String,
+    pub session_recovered: String,
+    pub language_changed: String,
+    pub sync_network: String,
+    pub sync_folder: String,
+    pub sync_remote: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ErrorStrings {
+    pub store_locked: String,
+    pub store_future_version: String,
+    pub store_invalid_format: String,
+    pub store_corrupted: String,
+    pub store_io: String,
+    pub store_sqlite: String,
+    pub store_serde: String,
+    pub ie_size_limit: String,
+    pub ie_json: String,
+    pub ie_unsupported: String,
+    pub ie_csv: String,
+    pub ie_type_not_found: String,
+    pub op_record_not_found: String,
+    pub op_schema: String,
+    pub op_invalid: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SchemaDefaultStrings {
+    pub root_type_name: String,
+    pub fallback_record: String,
+    pub fallback_collection: String,
+    pub fallback_field: String,
+    pub fallback_column_prefix: String,
+    pub imported_title: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_locale_packages_parse_cleanly() {
+        let pt = Locale::PtBr.strings();
+        let en = Locale::En.strings();
+        assert_eq!(pt.app.name, "nestor");
+        assert_eq!(en.app.name, "nestor");
+        assert_eq!(pt.app.description, "Nested Data Editor");
+        assert_eq!(en.app.description, "Nested Data Editor");
+        assert!(!pt.ribbon.group_file.is_empty());
+        assert!(!en.ribbon.group_file.is_empty());
+    }
+
+    #[test]
+    fn placeholders_match_between_pt_br_and_en() {
+        let pt_val: serde_json::Value = serde_json::from_str(PT_BR_JSON).unwrap();
+        let en_val: serde_json::Value = serde_json::from_str(EN_JSON).unwrap();
+
+        fn check_node(path: &str, a: &serde_json::Value, b: &serde_json::Value) {
+            match (a, b) {
+                (serde_json::Value::Object(ma), serde_json::Value::Object(mb)) => {
+                    assert_eq!(ma.len(), mb.len(), "key count mismatch at {path}");
+                    for (k, va) in ma {
+                        let vb = mb
+                            .get(k)
+                            .unwrap_or_else(|| panic!("missing key {path}.{k} in en"));
+                        check_node(&format!("{path}.{k}"), va, vb);
+                    }
+                }
+                (serde_json::Value::Array(aa), serde_json::Value::Array(ab)) => {
+                    assert_eq!(aa.len(), ab.len(), "array len mismatch at {path}");
+                    for (idx, (va, vb)) in aa.iter().zip(ab.iter()).enumerate() {
+                        check_node(&format!("{path}[{idx}]"), va, vb);
+                    }
+                }
+                (serde_json::Value::String(sa), serde_json::Value::String(sb)) => {
+                    for ph in ["{0}", "{1}", "{2}", "{3}"] {
+                        assert_eq!(
+                            sa.contains(ph),
+                            sb.contains(ph),
+                            "placeholder {ph} mismatch at {path}: pt='{sa}' vs en='{sb}'"
+                        );
+                    }
+                }
+                _ => panic!("type mismatch at {path}"),
+            }
+        }
+
+        check_node("root", &pt_val, &en_val);
+    }
+
+    #[test]
+    fn locale_tag_and_cli_detection() {
+        assert_eq!(Locale::from_tag("pt_BR.UTF-8"), Some(Locale::PtBr));
+        assert_eq!(Locale::from_tag("pt-BR"), Some(Locale::PtBr));
+        assert_eq!(Locale::from_tag("pt"), Some(Locale::PtBr));
+        assert_eq!(Locale::from_tag("en_US.UTF-8"), Some(Locale::En));
+        assert_eq!(Locale::from_tag("en"), Some(Locale::En));
+        assert_eq!(Locale::from_tag("fr"), None);
+
+        let args_pt = vec!["nestor".into(), "--lang=pt-BR".into()];
+        assert_eq!(Locale::detect(&args_pt), Locale::PtBr);
+
+        let args_en = vec!["nestor".into(), "--lang".into(), "en".into()];
+        assert_eq!(Locale::detect(&args_en), Locale::En);
+    }
+}

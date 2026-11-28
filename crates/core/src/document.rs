@@ -1,0 +1,392 @@
+// Copyright (C) 2026 Ilton Salvador
+//
+// This file is part of nestor.
+//
+// nestor is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// nestor is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with nestor.  If not, see <https://www.gnu.org/licenses/>.
+
+//! Documento completo em memória indexado por arena (`SlotMap`).
+
+use crate::format_model::Format;
+use crate::ids::{CellAddress, FieldId, RecordId, TypeId};
+use crate::record::{Record, RecordSubtree};
+use crate::schema::Schema;
+use crate::value::Value;
+use slotmap::{new_key_type, SlotMap};
+use std::collections::HashMap;
+
+new_key_type! {
+    pub struct RecordKey;
+}
+
+/// Resultado da remoção de uma subárvore (`parent`, `index`, `subtree`).
+pub type RemovedSubtree = (Option<(RecordId, FieldId)>, usize, RecordSubtree);
+
+#[derive(Clone, Debug)]
+pub struct Document {
+    pub title: String,
+    pub schema: Schema,
+    records: SlotMap<RecordKey, Record>,
+    id_index: HashMap<RecordId, RecordKey>,
+    pub root_records: Vec<RecordId>,
+    pub cell_formats: HashMap<CellAddress, Format>,
+}
+
+impl Document {
+    #[must_use]
+    pub fn new_empty(title: impl Into<String>) -> Self {
+        Self::new_empty_with_root(title, "Registros")
+    }
+
+    #[must_use]
+    pub fn new_empty_with_root(
+        title: impl Into<String>,
+        root_type_name: impl Into<String>,
+    ) -> Self {
+        Self {
+            title: title.into(),
+            schema: Schema::new_empty_with_root_name(root_type_name),
+            records: SlotMap::with_key(),
+            id_index: HashMap::new(),
+            root_records: Vec::new(),
+            cell_formats: HashMap::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn from_parts(title: impl Into<String>, schema: Schema) -> Self {
+        Self {
+            title: title.into(),
+            schema,
+            records: SlotMap::with_key(),
+            id_index: HashMap::new(),
+            root_records: Vec::new(),
+            cell_formats: HashMap::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn record(&self, id: RecordId) -> Option<&Record> {
+        self.id_index.get(&id).and_then(|k| self.records.get(*k))
+    }
+
+    pub fn record_mut(&mut self, id: RecordId) -> Option<&mut Record> {
+        self.id_index
+            .get(&id)
+            .copied()
+            .and_then(|k| self.records.get_mut(k))
+    }
+
+    #[must_use]
+    pub fn total_records(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn iter_records(&self) -> impl Iterator<Item = &Record> {
+        self.records.values()
+    }
+
+    pub fn iter_records_mut(&mut self) -> impl Iterator<Item = &mut Record> {
+        self.records.values_mut()
+    }
+
+    pub(crate) fn insert_raw_record(&mut self, record: Record) {
+        let id = record.id;
+        let key = self.records.insert(record);
+        self.id_index.insert(id, key);
+    }
+
+    pub(crate) fn remove_raw_record(&mut self, id: RecordId) -> Option<Record> {
+        let key = self.id_index.remove(&id)?;
+        self.records.remove(key)
+    }
+
+    /// Captura uma subárvore inteira a partir de `record_id`.
+    #[must_use]
+    pub fn snapshot_subtree(&self, record_id: RecordId) -> Option<RecordSubtree> {
+        let rec = self.record(record_id)?;
+        let mut children = HashMap::new();
+        for (fid, child_ids) in &rec.child_lists {
+            let mut sub_vec = Vec::with_capacity(child_ids.len());
+            for &cid in child_ids {
+                if let Some(sub) = self.snapshot_subtree(cid) {
+                    sub_vec.push(sub);
+                }
+            }
+            if !sub_vec.is_empty() {
+                children.insert(*fid, sub_vec);
+            }
+        }
+        Some(RecordSubtree {
+            id: rec.id,
+            type_id: rec.type_id,
+            scalar_values: rec.scalar_values.clone(),
+            children,
+        })
+    }
+
+    /// Insere uma subárvore completa em um pai ou na raiz.
+    pub fn insert_subtree_at(
+        &mut self,
+        parent: Option<(RecordId, FieldId)>,
+        index: usize,
+        subtree: RecordSubtree,
+    ) {
+        let root_id = subtree.id;
+        self.insert_subtree_nodes(parent, subtree);
+        if let Some((pid, fid)) = parent {
+            if let Some(parent_rec) = self.record_mut(pid) {
+                let list = parent_rec.child_lists.entry(fid).or_default();
+                let pos = index.min(list.len());
+                list.insert(pos, root_id);
+            }
+        } else {
+            let pos = index.min(self.root_records.len());
+            self.root_records.insert(pos, root_id);
+        }
+    }
+
+    fn insert_subtree_nodes(
+        &mut self,
+        parent: Option<(RecordId, FieldId)>,
+        subtree: RecordSubtree,
+    ) {
+        let rec_id = subtree.id;
+        let mut rec = Record::new(rec_id, subtree.type_id, parent);
+        rec.scalar_values = subtree.scalar_values;
+        for (fid, child_subs) in subtree.children {
+            let mut ids = Vec::with_capacity(child_subs.len());
+            for child_sub in child_subs {
+                let cid = child_sub.id;
+                ids.push(cid);
+                self.insert_subtree_nodes(Some((rec_id, fid)), child_sub);
+            }
+            rec.child_lists.insert(fid, ids);
+        }
+        self.insert_raw_record(rec);
+    }
+
+    /// Remove um registro e todos os seus descendentes (e exceções de formato dessas células).
+    pub fn remove_subtree(&mut self, record_id: RecordId) -> Option<RemovedSubtree> {
+        let snap = self.snapshot_subtree(record_id)?;
+        let parent = self.record(record_id).and_then(|r| r.parent);
+        let index = if let Some((pid, fid)) = parent {
+            let pos = self
+                .record(pid)
+                .and_then(|p| p.child_lists.get(&fid))
+                .and_then(|v| v.iter().position(|id| *id == record_id))
+                .unwrap_or(0);
+            if let Some(p) = self.record_mut(pid) {
+                if let Some(v) = p.child_lists.get_mut(&fid) {
+                    v.retain(|id| *id != record_id);
+                }
+            }
+            pos
+        } else {
+            let pos = self
+                .root_records
+                .iter()
+                .position(|id| *id == record_id)
+                .unwrap_or(0);
+            self.root_records.retain(|id| *id != record_id);
+            pos
+        };
+        self.purge_subtree_nodes(&snap);
+        Some((parent, index, snap))
+    }
+
+    fn purge_subtree_nodes(&mut self, snap: &RecordSubtree) {
+        for subs in snap.children.values() {
+            for child in subs {
+                self.purge_subtree_nodes(child);
+            }
+        }
+        self.cell_formats
+            .retain(|addr, _| addr.record_id != snap.id);
+        self.remove_raw_record(snap.id);
+    }
+
+    /// Retorna o valor escalar efetivo de uma célula.
+    #[must_use]
+    pub fn cell_value(&self, addr: CellAddress) -> &Value {
+        static NULL_REF: Value = Value::Null;
+        self.record(addr.record_id)
+            .map(|r| r.get_scalar(addr.field_id))
+            .unwrap_or(&NULL_REF)
+    }
+
+    /// Retorna o registro raiz ancestral de `record_id`.
+    #[must_use]
+    pub fn root_ancestor(&self, mut record_id: RecordId) -> Option<RecordId> {
+        let mut guard = 0;
+        while let Some(rec) = self.record(record_id) {
+            match rec.parent {
+                Some((pid, _)) => record_id = pid,
+                None => return Some(record_id),
+            }
+            guard += 1;
+            if guard > self.total_records() + 1 {
+                break;
+            }
+        }
+        None
+    }
+
+    /// Gera um endereço legível apenas até o registro (ex.: `Pedido 501 › Itens › 2`).
+    #[must_use]
+    pub fn readable_record_address(&self, record_id: RecordId) -> String {
+        self.readable_record_address_with_fallbacks(record_id, "Coleção", "Registro")
+    }
+
+    /// Gera um endereço legível apenas até o registro usando fallbacks localizados.
+    #[must_use]
+    pub fn readable_record_address_with_fallbacks(
+        &self,
+        record_id: RecordId,
+        fallback_collection: &str,
+        fallback_record: &str,
+    ) -> String {
+        let mut segments = Vec::new();
+        let mut cur_id = record_id;
+        let mut guard = 0;
+        while let Some(rec) = self.record(cur_id) {
+            if let Some((pid, fid)) = rec.parent {
+                let col_name = self
+                    .schema
+                    .find_field(fid)
+                    .map(|(_, f)| f.name.clone())
+                    .unwrap_or_else(|| fallback_collection.to_string());
+                let pos = self
+                    .record(pid)
+                    .and_then(|p| p.child_lists.get(&fid))
+                    .and_then(|list| list.iter().position(|id| *id == cur_id))
+                    .map(|i| i + 1)
+                    .unwrap_or(1);
+                segments.push(format!("{col_name} › {pos}"));
+                cur_id = pid;
+            } else {
+                let type_name = self
+                    .schema
+                    .type_def(rec.type_id)
+                    .map(|t| t.name.clone())
+                    .unwrap_or_else(|| fallback_record.to_string());
+                let first_val = self
+                    .schema
+                    .type_def(rec.type_id)
+                    .and_then(|td| td.scalar_fields().next())
+                    .map(|f| rec.get_scalar(f.id).to_raw_string())
+                    .filter(|s| !s.is_empty());
+                let label = match first_val {
+                    Some(v) => format!("{type_name} {v}"),
+                    None => {
+                        let pos = self
+                            .root_records
+                            .iter()
+                            .position(|id| *id == cur_id)
+                            .map(|i| i + 1)
+                            .unwrap_or(1);
+                        format!("{type_name} #{pos}")
+                    }
+                };
+                segments.push(label);
+                break;
+            }
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+        }
+
+        segments.reverse();
+        segments.join(" › ")
+    }
+
+    /// Gera um endereço legível para barra de status / barra de endereço (ex.: `Pedido 501 › Itens › 2 › Qtde`).
+    #[must_use]
+    pub fn readable_address(&self, addr: CellAddress) -> String {
+        self.readable_address_with_fallbacks(addr, "Coleção", "Registro", "Campo")
+    }
+
+    /// Gera um endereço legível para barra de status / barra de endereço usando fallbacks localizados.
+    #[must_use]
+    pub fn readable_address_with_fallbacks(
+        &self,
+        addr: CellAddress,
+        fallback_collection: &str,
+        fallback_record: &str,
+        fallback_field: &str,
+    ) -> String {
+        let field_name = self
+            .schema
+            .find_field(addr.field_id)
+            .map(|(_, f)| f.name.clone())
+            .unwrap_or_else(|| fallback_field.to_string());
+        let rec_path = self.readable_record_address_with_fallbacks(
+            addr.record_id,
+            fallback_collection,
+            fallback_record,
+        );
+        if rec_path.is_empty() {
+            field_name
+        } else {
+            format!("{rec_path} › {field_name}")
+        }
+    }
+
+    /// Conta recursivamente todos os registros descendentes (excluindo o próprio `record_id`).
+    #[must_use]
+    pub fn count_descendants(&self, record_id: RecordId) -> usize {
+        let Some(rec) = self.record(record_id) else {
+            return 0;
+        };
+        let mut count = 0usize;
+        for children in rec.child_lists.values() {
+            for &cid in children {
+                count += 1 + self.count_descendants(cid);
+            }
+        }
+        count
+    }
+
+    /// Retorna `(parent, index)` físico de `record_id` em `root_records` ou na lista filha do pai.
+    #[must_use]
+    pub fn record_position_in_parent(
+        &self,
+        record_id: RecordId,
+    ) -> Option<(Option<(RecordId, FieldId)>, usize)> {
+        let rec = self.record(record_id)?;
+        match rec.parent {
+            Some((pid, fid)) => {
+                let idx = self
+                    .record(pid)?
+                    .children(fid)
+                    .iter()
+                    .position(|id| *id == record_id)?;
+                Some((Some((pid, fid)), idx))
+            }
+            None => {
+                let idx = self.root_records.iter().position(|id| *id == record_id)?;
+                Some((None, idx))
+            }
+        }
+    }
+
+    /// Verifica se existem registros em `type_id` e retorna quantos valores não nulos existem em `field_id`.
+    #[must_use]
+    pub fn count_non_null_in_field(&self, type_id: TypeId, field_id: FieldId) -> usize {
+        self.records
+            .values()
+            .filter(|r| r.type_id == type_id && !r.get_scalar(field_id).is_null())
+            .count()
+    }
+}

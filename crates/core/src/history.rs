@@ -1,0 +1,1190 @@
+// Copyright (C) 2026 Ilton Salvador
+//
+// This file is part of nestor.
+//
+// nestor is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// nestor is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with nestor.  If not, see <https://www.gnu.org/licenses/>.
+
+//! Motor de aplicação de operações e histórico unificado de desfazer/refazer.
+
+use crate::document::Document;
+use crate::format_model::Format;
+use crate::ids::{CellAddress, FieldId, RecordId, TypeId};
+use crate::operation::{ChangeInvalidation, DataOp, FormatOp, Operation, SchemaOp};
+use crate::record::RecordSubtree;
+use crate::schema::{FieldDef, FieldKind, SchemaError, TypeDef};
+use crate::value::Value;
+use std::collections::HashMap;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum OperationError {
+    #[error("registro '{0}' não encontrado")]
+    RecordNotFound(RecordId),
+    #[error("erro de schema: {0}")]
+    Schema(#[from] SchemaError),
+    #[error("operação inválida: {0}")]
+    Invalid(String),
+}
+
+#[derive(Clone, Debug)]
+struct HistoryEntry {
+    label: String,
+    forward: Operation,
+    inverse: InverseAction,
+}
+
+/// Representação interna reversa com snapshot local mínimo (sem copiar o documento inteiro).
+#[derive(Clone, Debug)]
+enum InverseAction {
+    Batch(Vec<InverseAction>),
+    RestoreCellValue {
+        address: CellAddress,
+        old_value: Value,
+    },
+    DeleteInsertedRecord {
+        record_id: RecordId,
+    },
+    ReinsertRemovedSubtree {
+        parent: Option<(RecordId, FieldId)>,
+        index: usize,
+        subtree: RecordSubtree,
+        saved_cell_formats: Vec<(CellAddress, Format)>,
+    },
+    RestoreMovedRecord {
+        record_id: RecordId,
+        old_parent: Option<(RecordId, FieldId)>,
+        old_index: usize,
+    },
+    RestoreRecordOrder {
+        parent: Option<(RecordId, FieldId)>,
+        old_order: Vec<RecordId>,
+    },
+    RemoveAddedField {
+        type_id: TypeId,
+        field_id: FieldId,
+    },
+    RestoreRemovedField {
+        type_id: TypeId,
+        field: FieldDef,
+        index: usize,
+        scalar_values: Vec<(RecordId, Value)>,
+        cell_formats: Vec<(CellAddress, Format)>,
+        child_subtrees: Vec<(RecordId, Vec<RecordSubtree>)>,
+        removed_types: Vec<TypeDef>,
+    },
+    RestoreFieldName {
+        type_id: TypeId,
+        field_id: FieldId,
+        old_name: String,
+    },
+    RestoreFieldKind {
+        type_id: TypeId,
+        field_id: FieldId,
+        old_kind: FieldKind,
+        old_values: Vec<(RecordId, Value)>,
+    },
+    RestoreFieldOrder {
+        type_id: TypeId,
+        old_order: Vec<FieldId>,
+    },
+    RemoveAddedRecordType {
+        parent_type_id: TypeId,
+        collection_field_id: FieldId,
+        type_id: TypeId,
+    },
+    RestoreRecordTypeName {
+        type_id: TypeId,
+        old_name: String,
+    },
+    RestoreRemovedRecordType {
+        parent_type_id: TypeId,
+        collection_field: FieldDef,
+        field_index: usize,
+        removed_types: Vec<TypeDef>,
+        child_subtrees: Vec<(RecordId, Vec<RecordSubtree>)>,
+        cell_formats: Vec<(CellAddress, Format)>,
+    },
+    RestoreColumnFormat {
+        type_id: TypeId,
+        field_id: FieldId,
+        old_format: Format,
+    },
+    RestoreCellFormat {
+        address: CellAddress,
+        old_format: Option<Format>,
+    },
+}
+
+/// Histórico unificado de Desfazer/Refazer para dados, schema e formatação.
+#[derive(Clone, Debug, Default)]
+pub struct UndoHistory {
+    entries: Vec<HistoryEntry>,
+    cursor: usize,
+    saved_cursor: usize,
+}
+
+impl UndoHistory {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn can_undo(&self) -> bool {
+        self.cursor > 0
+    }
+
+    #[must_use]
+    pub fn can_redo(&self) -> bool {
+        self.cursor < self.entries.len()
+    }
+
+    #[must_use]
+    pub fn position(&self) -> (usize, usize) {
+        (self.cursor, self.entries.len())
+    }
+
+    #[must_use]
+    pub fn is_dirty(&self) -> bool {
+        self.cursor != self.saved_cursor
+    }
+
+    pub fn mark_saved(&mut self) {
+        self.saved_cursor = self.cursor;
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.cursor = 0;
+        self.saved_cursor = 0;
+    }
+
+    pub fn next_undo_label(&self) -> Option<&str> {
+        if self.cursor > 0 {
+            Some(self.entries[self.cursor - 1].label.as_str())
+        } else {
+            None
+        }
+    }
+
+    pub fn next_redo_label(&self) -> Option<&str> {
+        self.entries.get(self.cursor).map(|e| e.label.as_str())
+    }
+
+    /// Valida, aplica uma operação ao documento e grava no histórico.
+    pub fn apply(
+        &mut self,
+        doc: &mut Document,
+        op: Operation,
+        label: impl Into<String>,
+    ) -> Result<ChangeInvalidation, OperationError> {
+        let (inverse, inv) = apply_forward(doc, &op)?;
+        if self.cursor < self.entries.len() {
+            self.entries.truncate(self.cursor);
+            if self.saved_cursor > self.cursor {
+                // O ponto salvo foi descartado por um novo ramo de edições.
+                self.saved_cursor = usize::MAX;
+            }
+        }
+        self.entries.push(HistoryEntry {
+            label: label.into(),
+            forward: op,
+            inverse,
+        });
+        self.cursor += 1;
+        Ok(inv)
+    }
+
+    /// Desfaz a última operação aplicada.
+    pub fn undo(
+        &mut self,
+        doc: &mut Document,
+    ) -> Result<Option<ChangeInvalidation>, OperationError> {
+        if self.cursor == 0 {
+            return Ok(None);
+        }
+        let idx = self.cursor - 1;
+        let inv_action = self.entries[idx].inverse.clone();
+        let invalidation = apply_inverse(doc, &inv_action)?;
+        self.cursor -= 1;
+        Ok(Some(invalidation))
+    }
+
+    /// Refaz a próxima operação desfeita.
+    pub fn redo(
+        &mut self,
+        doc: &mut Document,
+    ) -> Result<Option<ChangeInvalidation>, OperationError> {
+        if self.cursor >= self.entries.len() {
+            return Ok(None);
+        }
+        let forward = self.entries[self.cursor].forward.clone();
+        let (new_inv, invalidation) = apply_forward(doc, &forward)?;
+        self.entries[self.cursor].inverse = new_inv;
+        self.cursor += 1;
+        Ok(Some(invalidation))
+    }
+}
+
+fn apply_forward(
+    doc: &mut Document,
+    op: &Operation,
+) -> Result<(InverseAction, ChangeInvalidation), OperationError> {
+    match op {
+        Operation::Batch(ops) => {
+            let mut invs = Vec::with_capacity(ops.len());
+            let mut total_invalidation = ChangeInvalidation::default();
+            for sub in ops {
+                match apply_forward(doc, sub) {
+                    Ok((inv, ci)) => {
+                        invs.push(inv);
+                        total_invalidation.merge(ci);
+                    }
+                    Err(e) => {
+                        // Rollback das sub-operações já aplicadas neste lote.
+                        for applied in invs.into_iter().rev() {
+                            let _ = apply_inverse(doc, &applied);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            Ok((InverseAction::Batch(invs), total_invalidation))
+        }
+        Operation::Data(data_op) => apply_data_forward(doc, data_op),
+        Operation::Schema(schema_op) => apply_schema_forward(doc, schema_op),
+        Operation::Format(fmt_op) => apply_format_forward(doc, fmt_op),
+    }
+}
+
+fn apply_data_forward(
+    doc: &mut Document,
+    op: &DataOp,
+) -> Result<(InverseAction, ChangeInvalidation), OperationError> {
+    match op {
+        DataOp::InsertRecord { record, index } => {
+            if !doc.schema.types.contains_key(&record.type_id) {
+                return Err(OperationError::Schema(SchemaError::TypeNotFound(
+                    record.type_id,
+                )));
+            }
+            let id = record.id;
+            doc.insert_subtree_at(None, *index, record.clone());
+            Ok((
+                InverseAction::DeleteInsertedRecord { record_id: id },
+                ChangeInvalidation {
+                    full_rebuild: true,
+                    ..Default::default()
+                },
+            ))
+        }
+        DataOp::InsertChildRecord {
+            parent_id,
+            collection_field,
+            record,
+            index,
+        } => {
+            if doc.record(*parent_id).is_none() {
+                return Err(OperationError::RecordNotFound(*parent_id));
+            }
+            let id = record.id;
+            doc.insert_subtree_at(
+                Some((*parent_id, *collection_field)),
+                *index,
+                record.clone(),
+            );
+            Ok((
+                InverseAction::DeleteInsertedRecord { record_id: id },
+                ChangeInvalidation {
+                    touched_records: vec![*parent_id, id],
+                    touched_collections: vec![(Some(*parent_id), *collection_field)],
+                    ..Default::default()
+                },
+            ))
+        }
+        DataOp::DeleteRecord { record_id } => {
+            let formats = collect_subtree_formats(doc, *record_id);
+            let (parent, index, subtree) = doc
+                .remove_subtree(*record_id)
+                .ok_or(OperationError::RecordNotFound(*record_id))?;
+            Ok((
+                InverseAction::ReinsertRemovedSubtree {
+                    parent,
+                    index,
+                    subtree,
+                    saved_cell_formats: formats,
+                },
+                ChangeInvalidation {
+                    full_rebuild: parent.is_none(),
+                    touched_records: parent.map(|(p, _)| vec![p]).unwrap_or_default(),
+                    touched_collections: parent
+                        .map(|(p, f)| vec![(Some(p), f)])
+                        .unwrap_or_default(),
+                    ..Default::default()
+                },
+            ))
+        }
+        DataOp::DeleteChildRecord {
+            parent_id,
+            collection_field,
+            record_id,
+        } => {
+            if doc.record(*parent_id).is_none() {
+                return Err(OperationError::RecordNotFound(*parent_id));
+            }
+            let formats = collect_subtree_formats(doc, *record_id);
+            let (parent, index, subtree) = doc
+                .remove_subtree(*record_id)
+                .ok_or(OperationError::RecordNotFound(*record_id))?;
+            Ok((
+                InverseAction::ReinsertRemovedSubtree {
+                    parent,
+                    index,
+                    subtree,
+                    saved_cell_formats: formats,
+                },
+                ChangeInvalidation {
+                    touched_records: vec![*parent_id],
+                    touched_collections: vec![(Some(*parent_id), *collection_field)],
+                    ..Default::default()
+                },
+            ))
+        }
+        DataOp::MoveRecord {
+            record_id,
+            new_parent,
+            new_index,
+        } => {
+            let old_parent = doc
+                .record(*record_id)
+                .ok_or(OperationError::RecordNotFound(*record_id))?
+                .parent;
+            let old_index = detach_record(doc, *record_id, old_parent);
+            attach_record(doc, *record_id, *new_parent, *new_index);
+            Ok((
+                InverseAction::RestoreMovedRecord {
+                    record_id: *record_id,
+                    old_parent,
+                    old_index,
+                },
+                ChangeInvalidation {
+                    full_rebuild: true,
+                    ..Default::default()
+                },
+            ))
+        }
+        DataOp::SetCellValue { address, value } => {
+            let rec = doc
+                .record_mut(address.record_id)
+                .ok_or(OperationError::RecordNotFound(address.record_id))?;
+            let old_value = rec.get_scalar(address.field_id).clone();
+            rec.set_scalar(address.field_id, value.clone());
+            Ok((
+                InverseAction::RestoreCellValue {
+                    address: *address,
+                    old_value,
+                },
+                ChangeInvalidation {
+                    touched_records: vec![address.record_id],
+                    touched_fields: vec![address.field_id],
+                    ..Default::default()
+                },
+            ))
+        }
+        DataOp::ClearCellValue { address } => {
+            let rec = doc
+                .record_mut(address.record_id)
+                .ok_or(OperationError::RecordNotFound(address.record_id))?;
+            let old_value = rec.get_scalar(address.field_id).clone();
+            rec.set_scalar(address.field_id, Value::Null);
+            Ok((
+                InverseAction::RestoreCellValue {
+                    address: *address,
+                    old_value,
+                },
+                ChangeInvalidation {
+                    touched_records: vec![address.record_id],
+                    touched_fields: vec![address.field_id],
+                    ..Default::default()
+                },
+            ))
+        }
+        DataOp::ReorderRecords { parent, new_order } => {
+            let old_order = if let Some((pid, fid)) = parent {
+                let rec = doc
+                    .record_mut(*pid)
+                    .ok_or(OperationError::RecordNotFound(*pid))?;
+                let list = rec.child_lists.entry(*fid).or_default();
+                let old = list.clone();
+                *list = new_order.clone();
+                old
+            } else {
+                let old = doc.root_records.clone();
+                doc.root_records = new_order.clone();
+                old
+            };
+            Ok((
+                InverseAction::RestoreRecordOrder {
+                    parent: *parent,
+                    old_order,
+                },
+                ChangeInvalidation {
+                    full_rebuild: true,
+                    ..Default::default()
+                },
+            ))
+        }
+    }
+}
+
+fn apply_schema_forward(
+    doc: &mut Document,
+    op: &SchemaOp,
+) -> Result<(InverseAction, ChangeInvalidation), OperationError> {
+    match op {
+        SchemaOp::AddField {
+            type_id,
+            field,
+            index,
+        } => {
+            if field.name.trim().is_empty() {
+                return Err(OperationError::Schema(SchemaError::EmptyName));
+            }
+            let fid = field.id;
+            let td = doc
+                .schema
+                .type_def_mut(*type_id)
+                .ok_or(OperationError::Schema(SchemaError::TypeNotFound(*type_id)))?;
+            let pos = (*index).min(td.fields.len());
+            td.fields.insert(pos, field.clone());
+            doc.schema.validate_strict_tree()?;
+            Ok((
+                InverseAction::RemoveAddedField {
+                    type_id: *type_id,
+                    field_id: fid,
+                },
+                ChangeInvalidation::full(),
+            ))
+        }
+        SchemaOp::RemoveField { type_id, field_id } => {
+            let td = doc
+                .schema
+                .type_def(*type_id)
+                .ok_or(OperationError::Schema(SchemaError::TypeNotFound(*type_id)))?;
+            let index =
+                td.fields
+                    .iter()
+                    .position(|f| f.id == *field_id)
+                    .ok_or(OperationError::Schema(SchemaError::FieldNotFound(
+                        *field_id, *type_id,
+                    )))?;
+            let field_def = td.fields[index].clone();
+
+            let mut scalar_values = Vec::new();
+            let mut cell_formats = Vec::new();
+            let mut child_subtrees = Vec::new();
+            let mut removed_types = Vec::new();
+
+            match field_def.kind {
+                FieldKind::Scalar(_) => {
+                    let rec_ids: Vec<RecordId> = doc
+                        .iter_records()
+                        .filter(|r| r.type_id == *type_id)
+                        .map(|r| r.id)
+                        .collect();
+                    for rid in rec_ids {
+                        let addr = CellAddress::new(rid, *field_id);
+                        if let Some(fmt) = doc.cell_formats.remove(&addr) {
+                            cell_formats.push((addr, fmt));
+                        }
+                        if let Some(rec) = doc.record_mut(rid) {
+                            if let Some(val) = rec.scalar_values.remove(field_id) {
+                                scalar_values.push((rid, val));
+                            }
+                        }
+                    }
+                }
+                FieldKind::List { item_type } => {
+                    let parent_ids: Vec<RecordId> = doc
+                        .iter_records()
+                        .filter(|r| r.type_id == *type_id)
+                        .map(|r| r.id)
+                        .collect();
+                    for pid in parent_ids {
+                        let child_ids = doc
+                            .record(pid)
+                            .and_then(|r| r.child_lists.get(field_id))
+                            .cloned()
+                            .unwrap_or_default();
+                        let mut subs = Vec::new();
+                        for cid in child_ids {
+                            cell_formats.extend(collect_subtree_formats(doc, cid));
+                            if let Some((_, _, sub)) = doc.remove_subtree(cid) {
+                                subs.push(sub);
+                            }
+                        }
+                        if let Some(p) = doc.record_mut(pid) {
+                            p.child_lists.remove(field_id);
+                        }
+                        if !subs.is_empty() {
+                            child_subtrees.push((pid, subs));
+                        }
+                    }
+                    for tid in doc.schema.subtree_types(item_type) {
+                        if let Some(t) = doc.schema.types.remove(&tid) {
+                            removed_types.push(t);
+                        }
+                    }
+                }
+            }
+
+            if let Some(td_mut) = doc.schema.type_def_mut(*type_id) {
+                td_mut.fields.remove(index);
+            }
+
+            Ok((
+                InverseAction::RestoreRemovedField {
+                    type_id: *type_id,
+                    field: field_def,
+                    index,
+                    scalar_values,
+                    cell_formats,
+                    child_subtrees,
+                    removed_types,
+                },
+                ChangeInvalidation::full(),
+            ))
+        }
+        SchemaOp::RenameField {
+            type_id,
+            field_id,
+            new_name,
+        } => {
+            if new_name.trim().is_empty() {
+                return Err(OperationError::Schema(SchemaError::EmptyName));
+            }
+            let td = doc
+                .schema
+                .type_def_mut(*type_id)
+                .ok_or(OperationError::Schema(SchemaError::TypeNotFound(*type_id)))?;
+            let f = td.field_mut(*field_id).ok_or(OperationError::Schema(
+                SchemaError::FieldNotFound(*field_id, *type_id),
+            ))?;
+            let old_name = f.name.clone();
+            f.name = new_name.clone();
+            Ok((
+                InverseAction::RestoreFieldName {
+                    type_id: *type_id,
+                    field_id: *field_id,
+                    old_name,
+                },
+                ChangeInvalidation::full(),
+            ))
+        }
+        SchemaOp::ChangeFieldKind {
+            type_id,
+            field_id,
+            new_kind,
+            default_year,
+        } => {
+            let new_scalar = match new_kind {
+                FieldKind::Scalar(k) => *k,
+                FieldKind::List { .. } => {
+                    return Err(OperationError::Schema(SchemaError::IncompatibleFieldKind));
+                }
+            };
+            let td = doc
+                .schema
+                .type_def_mut(*type_id)
+                .ok_or(OperationError::Schema(SchemaError::TypeNotFound(*type_id)))?;
+            let f = td.field_mut(*field_id).ok_or(OperationError::Schema(
+                SchemaError::FieldNotFound(*field_id, *type_id),
+            ))?;
+            if !f.is_scalar() {
+                return Err(OperationError::Schema(SchemaError::IncompatibleFieldKind));
+            }
+            let old_kind = f.kind.clone();
+            f.kind = new_kind.clone();
+
+            let mut old_values = Vec::new();
+            for rec in doc.iter_records_mut() {
+                if rec.type_id == *type_id {
+                    let old_val = rec.get_scalar(*field_id).clone();
+                    if !old_val.is_null() {
+                        let converted = old_val.convert_to(new_scalar, *default_year);
+                        old_values.push((rec.id, old_val));
+                        rec.set_scalar(*field_id, converted);
+                    }
+                }
+            }
+
+            Ok((
+                InverseAction::RestoreFieldKind {
+                    type_id: *type_id,
+                    field_id: *field_id,
+                    old_kind,
+                    old_values,
+                },
+                ChangeInvalidation::full(),
+            ))
+        }
+        SchemaOp::ReorderFields { type_id, new_order } => {
+            let td = doc
+                .schema
+                .type_def_mut(*type_id)
+                .ok_or(OperationError::Schema(SchemaError::TypeNotFound(*type_id)))?;
+            let old_order: Vec<FieldId> = td.fields.iter().map(|f| f.id).collect();
+            let by_id: HashMap<FieldId, FieldDef> =
+                td.fields.drain(..).map(|f| (f.id, f)).collect();
+            let mut reordered = Vec::with_capacity(old_order.len());
+            for fid in new_order {
+                if let Some(f) = by_id.get(fid) {
+                    reordered.push(f.clone());
+                }
+            }
+            // Garante preservação caso falte algum ID na ordem enviada.
+            for fid in &old_order {
+                if !new_order.contains(fid) {
+                    if let Some(f) = by_id.get(fid) {
+                        reordered.push(f.clone());
+                    }
+                }
+            }
+            td.fields = reordered;
+            Ok((
+                InverseAction::RestoreFieldOrder {
+                    type_id: *type_id,
+                    old_order,
+                },
+                ChangeInvalidation::full(),
+            ))
+        }
+        SchemaOp::AddRecordType {
+            parent_type_id,
+            collection_field,
+            new_type,
+            field_index,
+        } => {
+            if new_type.name.trim().is_empty() || collection_field.name.trim().is_empty() {
+                return Err(OperationError::Schema(SchemaError::EmptyName));
+            }
+            if !doc.schema.types.contains_key(parent_type_id) {
+                return Err(OperationError::Schema(SchemaError::TypeNotFound(
+                    *parent_type_id,
+                )));
+            }
+            let new_type_id = new_type.id;
+            let coll_fid = collection_field.id;
+            doc.schema.types.insert(new_type_id, new_type.clone());
+            if let Some(parent_td) = doc.schema.type_def_mut(*parent_type_id) {
+                let pos = (*field_index).min(parent_td.fields.len());
+                parent_td.fields.insert(pos, collection_field.clone());
+            }
+            doc.schema.validate_strict_tree()?;
+            Ok((
+                InverseAction::RemoveAddedRecordType {
+                    parent_type_id: *parent_type_id,
+                    collection_field_id: coll_fid,
+                    type_id: new_type_id,
+                },
+                ChangeInvalidation::full(),
+            ))
+        }
+        SchemaOp::RenameRecordType { type_id, new_name } => {
+            if new_name.trim().is_empty() {
+                return Err(OperationError::Schema(SchemaError::EmptyName));
+            }
+            let td = doc
+                .schema
+                .type_def_mut(*type_id)
+                .ok_or(OperationError::Schema(SchemaError::TypeNotFound(*type_id)))?;
+            let old_name = td.name.clone();
+            td.name = new_name.clone();
+            if let Some((parent_tid, fid)) = doc.schema.parent_of_type(*type_id) {
+                if let Some(pf) = doc
+                    .schema
+                    .type_def_mut(parent_tid)
+                    .and_then(|p| p.field_mut(fid))
+                {
+                    pf.name = new_name.clone();
+                }
+            }
+            Ok((
+                InverseAction::RestoreRecordTypeName {
+                    type_id: *type_id,
+                    old_name,
+                },
+                ChangeInvalidation::full(),
+            ))
+        }
+        SchemaOp::RemoveRecordType { type_id } => {
+            let (parent_tid, coll_fid) = doc
+                .schema
+                .parent_of_type(*type_id)
+                .ok_or(OperationError::Schema(SchemaError::CannotRemoveRootType))?;
+            let field_index = doc
+                .schema
+                .type_def(parent_tid)
+                .and_then(|p| p.fields.iter().position(|f| f.id == coll_fid))
+                .unwrap_or(0);
+            let collection_field = doc
+                .schema
+                .type_def(parent_tid)
+                .and_then(|p| p.fields.get(field_index))
+                .cloned()
+                .ok_or(OperationError::Schema(SchemaError::FieldNotFound(
+                    coll_fid, parent_tid,
+                )))?;
+
+            let mut child_subtrees = Vec::new();
+            let mut cell_formats = Vec::new();
+            let parent_ids: Vec<RecordId> = doc
+                .iter_records()
+                .filter(|r| r.type_id == parent_tid)
+                .map(|r| r.id)
+                .collect();
+            for pid in parent_ids {
+                let cids = doc
+                    .record(pid)
+                    .and_then(|r| r.child_lists.get(&coll_fid))
+                    .cloned()
+                    .unwrap_or_default();
+                let mut subs = Vec::new();
+                for cid in cids {
+                    cell_formats.extend(collect_subtree_formats(doc, cid));
+                    if let Some((_, _, sub)) = doc.remove_subtree(cid) {
+                        subs.push(sub);
+                    }
+                }
+                if let Some(p) = doc.record_mut(pid) {
+                    p.child_lists.remove(&coll_fid);
+                }
+                if !subs.is_empty() {
+                    child_subtrees.push((pid, subs));
+                }
+            }
+
+            let mut removed_types = Vec::new();
+            for tid in doc.schema.subtree_types(*type_id) {
+                if let Some(t) = doc.schema.types.remove(&tid) {
+                    removed_types.push(t);
+                }
+            }
+            if let Some(ptd) = doc.schema.type_def_mut(parent_tid) {
+                ptd.fields.retain(|f| f.id != coll_fid);
+            }
+
+            Ok((
+                InverseAction::RestoreRemovedRecordType {
+                    parent_type_id: parent_tid,
+                    collection_field,
+                    field_index,
+                    removed_types,
+                    child_subtrees,
+                    cell_formats,
+                },
+                ChangeInvalidation::full(),
+            ))
+        }
+    }
+}
+
+fn apply_format_forward(
+    doc: &mut Document,
+    op: &FormatOp,
+) -> Result<(InverseAction, ChangeInvalidation), OperationError> {
+    match op {
+        FormatOp::SetColumnFormat {
+            type_id,
+            field_id,
+            format,
+        } => {
+            let td = doc
+                .schema
+                .type_def_mut(*type_id)
+                .ok_or(OperationError::Schema(SchemaError::TypeNotFound(*type_id)))?;
+            let f = td.field_mut(*field_id).ok_or(OperationError::Schema(
+                SchemaError::FieldNotFound(*field_id, *type_id),
+            ))?;
+            let old_format = f.format.clone();
+            f.format = format.clone();
+            Ok((
+                InverseAction::RestoreColumnFormat {
+                    type_id: *type_id,
+                    field_id: *field_id,
+                    old_format,
+                },
+                ChangeInvalidation {
+                    touched_fields: vec![*field_id],
+                    ..Default::default()
+                },
+            ))
+        }
+        FormatOp::SetCellFormat { address, format } => {
+            if doc.record(address.record_id).is_none() {
+                return Err(OperationError::RecordNotFound(address.record_id));
+            }
+            let old_format = if format.is_empty() {
+                doc.cell_formats.remove(address)
+            } else {
+                doc.cell_formats.insert(*address, format.clone())
+            };
+            Ok((
+                InverseAction::RestoreCellFormat {
+                    address: *address,
+                    old_format,
+                },
+                ChangeInvalidation {
+                    touched_records: vec![address.record_id],
+                    touched_fields: vec![address.field_id],
+                    ..Default::default()
+                },
+            ))
+        }
+        FormatOp::ClearCellFormat { address } => {
+            let old_format = doc.cell_formats.remove(address);
+            Ok((
+                InverseAction::RestoreCellFormat {
+                    address: *address,
+                    old_format,
+                },
+                ChangeInvalidation {
+                    touched_records: vec![address.record_id],
+                    touched_fields: vec![address.field_id],
+                    ..Default::default()
+                },
+            ))
+        }
+    }
+}
+
+fn apply_inverse(
+    doc: &mut Document,
+    action: &InverseAction,
+) -> Result<ChangeInvalidation, OperationError> {
+    match action {
+        InverseAction::Batch(items) => {
+            let mut total = ChangeInvalidation::default();
+            for item in items.iter().rev() {
+                total.merge(apply_inverse(doc, item)?);
+            }
+            Ok(total)
+        }
+        InverseAction::RestoreCellValue { address, old_value } => {
+            let rec = doc
+                .record_mut(address.record_id)
+                .ok_or(OperationError::RecordNotFound(address.record_id))?;
+            rec.set_scalar(address.field_id, old_value.clone());
+            Ok(ChangeInvalidation {
+                touched_records: vec![address.record_id],
+                touched_fields: vec![address.field_id],
+                ..Default::default()
+            })
+        }
+        InverseAction::DeleteInsertedRecord { record_id } => {
+            let parent = doc.record(*record_id).and_then(|r| r.parent);
+            doc.remove_subtree(*record_id);
+            Ok(ChangeInvalidation {
+                full_rebuild: parent.is_none(),
+                touched_records: parent.map(|(p, _)| vec![p]).unwrap_or_default(),
+                touched_collections: parent.map(|(p, f)| vec![(Some(p), f)]).unwrap_or_default(),
+                ..Default::default()
+            })
+        }
+        InverseAction::ReinsertRemovedSubtree {
+            parent,
+            index,
+            subtree,
+            saved_cell_formats,
+        } => {
+            doc.insert_subtree_at(*parent, *index, subtree.clone());
+            for (addr, fmt) in saved_cell_formats {
+                doc.cell_formats.insert(*addr, fmt.clone());
+            }
+            Ok(ChangeInvalidation {
+                full_rebuild: parent.is_none(),
+                touched_records: parent.map(|(p, _)| vec![p]).unwrap_or_default(),
+                touched_collections: parent.map(|(p, f)| vec![(Some(p), f)]).unwrap_or_default(),
+                ..Default::default()
+            })
+        }
+        InverseAction::RestoreMovedRecord {
+            record_id,
+            old_parent,
+            old_index,
+        } => {
+            let cur_parent = doc.record(*record_id).and_then(|r| r.parent);
+            detach_record(doc, *record_id, cur_parent);
+            attach_record(doc, *record_id, *old_parent, *old_index);
+            Ok(ChangeInvalidation {
+                full_rebuild: true,
+                ..Default::default()
+            })
+        }
+        InverseAction::RestoreRecordOrder { parent, old_order } => {
+            if let Some((pid, fid)) = parent {
+                if let Some(p) = doc.record_mut(*pid) {
+                    p.child_lists.insert(*fid, old_order.clone());
+                }
+            } else {
+                doc.root_records = old_order.clone();
+            }
+            Ok(ChangeInvalidation {
+                full_rebuild: true,
+                ..Default::default()
+            })
+        }
+        InverseAction::RemoveAddedField { type_id, field_id } => {
+            if let Some(td) = doc.schema.type_def_mut(*type_id) {
+                td.fields.retain(|f| f.id != *field_id);
+            }
+            Ok(ChangeInvalidation::full())
+        }
+        InverseAction::RestoreRemovedField {
+            type_id,
+            field,
+            index,
+            scalar_values,
+            cell_formats,
+            child_subtrees,
+            removed_types,
+        } => {
+            for t in removed_types {
+                doc.schema.types.insert(t.id, t.clone());
+            }
+            if let Some(td) = doc.schema.type_def_mut(*type_id) {
+                let pos = (*index).min(td.fields.len());
+                td.fields.insert(pos, field.clone());
+            }
+            for (rid, val) in scalar_values {
+                if let Some(rec) = doc.record_mut(*rid) {
+                    rec.set_scalar(field.id, val.clone());
+                }
+            }
+            for (pid, subs) in child_subtrees {
+                for (i, sub) in subs.iter().enumerate() {
+                    doc.insert_subtree_at(Some((*pid, field.id)), i, sub.clone());
+                }
+            }
+            for (addr, fmt) in cell_formats {
+                doc.cell_formats.insert(*addr, fmt.clone());
+            }
+            Ok(ChangeInvalidation::full())
+        }
+        InverseAction::RestoreFieldName {
+            type_id,
+            field_id,
+            old_name,
+        } => {
+            if let Some(f) = doc
+                .schema
+                .type_def_mut(*type_id)
+                .and_then(|td| td.field_mut(*field_id))
+            {
+                f.name = old_name.clone();
+            }
+            Ok(ChangeInvalidation::full())
+        }
+        InverseAction::RestoreFieldKind {
+            type_id,
+            field_id,
+            old_kind,
+            old_values,
+        } => {
+            if let Some(f) = doc
+                .schema
+                .type_def_mut(*type_id)
+                .and_then(|td| td.field_mut(*field_id))
+            {
+                f.kind = old_kind.clone();
+            }
+            for rec in doc.iter_records_mut() {
+                if rec.type_id == *type_id {
+                    rec.scalar_values.remove(field_id);
+                }
+            }
+            for (rid, val) in old_values {
+                if let Some(rec) = doc.record_mut(*rid) {
+                    rec.set_scalar(*field_id, val.clone());
+                }
+            }
+            Ok(ChangeInvalidation::full())
+        }
+        InverseAction::RestoreFieldOrder { type_id, old_order } => {
+            if let Some(td) = doc.schema.type_def_mut(*type_id) {
+                let by_id: HashMap<FieldId, FieldDef> =
+                    td.fields.drain(..).map(|f| (f.id, f)).collect();
+                for fid in old_order {
+                    if let Some(f) = by_id.get(fid) {
+                        td.fields.push(f.clone());
+                    }
+                }
+            }
+            Ok(ChangeInvalidation::full())
+        }
+        InverseAction::RemoveAddedRecordType {
+            parent_type_id,
+            collection_field_id,
+            type_id,
+        } => {
+            if let Some(ptd) = doc.schema.type_def_mut(*parent_type_id) {
+                ptd.fields.retain(|f| f.id != *collection_field_id);
+            }
+            doc.schema.types.remove(type_id);
+            Ok(ChangeInvalidation::full())
+        }
+        InverseAction::RestoreRecordTypeName { type_id, old_name } => {
+            if let Some(td) = doc.schema.type_def_mut(*type_id) {
+                td.name = old_name.clone();
+            }
+            if let Some((parent_tid, fid)) = doc.schema.parent_of_type(*type_id) {
+                if let Some(pf) = doc
+                    .schema
+                    .type_def_mut(parent_tid)
+                    .and_then(|p| p.field_mut(fid))
+                {
+                    pf.name = old_name.clone();
+                }
+            }
+            Ok(ChangeInvalidation::full())
+        }
+        InverseAction::RestoreRemovedRecordType {
+            parent_type_id,
+            collection_field,
+            field_index,
+            removed_types,
+            child_subtrees,
+            cell_formats,
+        } => {
+            for t in removed_types {
+                doc.schema.types.insert(t.id, t.clone());
+            }
+            if let Some(ptd) = doc.schema.type_def_mut(*parent_type_id) {
+                let pos = (*field_index).min(ptd.fields.len());
+                ptd.fields.insert(pos, collection_field.clone());
+            }
+            for (pid, subs) in child_subtrees {
+                for (i, sub) in subs.iter().enumerate() {
+                    doc.insert_subtree_at(Some((*pid, collection_field.id)), i, sub.clone());
+                }
+            }
+            for (addr, fmt) in cell_formats {
+                doc.cell_formats.insert(*addr, fmt.clone());
+            }
+            Ok(ChangeInvalidation::full())
+        }
+        InverseAction::RestoreColumnFormat {
+            type_id,
+            field_id,
+            old_format,
+        } => {
+            if let Some(f) = doc
+                .schema
+                .type_def_mut(*type_id)
+                .and_then(|td| td.field_mut(*field_id))
+            {
+                f.format = old_format.clone();
+            }
+            Ok(ChangeInvalidation {
+                touched_fields: vec![*field_id],
+                ..Default::default()
+            })
+        }
+        InverseAction::RestoreCellFormat {
+            address,
+            old_format,
+        } => {
+            match old_format {
+                Some(fmt) => {
+                    doc.cell_formats.insert(*address, fmt.clone());
+                }
+                None => {
+                    doc.cell_formats.remove(address);
+                }
+            }
+            Ok(ChangeInvalidation {
+                touched_records: vec![address.record_id],
+                touched_fields: vec![address.field_id],
+                ..Default::default()
+            })
+        }
+    }
+}
+
+fn collect_subtree_formats(doc: &Document, record_id: RecordId) -> Vec<(CellAddress, Format)> {
+    let mut out = Vec::new();
+    let mut stack = vec![record_id];
+    while let Some(rid) = stack.pop() {
+        for (addr, fmt) in &doc.cell_formats {
+            if addr.record_id == rid {
+                out.push((*addr, fmt.clone()));
+            }
+        }
+        if let Some(rec) = doc.record(rid) {
+            for children in rec.child_lists.values() {
+                stack.extend(children.iter().copied());
+            }
+        }
+    }
+    out
+}
+
+fn detach_record(
+    doc: &mut Document,
+    record_id: RecordId,
+    old_parent: Option<(RecordId, FieldId)>,
+) -> usize {
+    if let Some((pid, fid)) = old_parent {
+        let idx = doc
+            .record(pid)
+            .and_then(|p| p.child_lists.get(&fid))
+            .and_then(|v| v.iter().position(|id| *id == record_id))
+            .unwrap_or(0);
+        if let Some(p) = doc.record_mut(pid) {
+            if let Some(v) = p.child_lists.get_mut(&fid) {
+                v.retain(|id| *id != record_id);
+            }
+        }
+        idx
+    } else {
+        let idx = doc
+            .root_records
+            .iter()
+            .position(|id| *id == record_id)
+            .unwrap_or(0);
+        doc.root_records.retain(|id| *id != record_id);
+        idx
+    }
+}
+
+fn attach_record(
+    doc: &mut Document,
+    record_id: RecordId,
+    new_parent: Option<(RecordId, FieldId)>,
+    new_index: usize,
+) {
+    if let Some(rec) = doc.record_mut(record_id) {
+        rec.parent = new_parent;
+    }
+    if let Some((pid, fid)) = new_parent {
+        if let Some(p) = doc.record_mut(pid) {
+            let list = p.child_lists.entry(fid).or_default();
+            let pos = new_index.min(list.len());
+            list.insert(pos, record_id);
+        }
+    } else {
+        let pos = new_index.min(doc.root_records.len());
+        doc.root_records.insert(pos, record_id);
+    }
+}

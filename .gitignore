@@ -1,0 +1,41 @@
+# Build artifacts & backups
+/target
+**/*.rs.bk
+
+# Documentation & obsolete directories (excluded from sync)
+/docs/
+/obsoleto/
+
+# Local IDE, editor, and tool directories
+/.idea/
+/.vscode/
+/.licenseheader
+/.claude/
+/.cursor/
+/.gemini/
+/.agent/
+/.agents/
+
+# Local databases & application data files
+*.db
+*.db-journal
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.eda
+*.eda.lock
+*.eda.recovery
+*.eda.tmp
+*.eda.bak
+
+# Secrets, logs, temporary & OS files
+.env
+.env.*
+*.pem
+*.key
+*.log
+*~
+*.swp
+*.swo
+.DS_Store
+Thumbs.db

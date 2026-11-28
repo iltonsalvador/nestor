@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[package]
+name = "nestor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "nestor"
+path = "src/main.rs"
+
+[dependencies]
+nestor-core.workspace = true
+nestor-i18n.workspace = true
+nestor-format.workspace = true
+nestor-view.workspace = true
+nestor-layout.workspace = true
+nestor-store.workspace = true
+nestor-import-export.workspace = true
+
+egui.workspace = true
+eframe.workspace = true
+rfd.workspace = true
+arboard.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

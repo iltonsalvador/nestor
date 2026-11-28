@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/i18n",
+    "crates/store",
+    "crates/layout",
+    "crates/view",
+    "crates/import_export",
+    "crates/format",
+    "crates/app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Nested Data Editor"
+repository = "https://github.com/iltonsalvador/nestor"
+homepage = "https://github.com/iltonsalvador/nestor"
+
+[workspace.dependencies]
+nestor-core = { path = "crates/core" }
+nestor-i18n = { path = "crates/i18n" }
+nestor-store = { path = "crates/store" }
+nestor-layout = { path = "crates/layout" }
+nestor-view = { path = "crates/view" }
+nestor-import-export = { path = "crates/import_export" }
+nestor-format = { path = "crates/format" }
+
+# Third-party dependencies shared across workspace
+egui = "0.31"
+eframe = { version = "0.31", features = ["wgpu"] }
+rusqlite = { version = "0.34", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+uuid = { version = "1.15", features = ["v4", "serde"] }
+slotmap = { version = "1.0", features = ["serde"] }
+smallvec = { version = "1.13", features = ["serde"] }
+rfd = "0.15"
+arboard = "3.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+thiserror = "2.0"
