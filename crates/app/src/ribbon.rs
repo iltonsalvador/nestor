@@ -29,7 +29,9 @@ pub fn draw_title_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
         .inner_margin(egui::Margin::symmetric(10, 4));
 
     frame.show(ui, |ui| {
-        let row_rect = ui.allocate_space(egui::vec2(ui.available_width(), 22.0)).1;
+        let row_h = (pal.fonts.body + 10.0).max(24.0);
+        let btn_h = (pal.fonts.body + 8.0).max(22.0);
+        let row_rect = ui.allocate_space(egui::vec2(ui.available_width(), row_h)).1;
         let mut left_ui = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(row_rect)
@@ -42,12 +44,12 @@ pub fn draw_title_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
             .add(
                 egui::Button::new(
                     egui::RichText::new("💾")
-                        .size(12.0)
+                        .size(pal.fonts.body)
                         .color(egui::Color32::WHITE),
                 )
                 .fill(btn_fill)
                 .stroke(egui::Stroke::NONE)
-                .min_size(egui::vec2(24.0, 20.0)),
+                .min_size(egui::vec2(24.0, btn_h)),
             )
             .on_hover_text(&t.title_bar.save_tooltip)
             .clicked()
@@ -59,12 +61,12 @@ pub fn draw_title_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                 app.history.can_undo(),
                 egui::Button::new(
                     egui::RichText::new("↶")
-                        .size(12.5)
+                        .size(pal.fonts.body)
                         .color(egui::Color32::WHITE),
                 )
                 .fill(btn_fill)
                 .stroke(egui::Stroke::NONE)
-                .min_size(egui::vec2(24.0, 20.0)),
+                .min_size(egui::vec2(24.0, btn_h)),
             )
             .on_hover_text(&t.title_bar.undo_tooltip)
             .clicked()
@@ -76,12 +78,12 @@ pub fn draw_title_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                 app.history.can_redo(),
                 egui::Button::new(
                     egui::RichText::new("↷")
-                        .size(12.5)
+                        .size(pal.fonts.body)
                         .color(egui::Color32::WHITE),
                 )
                 .fill(btn_fill)
                 .stroke(egui::Stroke::NONE)
-                .min_size(egui::vec2(24.0, 20.0)),
+                .min_size(egui::vec2(24.0, btn_h)),
             )
             .on_hover_text(&t.title_bar.redo_tooltip)
             .clicked()
@@ -94,7 +96,7 @@ pub fn draw_title_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
             row_rect.center(),
             egui::Align2::CENTER_CENTER,
             app.window_title_display(),
-            egui::FontId::proportional(12.0),
+            pal.fonts.body_font(),
             egui::Color32::WHITE,
         );
 
@@ -108,12 +110,12 @@ pub fn draw_title_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
             .add(
                 egui::Button::new(
                     egui::RichText::new(&t.title_bar.theme_btn)
-                        .size(11.0)
+                        .size(pal.fonts.small)
                         .color(egui::Color32::WHITE),
                 )
                 .fill(btn_fill)
                 .stroke(egui::Stroke::NONE)
-                .min_size(egui::vec2(56.0, 20.0)),
+                .min_size(egui::vec2(56.0, btn_h)),
             )
             .on_hover_text(fmt1(
                 &t.title_bar.theme_tooltip,
@@ -123,21 +125,29 @@ pub fn draw_title_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
         {
             app.theme_mode = app.theme_mode.next();
         }
-        if right_ui
+        let is_lang_open = app
+            .ribbon_popover
+            .as_ref()
+            .is_some_and(|p| p.kind == RibbonPopoverKind::Language);
+        let lang_fill = if is_lang_open {
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 60)
+        } else {
+            btn_fill
+        };
+        let lang_resp = right_ui
             .add(
                 egui::Button::new(
                     egui::RichText::new(format!("🌐 {}", app.locale.short_badge()))
-                        .size(11.0)
+                        .size(pal.fonts.small)
                         .color(egui::Color32::WHITE),
                 )
-                .fill(btn_fill)
+                .fill(lang_fill)
                 .stroke(egui::Stroke::NONE)
-                .min_size(egui::vec2(58.0, 20.0)),
+                .min_size(egui::vec2(58.0, btn_h)),
             )
-            .on_hover_text(fmt1(&t.title_bar.lang_tooltip, app.locale.native_name()))
-            .clicked()
-        {
-            app.set_locale(app.locale.next());
+            .on_hover_text(fmt1(&t.title_bar.lang_tooltip, app.locale.native_name()));
+        if lang_resp.clicked() {
+            app.open_ribbon_popover(RibbonPopoverKind::Language, lang_resp.rect.left_bottom());
         }
     });
 }
@@ -151,6 +161,7 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
         .stroke(egui::Stroke::new(1.0_f32, pal.ribbon_border));
 
     frame.show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(5.0, 2.0);
 
@@ -258,7 +269,7 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                                     egui::pos2(tr.center().x, tr.top() + 8.0),
                                     egui::Align2::CENTER_CENTER,
                                     "A",
-                                    egui::FontId::proportional(11.5),
+                                    pal.fonts.body_font(),
                                     pal.text_primary,
                                 );
                                 ui.painter().rect_filled(
@@ -276,8 +287,10 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
 
                                 let drop_btn = ui
                                     .add(
-                                        egui::Button::new(egui::RichText::new("▾").size(9.5))
-                                            .min_size(egui::vec2(14.0, 20.0)),
+                                        egui::Button::new(
+                                            egui::RichText::new("▾").size(pal.fonts.small),
+                                        )
+                                        .min_size(egui::vec2(14.0, 20.0)),
                                     )
                                     .on_hover_text(&t.ribbon.text_color_pick_tip);
                                 if drop_btn.clicked() {
@@ -313,8 +326,10 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
 
                                 let drop_btn = ui
                                     .add(
-                                        egui::Button::new(egui::RichText::new("▾").size(9.5))
-                                            .min_size(egui::vec2(14.0, 20.0)),
+                                        egui::Button::new(
+                                            egui::RichText::new("▾").size(pal.fonts.small),
+                                        )
+                                        .min_size(egui::vec2(14.0, 20.0)),
                                     )
                                     .on_hover_text(&t.ribbon.fill_color_pick_tip);
                                 if drop_btn.clicked() {
@@ -328,7 +343,8 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    egui::RichText::new(&t.ribbon.clear_format).size(10.0),
+                                    egui::RichText::new(&t.ribbon.clear_format)
+                                        .size(pal.fonts.small),
                                 )
                                 .min_size(egui::vec2(118.0, 18.0)),
                             )
@@ -377,7 +393,7 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                         if ui
                             .selectable_label(
                                 wrap,
-                                egui::RichText::new(&t.ribbon.wrap_text).size(10.0),
+                                egui::RichText::new(&t.ribbon.wrap_text).size(pal.fonts.small),
                             )
                             .on_hover_text(&t.ribbon.wrap_text_tip)
                             .clicked()
@@ -406,8 +422,10 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                         ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
                         let fmt_btn = ui
                             .add(
-                                egui::Button::new(egui::RichText::new(fmt_label).size(10.5))
-                                    .min_size(egui::vec2(91.0, 20.0)),
+                                egui::Button::new(
+                                    egui::RichText::new(fmt_label).size(pal.fonts.small),
+                                )
+                                .min_size(egui::vec2(91.0, 20.0)),
                             )
                             .on_hover_text(&t.ribbon.fmt_tip);
                         if fmt_btn.clicked() {
@@ -421,7 +439,8 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        egui::RichText::new(&t.ribbon.decimal_btn).size(10.0),
+                                        egui::RichText::new(&t.ribbon.decimal_btn)
+                                            .size(pal.fonts.small),
                                     )
                                     .min_size(egui::vec2(44.0, 18.0)),
                                 )
@@ -433,7 +452,8 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        egui::RichText::new(&t.ribbon.date_btn).size(10.0),
+                                        egui::RichText::new(&t.ribbon.date_btn)
+                                            .size(pal.fonts.small),
                                     )
                                     .min_size(egui::vec2(44.0, 18.0)),
                                 )
@@ -461,7 +481,8 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    egui::RichText::new(&t.ribbon.collapse_all).size(10.5),
+                                    egui::RichText::new(&t.ribbon.collapse_all)
+                                        .size(pal.fonts.small),
                                 )
                                 .min_size(egui::vec2(82.0, 20.0)),
                             )
@@ -475,7 +496,7 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    egui::RichText::new(&t.ribbon.expand_all).size(10.5),
+                                    egui::RichText::new(&t.ribbon.expand_all).size(pal.fonts.small),
                                 )
                                 .min_size(egui::vec2(84.0, 20.0)),
                             )
@@ -491,7 +512,7 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                         ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
                         ui.label(
                             egui::RichText::new(&t.ribbon.to_level)
-                                .size(10.0)
+                                .size(pal.fonts.small)
                                 .color(pal.text_muted),
                         );
                         for lvl in 1..=3 {
@@ -499,15 +520,17 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                             let btn = if active {
                                 egui::Button::new(
                                     egui::RichText::new(format!("{lvl}"))
-                                        .size(10.0)
+                                        .size(pal.fonts.small)
                                         .color(egui::Color32::WHITE)
                                         .strong(),
                                 )
                                 .fill(pal.accent)
                                 .min_size(egui::vec2(22.0, 18.0))
                             } else {
-                                egui::Button::new(egui::RichText::new(format!("{lvl}")).size(10.0))
-                                    .min_size(egui::vec2(22.0, 18.0))
+                                egui::Button::new(
+                                    egui::RichText::new(format!("{lvl}")).size(pal.fonts.small),
+                                )
+                                .min_size(egui::vec2(22.0, 18.0))
                             };
                             if ui.add(btn).clicked() {
                                 app.view.expand_to_level(&app.document.schema, lvl);
@@ -517,7 +540,7 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                         }
                         let extra_btn = ui
                             .add(
-                                egui::Button::new(egui::RichText::new("…").size(10.0))
+                                egui::Button::new(egui::RichText::new("…").size(pal.fonts.small))
                                     .min_size(egui::vec2(22.0, 18.0)),
                             )
                             .on_hover_text(&t.ribbon.more_levels_tip);
@@ -568,8 +591,10 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
 
                     let more_resp = ui
                         .add(
-                            egui::Button::new(egui::RichText::new("⋯").size(14.0).strong())
-                                .min_size(egui::vec2(34.0, 40.0)),
+                            egui::Button::new(
+                                egui::RichText::new("⋯").size(pal.fonts.icon_large).strong(),
+                            )
+                            .min_size(egui::vec2(34.0, 40.0)),
                         )
                         .on_hover_text(&t.ribbon.more_options_tip);
                     if more_resp.clicked() {
@@ -630,26 +655,38 @@ fn hint_line(
 ) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-        ui.label(egui::RichText::new(prefix).size(9.5).color(pal.text_muted));
+        ui.label(
+            egui::RichText::new(prefix)
+                .size(pal.fonts.small)
+                .color(pal.text_muted),
+        );
         ui.label(
             egui::RichText::new(bold1)
-                .size(9.5)
+                .size(pal.fonts.small)
                 .color(pal.text_primary)
                 .strong(),
         );
         if !mid.is_empty() {
-            ui.label(egui::RichText::new(mid).size(9.5).color(pal.text_muted));
+            ui.label(
+                egui::RichText::new(mid)
+                    .size(pal.fonts.small)
+                    .color(pal.text_muted),
+            );
         }
         if !bold2.is_empty() {
             ui.label(
                 egui::RichText::new(bold2)
-                    .size(9.5)
+                    .size(pal.fonts.small)
                     .color(pal.text_primary)
                     .strong(),
             );
         }
         if !suffix.is_empty() {
-            ui.label(egui::RichText::new(suffix).size(9.5).color(pal.text_muted));
+            ui.label(
+                egui::RichText::new(suffix)
+                    .size(pal.fonts.small)
+                    .color(pal.text_muted),
+            );
         }
     });
 }
@@ -658,12 +695,17 @@ fn group_box(ui: &mut egui::Ui, title: &str, pal: &Palette, content: impl FnOnce
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
         ui.horizontal(content);
-        ui.label(egui::RichText::new(title).size(9.5).color(pal.text_muted));
+        ui.label(
+            egui::RichText::new(title)
+                .size(pal.fonts.small)
+                .color(pal.text_muted),
+        );
     });
 }
 
 fn group_sep(ui: &mut egui::Ui, pal: &Palette) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(6.0, 48.0), egui::Sense::hover());
+    let sep_h = (pal.fonts.small * 4.5).max(48.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(6.0, sep_h), egui::Sense::hover());
     ui.painter().line_segment(
         [
             egui::pos2(rect.center().x, rect.top() + 2.0),
@@ -678,7 +720,7 @@ fn tall_button<'a>(icon: &str, label: &str, pal: &Palette, highlighted: bool) ->
     if highlighted {
         egui::Button::new(
             egui::RichText::new(text)
-                .size(10.0)
+                .size(pal.fonts.small)
                 .color(pal.text_accent)
                 .strong(),
         )
@@ -686,7 +728,8 @@ fn tall_button<'a>(icon: &str, label: &str, pal: &Palette, highlighted: bool) ->
         .stroke(egui::Stroke::new(1.0_f32, pal.accent))
         .min_size(egui::vec2(40.0, 40.0))
     } else {
-        egui::Button::new(egui::RichText::new(text).size(10.0)).min_size(egui::vec2(40.0, 40.0))
+        egui::Button::new(egui::RichText::new(text).size(pal.fonts.small))
+            .min_size(egui::vec2(40.0, 40.0))
     }
 }
 

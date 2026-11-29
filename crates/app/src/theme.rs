@@ -17,6 +17,7 @@
 
 //! Paleta de cores inspirada no Excel desktop (modos Claro e Escuro).
 
+use crate::fonts::UiFonts;
 use egui::Color32;
 use nestor_i18n::Translations;
 
@@ -50,6 +51,7 @@ impl ThemeMode {
 #[derive(Copy, Clone, Debug)]
 pub struct Palette {
     pub dark_mode: bool,
+    pub fonts: UiFonts,
     pub accent: Color32,
     pub accent_soft: Color32,
     pub title_bar_bg: Color32,
@@ -81,10 +83,11 @@ pub struct Palette {
 
 impl Palette {
     #[must_use]
-    pub fn from_dark(dark_mode: bool) -> Self {
+    pub fn from_dark_with_fonts(dark_mode: bool, fonts: UiFonts) -> Self {
         if dark_mode {
             Self {
                 dark_mode: true,
+                fonts,
                 accent: Color32::from_rgb(46, 160, 96),
                 accent_soft: Color32::from_rgb(28, 56, 40),
                 title_bar_bg: Color32::from_rgb(24, 82, 51),
@@ -116,6 +119,7 @@ impl Palette {
         } else {
             Self {
                 dark_mode: false,
+                fonts,
                 accent: Color32::from_rgb(33, 115, 70),
                 accent_soft: Color32::from_rgb(230, 242, 235),
                 title_bar_bg: Color32::from_rgb(33, 115, 70),

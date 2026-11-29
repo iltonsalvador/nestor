@@ -17,6 +17,7 @@
 
 //! Estado principal da aplicação e coordenação entre core, view, layout, store e IO.
 
+use crate::fonts::UiFonts;
 use crate::theme::{Palette, ThemeMode};
 use nestor_core::synthetic::{build_demo_document, build_demo_document_en};
 use nestor_core::{
@@ -124,6 +125,7 @@ pub enum RibbonPopoverKind {
     ExtraLevels,
     Totals,
     More,
+    Language,
 }
 
 #[derive(Clone, Debug)]
@@ -230,6 +232,7 @@ pub struct EditorApp {
 
     pub locale: Locale,
     pub theme_mode: ThemeMode,
+    pub fonts: UiFonts,
     pub scroll_x: f32,
     pub scroll_y: f32,
     pub last_viewport_w: f32,
@@ -305,6 +308,7 @@ impl EditorApp {
             sync_warning: None,
             locale,
             theme_mode: ThemeMode::System,
+            fonts: UiFonts::detect_from_environment(),
             scroll_x: 0.0,
             scroll_y: 0.0,
             last_viewport_w: 1100.0,
@@ -480,7 +484,7 @@ impl EditorApp {
             ThemeMode::Light => false,
             ThemeMode::Dark => true,
         };
-        Palette::from_dark(dark)
+        Palette::from_dark_with_fonts(dark, self.fonts)
     }
 
     pub fn select_first_cell(&mut self) {

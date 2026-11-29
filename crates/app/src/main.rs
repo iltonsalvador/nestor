@@ -1,3 +1,4 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 // Copyright (C) 2026 Ilton Salvador
 //
 // This file is part of nestor.
@@ -19,6 +20,7 @@
 
 mod address_bar;
 mod bench;
+mod fonts;
 mod grid_widget;
 mod popovers;
 mod ribbon;
@@ -35,7 +37,18 @@ struct NestorApplication {
 }
 
 impl eframe::App for NestorApplication {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        ctx.input(|i| {
+            if let Some(file) = i.raw.dropped_files.first() {
+                if let Some(path) = &file.path {
+                    self.app.open_path(path.clone());
+                }
+            }
+        });
         let pref = match self.app.theme_mode {
             ThemeMode::System => egui::ThemePreference::System,
             ThemeMode::Light => egui::ThemePreference::Light,
@@ -51,21 +64,23 @@ impl eframe::App for NestorApplication {
         }
 
         egui::TopBottomPanel::top("ribbon_panel")
-            .frame(egui::Frame::NONE)
+            .frame(egui::Frame::new().fill(pal.ribbon_bg))
             .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
                 ribbon::draw_title_bar(ui, &mut self.app, &pal);
                 ribbon::draw_ribbon(ui, &mut self.app, &pal);
                 address_bar::draw_address_bar(ui, &mut self.app, &pal);
             });
 
         egui::TopBottomPanel::bottom("status_panel")
-            .frame(egui::Frame::NONE)
+            .frame(egui::Frame::new().fill(pal.ribbon_bg))
             .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
                 status_bar::draw_status_bar(ui, &mut self.app, &pal);
             });
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE)
+            .frame(egui::Frame::new().fill(pal.band_even))
             .show(ctx, |ui| {
                 grid_widget::draw_grid(ui, &mut self.app, &pal);
             });
@@ -108,6 +123,11 @@ fn main() -> eframe::Result<()> {
     }
     let start_with_demo = args.iter().any(|a| a == "--demo");
     let locale = Locale::detect(&args);
+    let initial_file = args
+        .iter()
+        .skip(1)
+        .find(|a| !a.starts_with('-'))
+        .map(std::path::PathBuf::from);
 
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
@@ -122,10 +142,13 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "nestor",
         options,
-        Box::new(move |_cc| {
-            Ok(Box::new(NestorApplication {
-                app: EditorApp::new(start_with_demo, locale),
-            }))
+        Box::new(move |cc| {
+            let mut app = EditorApp::new(start_with_demo, locale);
+            app.fonts.apply_to_context(&cc.egui_ctx);
+            if let Some(path) = initial_file {
+                app.open_path(path);
+            }
+            Ok(Box::new(NestorApplication { app }))
         }),
     )
 }

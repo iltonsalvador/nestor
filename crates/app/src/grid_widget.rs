@@ -35,7 +35,6 @@ use nestor_layout::{
 use nestor_view::{Selection, SortDirection};
 
 const HEADER_LINE_H: f32 = 26.0;
-const HEADER_TOTAL_H: f32 = HEADER_LINE_H * 2.0;
 const ROW_MARGIN_W: f32 = 36.0;
 const SCROLLBAR_W: f32 = 14.0;
 const FOOTER_H: f32 = 28.0;
@@ -46,11 +45,15 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
         return;
     }
 
+    let header_line_h = (pal.fonts.body + 14.0).max(HEADER_LINE_H);
+    let header_total_h = header_line_h * 2.0;
+    let footer_h_val = (pal.fonts.body + 16.0).max(FOOTER_H);
+
     let has_grand_totals = !app.view_cache.grand_totals.is_empty();
-    let footer_h = if has_grand_totals { FOOTER_H } else { 0.0 };
+    let footer_h = if has_grand_totals { footer_h_val } else { 0.0 };
 
     let body_w = (total_rect.width() - ROW_MARGIN_W - SCROLLBAR_W).max(40.0);
-    let body_h = (total_rect.height() - HEADER_TOTAL_H - footer_h - SCROLLBAR_W).max(40.0);
+    let body_h = (total_rect.height() - header_total_h - footer_h - SCROLLBAR_W).max(40.0);
     app.last_viewport_w = body_w;
     app.last_viewport_h = body_h;
 
@@ -74,17 +77,17 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
 
     let header_rect = egui::Rect::from_min_size(
         total_rect.min,
-        egui::vec2(total_rect.width() - SCROLLBAR_W, HEADER_TOTAL_H),
+        egui::vec2(total_rect.width() - SCROLLBAR_W, header_total_h),
     );
     let body_rect = egui::Rect::from_min_size(
         egui::pos2(
             total_rect.left() + ROW_MARGIN_W,
-            total_rect.top() + HEADER_TOTAL_H,
+            total_rect.top() + header_total_h,
         ),
         egui::vec2(body_w, body_h),
     );
     let margin_rect = egui::Rect::from_min_size(
-        egui::pos2(total_rect.left(), total_rect.top() + HEADER_TOTAL_H),
+        egui::pos2(total_rect.left(), total_rect.top() + header_total_h),
         egui::vec2(ROW_MARGIN_W, body_h),
     );
 
@@ -92,7 +95,13 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
     let grid_resp = ui.allocate_rect(total_rect, egui::Sense::click_and_drag());
     let painter = ui.painter();
 
-    // Fundo do corpo
+    // Fundos base da área da grade (cantos, margem esquerda e corpo)
+    painter.rect_filled(total_rect, egui::CornerRadius::ZERO, pal.ribbon_bg);
+    painter.rect_filled(margin_rect, egui::CornerRadius::ZERO, pal.margin_bg);
+    painter.line_segment(
+        [margin_rect.right_top(), margin_rect.right_bottom()],
+        egui::Stroke::new(1.0_f32, pal.grid_line),
+    );
     painter.rect_filled(body_rect, egui::CornerRadius::ZERO, pal.band_even);
 
     // 1. Desenhar faixas visíveis e células (com clip no body_rect)
@@ -159,7 +168,7 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
             egui::pos2(m_rect.center().x, sticky_m_y),
             egui::Align2::CENTER_TOP,
             format!("{}", band.band_index + 1),
-            egui::FontId::proportional(11.0),
+            pal.fonts.small_font(),
             if root_highlighted {
                 pal.text_accent
             } else {
@@ -183,7 +192,7 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                 egui::pos2(body_rect.left() + 8.0, sy_screen + 5.0),
                 egui::Align2::LEFT_TOP,
                 sub_label,
-                egui::FontId::proportional(11.0),
+                pal.fonts.small_font(),
                 pal.text_accent,
             );
             for col in visible_leaves_slice(app, &plan) {
@@ -220,7 +229,7 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                                 egui::pos2(cx + col.width - 6.0, sy_screen + 5.0),
                                 egui::Align2::RIGHT_TOP,
                                 txt.join(" | "),
-                                egui::FontId::proportional(11.0),
+                                pal.fonts.small_font(),
                                 pal.text_accent,
                             );
                         }
@@ -309,12 +318,13 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                     pal.text_primary
                 };
                 let font = if resolved.monospace {
-                    egui::FontId::monospace(12.0)
+                    pal.fonts.mono_font()
                 } else {
-                    egui::FontId::proportional(12.5)
+                    pal.fonts.body_font()
                 };
+                let text_top_pad = ((ROW_HEIGHT as f32 - pal.fonts.body) * 0.4).max(2.0);
                 let sticky_screen_y =
-                    body_rect.top() + (cell.sticky_text_y as f32 - app.scroll_y) + 5.0;
+                    body_rect.top() + (cell.sticky_text_y as f32 - app.scroll_y) + text_top_pad;
                 let (pos, align) = match resolved.alignment {
                     Alignment::Left => (
                         egui::pos2(cell_rect.left() + 6.0, sticky_screen_y),
@@ -449,7 +459,7 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
             egui::pos2(slot_rect.left() + 8.0, slot_rect.center().y),
             egui::Align2::LEFT_CENTER,
             fmt1(&t.grid.add_child_slot, col_name),
-            egui::FontId::proportional(10.5),
+            pal.fonts.small_font(),
             if is_focused {
                 pal.text_accent
             } else {
@@ -482,7 +492,7 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
             pill.center(),
             egui::Align2::CENTER_CENTER,
             format!("{}", badge.count),
-            egui::FontId::proportional(10.5),
+            pal.fonts.small_font(),
             pal.text_primary,
         );
     }
@@ -574,7 +584,7 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                 badge_rect.center(),
                 egui::Align2::CENTER_CENTER,
                 fmt1(&app.t().grid.height_badge, rs.current_height),
-                egui::FontId::proportional(10.0),
+                pal.fonts.small_font(),
                 egui::Color32::WHITE,
             );
         }
@@ -591,7 +601,7 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
             egui::pos2(body_rect.left() + 14.0, body_rect.top() + 18.0),
             egui::Align2::LEFT_TOP,
             &app.t().grid.empty_schema_hint,
-            egui::FontId::proportional(12.5),
+            pal.fonts.body_font(),
             pal.text_muted,
         );
     } else if app.document.root_records.is_empty()
@@ -606,7 +616,7 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new(&t.grid.no_records_yet)
-                            .size(12.0)
+                            .size(pal.fonts.body)
                             .color(pal.text_muted),
                     );
                     if ui.button(&t.grid.add_first_record).clicked() {
@@ -669,7 +679,7 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                                 .add(
                                     egui::Button::new(
                                         egui::RichText::new(plus_lbl)
-                                            .size(9.5)
+                                            .size(pal.fonts.small)
                                             .color(pal.text_accent),
                                     )
                                     .fill(pal.accent_soft)
@@ -695,7 +705,9 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    egui::RichText::new("×").size(10.0).color(pal.invalid_fg),
+                                    egui::RichText::new("×")
+                                        .size(pal.fonts.small)
+                                        .color(pal.invalid_fg),
                                 )
                                 .fill(pal.invalid_bg)
                                 .min_size(egui::vec2(16.0, 16.0)),
@@ -726,6 +738,7 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
         pal,
         header_rect,
         body_rect,
+        header_line_h,
         &plan,
         overlay_open,
         grid_layer_id,
@@ -735,7 +748,7 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
     if has_grand_totals {
         let footer_rect = egui::Rect::from_min_size(
             egui::pos2(total_rect.left(), body_rect.bottom()),
-            egui::vec2(total_rect.width() - SCROLLBAR_W, FOOTER_H),
+            egui::vec2(total_rect.width() - SCROLLBAR_W, footer_h_val),
         );
         draw_grand_total_footer(ui.painter(), app, pal, footer_rect, body_rect, &plan);
     }
@@ -810,14 +823,21 @@ fn draw_header(
     pal: &Palette,
     header_rect: egui::Rect,
     body_rect: egui::Rect,
+    header_line_h: f32,
     plan: &ViewportPlan,
     overlay_open: bool,
     grid_layer_id: egui::LayerId,
 ) -> Option<(FieldId, bool)> {
+    let header_total_h = header_line_h * 2.0;
     let mut pending_toggle_collapse: Option<(FieldId, bool)> = None;
     let painter = ui.painter();
+    painter.rect_filled(header_rect, egui::CornerRadius::ZERO, pal.header_bg);
+    painter.line_segment(
+        [header_rect.left_bottom(), header_rect.right_bottom()],
+        egui::Stroke::new(1.0_f32, pal.grid_line),
+    );
     let corner_rect =
-        egui::Rect::from_min_size(header_rect.min, egui::vec2(ROW_MARGIN_W, HEADER_TOTAL_H));
+        egui::Rect::from_min_size(header_rect.min, egui::vec2(ROW_MARGIN_W, header_total_h));
     painter.rect(
         corner_rect,
         egui::CornerRadius::ZERO,
@@ -829,7 +849,7 @@ fn draw_header(
         corner_rect.center(),
         egui::Align2::CENTER_CENTER,
         "#",
-        egui::FontId::proportional(11.5),
+        pal.fonts.small_font(),
         pal.text_muted,
     );
     if !overlay_open && ui.input(|i| i.pointer.primary_clicked()) {
@@ -850,9 +870,9 @@ fn draw_header(
     for block in &blocks {
         let bx = body_rect.left() + block.x - app.scroll_x;
         let h = if block.collapsed {
-            HEADER_TOTAL_H
+            header_total_h
         } else {
-            HEADER_LINE_H
+            header_line_h
         };
         let b_rect = egui::Rect::from_min_size(
             egui::pos2(bx, header_rect.top()),
@@ -880,14 +900,14 @@ fn draw_header(
                 egui::pos2(b_rect.center().x, b_rect.center().y - 8.0),
                 egui::Align2::CENTER_CENTER,
                 format!("{arrow}{}", block.title),
-                egui::FontId::proportional(11.0),
+                pal.fonts.small_font(),
                 fg,
             );
             title_clip.text(
                 egui::pos2(b_rect.center().x, b_rect.center().y + 7.0),
                 egui::Align2::CENTER_CENTER,
                 &app.t().grid.block_collapsed_badge,
-                egui::FontId::proportional(9.5),
+                pal.fonts.small_font(),
                 pal.text_muted,
             );
         } else {
@@ -895,7 +915,7 @@ fn draw_header(
                 egui::pos2(b_rect.left() + 6.0, b_rect.center().y),
                 egui::Align2::LEFT_CENTER,
                 format!("{arrow}{}", block.title),
-                egui::FontId::proportional(11.5),
+                pal.fonts.body_font(),
                 fg,
             );
         }
@@ -903,8 +923,8 @@ fn draw_header(
         // Canto superior da barra do registro na linha 2 do cabeçalho (seleciona tudo no bloco)
         if block.has_record_bar {
             let corner_bar_rect = egui::Rect::from_min_size(
-                egui::pos2(bx, header_rect.top() + HEADER_LINE_H),
-                egui::vec2(RECORD_BAR_WIDTH, HEADER_LINE_H),
+                egui::pos2(bx, header_rect.top() + header_line_h),
+                egui::vec2(RECORD_BAR_WIDTH, header_line_h),
             );
             if corner_bar_rect.right() >= body_rect.left()
                 && corner_bar_rect.left() <= header_rect.right()
@@ -971,7 +991,7 @@ fn draw_header(
                 plus_rect.center(),
                 egui::Align2::CENTER_CENTER,
                 "+",
-                egui::FontId::proportional(12.0),
+                pal.fonts.body_font(),
                 fg,
             );
             cols_header_clip.rect(
@@ -985,7 +1005,7 @@ fn draw_header(
                 menu_rect.center(),
                 egui::Align2::CENTER_CENTER,
                 "⋯",
-                egui::FontId::proportional(11.0),
+                pal.fonts.small_font(),
                 fg,
             );
         }
@@ -1037,8 +1057,8 @@ fn draw_header(
     for col in &leaves {
         let cx = body_rect.left() + col.x - app.scroll_x;
         let c_rect = egui::Rect::from_min_size(
-            egui::pos2(cx, header_rect.top() + HEADER_LINE_H),
-            egui::vec2(col.width, HEADER_LINE_H),
+            egui::pos2(cx, header_rect.top() + header_line_h),
+            egui::vec2(col.width, header_line_h),
         );
 
         match &col.kind {
@@ -1055,7 +1075,7 @@ fn draw_header(
                     egui::pos2(c_rect.left() + 8.0, c_rect.center().y),
                     egui::Align2::LEFT_CENTER,
                     &app.t().grid.add_column_placeholder,
-                    egui::FontId::proportional(11.0),
+                    pal.fonts.small_font(),
                     pal.text_muted,
                 );
                 if !overlay_open && ui.input(|i| i.pointer.primary_clicked()) {
@@ -1174,7 +1194,7 @@ fn draw_header(
                         egui::pos2(c_rect.left() + 6.0, c_rect.center().y),
                         egui::Align2::LEFT_CENTER,
                         field_name,
-                        egui::FontId::proportional(11.5),
+                        pal.fonts.body_font(),
                         if has_filter || sort_dir.is_some() {
                             pal.text_accent
                         } else {
@@ -1194,14 +1214,14 @@ fn draw_header(
                 );
                 let resize_rect = egui::Rect::from_min_size(
                     egui::pos2(c_rect.right() - 4.0, c_rect.top()),
-                    egui::vec2(8.0, HEADER_LINE_H),
+                    egui::vec2(8.0, header_line_h),
                 );
 
                 cols_header_clip.text(
                     sig_rect.center(),
                     egui::Align2::CENTER_CENTER,
                     "Σ",
-                    egui::FontId::proportional(11.0),
+                    pal.fonts.small_font(),
                     if has_agg { pal.accent } else { pal.text_muted },
                 );
 
@@ -1231,7 +1251,7 @@ fn draw_header(
                     flt_rect.center(),
                     egui::Align2::CENTER_CENTER,
                     flt_symbol,
-                    egui::FontId::proportional(9.5),
+                    pal.fonts.small_font(),
                     flt_fg,
                 );
 
@@ -1450,7 +1470,7 @@ fn draw_grand_total_footer(
         ),
         egui::Align2::LEFT_CENTER,
         grand_lbl,
-        egui::FontId::proportional(11.5),
+        pal.fonts.small_font(),
         pal.text_accent,
     );
 
@@ -1488,7 +1508,7 @@ fn draw_grand_total_footer(
                         egui::pos2(cx + col.width - 6.0, footer_rect.center().y),
                         egui::Align2::RIGHT_CENTER,
                         txt.join(" | "),
-                        egui::FontId::proportional(11.5),
+                        pal.fonts.small_font(),
                         pal.text_accent,
                     );
                 }
@@ -1533,6 +1553,20 @@ fn draw_scrollbars(
             app.scroll_y = (app.scroll_y + (delta / travel) * max_y).clamp(0.0, max_y);
         }
     }
+
+    let bl_corner = egui::Rect::from_min_size(
+        egui::pos2(total_rect.left(), body_rect.bottom() + footer_h),
+        egui::vec2(ROW_MARGIN_W, SCROLLBAR_W),
+    );
+    painter.rect_filled(bl_corner, egui::CornerRadius::ZERO, pal.margin_bg);
+    painter.line_segment(
+        [bl_corner.left_top(), bl_corner.right_top()],
+        egui::Stroke::new(1.0_f32, pal.grid_line),
+    );
+    painter.line_segment(
+        [bl_corner.right_top(), bl_corner.right_bottom()],
+        egui::Stroke::new(1.0_f32, pal.grid_line),
+    );
 
     let h_track = egui::Rect::from_min_size(
         egui::pos2(body_rect.left(), body_rect.bottom() + footer_h),

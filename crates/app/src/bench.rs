@@ -162,6 +162,7 @@ pub fn run_benchmarks() {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn read_rss_kb() -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     for line in status.lines() {
@@ -170,5 +171,34 @@ fn read_rss_kb() -> Option<u64> {
             return num.parse().ok();
         }
     }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn read_rss_kb() -> Option<u64> {
+    use std::mem::MaybeUninit;
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    unsafe {
+        let mut pmc: MaybeUninit<PROCESS_MEMORY_COUNTERS> = MaybeUninit::uninit();
+        let handle = GetCurrentProcess();
+        if K32GetProcessMemoryInfo(
+            handle,
+            pmc.as_mut_ptr(),
+            std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ) != 0
+        {
+            let pmc = pmc.assume_init();
+            return Some((pmc.WorkingSetSize / 1024) as u64);
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn read_rss_kb() -> Option<u64> {
     None
 }

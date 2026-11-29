@@ -138,7 +138,7 @@ fn draw_filter_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) 
                             ui.add_space(4.0);
                             ui.label(
                                 egui::RichText::new(&t.filter.operators_hint)
-                                    .size(9.5)
+                                    .size(pal.fonts.small)
                                     .color(pal.text_muted),
                             );
                         });
@@ -198,7 +198,7 @@ fn draw_filter_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) 
                                                 |ui| {
                                                     ui.label(
                                                         egui::RichText::new(format!("({count})"))
-                                                            .size(10.0)
+                                                            .size(pal.fonts.small)
                                                             .color(pal.text_muted),
                                                     );
                                                 },
@@ -229,7 +229,7 @@ fn draw_filter_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) 
                                                             "({})",
                                                             st.empty_count
                                                         ))
-                                                        .size(10.0)
+                                                        .size(pal.fonts.small)
                                                         .color(pal.text_muted),
                                                     );
                                                 },
@@ -517,7 +517,7 @@ fn draw_context_menu(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
                                     &t.context_menu.record_bar_title,
                                     block_name,
                                 ))
-                                .size(10.0)
+                                .size(pal.fonts.small)
                                 .color(pal.text_muted)
                                 .strong(),
                             );
@@ -662,7 +662,7 @@ fn draw_context_menu(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
                             if is_sorted {
                                 ui.label(
                                     egui::RichText::new(&t.context_menu.sorted_insert_hint)
-                                        .size(9.5)
+                                        .size(pal.fonts.small)
                                         .color(pal.text_muted),
                                 );
                             }
@@ -941,6 +941,7 @@ fn draw_ribbon_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) 
         RibbonPopoverKind::ExtraLevels => (185.0, 145.0),
         RibbonPopoverKind::Totals => (230.0, 255.0),
         RibbonPopoverKind::More => (225.0, 220.0),
+        RibbonPopoverKind::Language => (200.0, 95.0),
     };
     let anchor = clamp_popup_pos(ctx, st.anchor_pos, est_w, est_h);
 
@@ -1025,7 +1026,7 @@ fn draw_ribbon_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) 
                         ui.add_space(4.0);
                         ui.label(
                             egui::RichText::new(&t.ribbon.color_theme)
-                                .size(10.5)
+                                .size(pal.fonts.small)
                                 .color(pal.text_muted)
                                 .strong(),
                         );
@@ -1056,7 +1057,7 @@ fn draw_ribbon_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) 
                         ui.add_space(4.0);
                         ui.label(
                             egui::RichText::new(&t.ribbon.color_standard)
-                                .size(10.5)
+                                .size(pal.fonts.small)
                                 .color(pal.text_muted)
                                 .strong(),
                         );
@@ -1262,7 +1263,7 @@ fn draw_ribbon_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) 
                                 &t.ribbon.more_language,
                                 app.locale.native_name(),
                             ))
-                            .size(10.5)
+                            .size(pal.fonts.small)
                             .color(pal.text_muted),
                         );
                         ui.horizontal(|ui| {
@@ -1280,6 +1281,19 @@ fn draw_ribbon_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) 
                         if ui.button(&t.ribbon.more_about).clicked() {
                             app.dialog = Some(ActiveDialog::About);
                             keep_open = false;
+                        }
+                    }
+                    RibbonPopoverKind::Language => {
+                        ui.set_min_width(180.0);
+                        for &loc in Locale::all() {
+                            let is_selected = app.locale == loc;
+                            let check = if is_selected { "✔ " } else { "   " };
+                            let label_text =
+                                format!("{check}{} ({})", loc.native_name(), loc.short_badge());
+                            if ui.selectable_label(is_selected, label_text).clicked() {
+                                app.set_locale(loc);
+                                keep_open = false;
+                            }
                         }
                     }
                 });

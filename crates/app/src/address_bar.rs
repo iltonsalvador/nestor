@@ -37,6 +37,7 @@ pub fn draw_address_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
         .stroke(egui::Stroke::new(1.0_f32, pal.ribbon_border));
 
     frame.show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
         ui.horizontal(|ui| {
             let addr_label = if let Some(Selection::Records(rids)) = &app.view.selection {
                 if let Some(&first_rid) = rids.first() {
@@ -121,7 +122,7 @@ pub fn draw_address_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                 .show(ui, |ui| {
                     ui.label(
                         egui::RichText::new(&t.address_bar.value_label)
-                            .size(11.0)
+                            .size(pal.fonts.small)
                             .color(pal.text_muted),
                     );
                 });

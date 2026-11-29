@@ -164,7 +164,17 @@ impl SqliteStore {
             return Err(err);
         }
 
-        fs::rename(&tmp_path, path)?;
+        #[cfg(target_os = "windows")]
+        {
+            if path.exists() {
+                let _ = fs::remove_file(path);
+            }
+            fs::rename(&tmp_path, path)?;
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            fs::rename(&tmp_path, path)?;
+        }
         Ok(())
     }
 

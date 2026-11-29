@@ -33,6 +33,7 @@ pub fn draw_status_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
             .fill(pal.invalid_bg)
             .inner_margin(egui::Margin::symmetric(8, 4))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(format!("⚠ {err}")).color(pal.invalid_fg));
                     if ui.small_button(&t.status_bar.close).clicked() {
@@ -54,7 +55,8 @@ pub fn draw_status_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
             })
             .inner_margin(egui::Margin::symmetric(8, 3))
             .show(ui, |ui| {
-                ui.label(egui::RichText::new(format!("ℹ {warn_text}")).size(11.5));
+                ui.set_min_width(ui.available_width());
+                ui.label(egui::RichText::new(format!("ℹ {warn_text}")).size(pal.fonts.small));
             });
     }
 
@@ -63,8 +65,9 @@ pub fn draw_status_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
         .inner_margin(egui::Margin::symmetric(8, 4))
         .stroke(egui::Stroke::new(1.0_f32, pal.ribbon_border))
         .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(&app.status_message).size(11.0));
+                ui.label(egui::RichText::new(&app.status_message).size(pal.fonts.small));
                 ui.separator();
 
                 let addr_str = if let Some(Selection::Records(rids)) = &app.view.selection {
@@ -103,7 +106,7 @@ pub fn draw_status_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                 };
                 ui.label(
                     egui::RichText::new(addr_str)
-                        .size(11.0)
+                        .size(pal.fonts.small)
                         .color(pal.text_accent)
                         .strong(),
                 );
@@ -131,7 +134,7 @@ pub fn draw_status_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                 };
                 ui.label(
                     egui::RichText::new(counts_text)
-                        .size(11.0)
+                        .size(pal.fonts.small)
                         .color(pal.text_muted),
                 );
                 if app.view.has_hidden_records()
@@ -146,19 +149,19 @@ pub fn draw_status_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         egui::RichText::new(&t.status_bar.local_mode)
-                            .size(11.0)
+                            .size(pal.fonts.small)
                             .color(pal.text_muted),
                     );
                     ui.separator();
 
                     let saved_text = if app.history.is_dirty() {
                         egui::RichText::new(&t.status_bar.unsaved)
-                            .size(11.0)
+                            .size(pal.fonts.small)
                             .color(pal.invalid_fg)
                             .strong()
                     } else {
                         egui::RichText::new(&t.status_bar.saved)
-                            .size(11.0)
+                            .size(pal.fonts.small)
                             .color(pal.text_accent)
                             .strong()
                     };
@@ -168,13 +171,13 @@ pub fn draw_status_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                     let (cur, total) = app.history.position();
                     ui.label(
                         egui::RichText::new(fmt2(&t.status_bar.undo_pos, cur, total))
-                            .size(11.0)
+                            .size(pal.fonts.small)
                             .color(pal.text_muted),
                     );
 
                     if let Some(summary) = &app.quick_summary {
                         ui.separator();
-                        ui.label(egui::RichText::new(summary).size(11.0).strong());
+                        ui.label(egui::RichText::new(summary).size(pal.fonts.small).strong());
                     }
                 });
             });
