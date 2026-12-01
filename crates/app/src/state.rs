@@ -311,6 +311,7 @@ pub struct EditorApp {
     pub dialog: Option<ActiveDialog>,
 
     pub show_about: bool,
+    pub about_just_opened: bool,
     pub about_subview: AboutSubView,
     pub about_copied_flash: Option<std::time::Instant>,
     pub gpu_backend_info: String,
@@ -423,6 +424,7 @@ impl EditorApp {
             cell_list_dropdown: None,
             dialog: None,
             show_about: false,
+            about_just_opened: false,
             about_subview: AboutSubView::Main,
             about_copied_flash: None,
             gpu_backend_info: "wgpu".to_string(),
@@ -2034,6 +2036,27 @@ impl EditorApp {
             show_custom: false,
             active_submenu: None,
         });
+    }
+
+    pub fn open_about(&mut self) {
+        self.filter_popover = None;
+        self.agg_popover = None;
+        self.context_menu = None;
+        self.ribbon_popover = None;
+        self.col_config_popover = None;
+        self.custom_format_popover = None;
+        self.show_about = true;
+        self.about_just_opened = true;
+        self.about_subview = AboutSubView::Main;
+    }
+
+    pub fn toggle_about(&mut self) {
+        if self.show_about {
+            self.show_about = false;
+            self.about_subview = AboutSubView::Main;
+        } else {
+            self.open_about();
+        }
     }
 
     #[must_use]

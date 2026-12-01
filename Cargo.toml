@@ -42,3 +42,8 @@ arboard = "3.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

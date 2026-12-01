@@ -1781,8 +1781,7 @@ fn draw_ribbon_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) 
                     )
                     .1
                     {
-                        app.show_about = true;
-                        app.about_subview = crate::state::AboutSubView::Main;
+                        app.open_about();
                         keep_open = false;
                     }
                 }

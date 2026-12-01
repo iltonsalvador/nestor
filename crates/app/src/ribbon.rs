@@ -218,8 +218,7 @@ pub fn draw_title_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
         )
         .clicked()
         {
-            app.show_about = !app.show_about;
-            app.about_subview = crate::state::AboutSubView::Main;
+            app.toggle_about();
         }
         let right_start = right_ui.min_rect().left();
 

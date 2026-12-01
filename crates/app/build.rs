@@ -135,15 +135,37 @@ fn git_short_commit(root: &Path) -> String {
 }
 
 fn resolve_build_date() -> String {
-    if let Ok(d) = Command::new("date").arg("+%Y-%m-%d").output() {
-        if d.status.success() {
-            let s = String::from_utf8_lossy(&d.stdout).trim().to_string();
-            if !s.is_empty() {
-                return s;
-            }
-        }
+    println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
+    let secs = env::var("SOURCE_DATE_EPOCH")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|d| d.as_secs() as i64)
+        });
+    if let Some(secs) = secs {
+        let days = secs.div_euclid(86_400);
+        let (y, m, d) = civil_from_days(days);
+        return format!("{y:04}-{m:02}-{d:02}");
     }
-    "2026-11-30".to_string()
+    "unknown".to_string()
+}
+
+/// Howard Hinnant's civil-from-days algorithm (UTC `YYYY-MM-DD`).
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let y = y + i64::from(m <= 2);
+    (y, m, d)
 }
 
 fn parse_cargo_lock_third_party(lock_path: &Path) -> Vec<(String, String)> {
@@ -193,25 +215,23 @@ fn parse_cargo_lock_third_party(lock_path: &Path) -> Vec<(String, String)> {
 
 fn collect_cargo_registry_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    if let Ok(ch) = env::var("CARGO_HOME") {
-        let reg = PathBuf::from(ch).join("registry").join("src");
+    let mut add_cargo_home = |base: PathBuf| {
+        let reg = base.join("registry").join("src");
         if let Ok(rd) = fs::read_dir(reg) {
             for ent in rd.flatten() {
-                roots.push(ent.path());
-            }
-        }
-    }
-    if let Ok(home) = env::var("HOME") {
-        let reg = PathBuf::from(home)
-            .join(".cargo")
-            .join("registry")
-            .join("src");
-        if let Ok(rd) = fs::read_dir(reg) {
-            for ent in rd.flatten() {
-                if !roots.contains(&ent.path()) {
-                    roots.push(ent.path());
+                let p = ent.path();
+                if !roots.contains(&p) {
+                    roots.push(p);
                 }
             }
+        }
+    };
+    if let Ok(ch) = env::var("CARGO_HOME") {
+        add_cargo_home(PathBuf::from(ch));
+    }
+    for home_var in ["HOME", "USERPROFILE"] {
+        if let Ok(home) = env::var(home_var) {
+            add_cargo_home(PathBuf::from(home).join(".cargo"));
         }
     }
     roots

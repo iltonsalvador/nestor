@@ -79,8 +79,7 @@ impl eframe::App for NestorApplication {
                 }
             }
             if i.key_pressed(egui::Key::F1) {
-                self.app.show_about = !self.app.show_about;
-                self.app.about_subview = crate::state::AboutSubView::Main;
+                self.app.toggle_about();
             }
         });
         if let Some(z) = next_zoom {

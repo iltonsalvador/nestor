@@ -220,6 +220,7 @@ fn read_xfce_font_size() -> Option<f32> {
     parse_xfce_xsettings_font_size(&text)
 }
 
+#[cfg(any(target_os = "linux", test))]
 #[must_use]
 pub fn parse_pango_font_size(raw: &str) -> Option<f32> {
     let trimmed = raw.trim().trim_matches(|c| c == '\'' || c == '"').trim();
@@ -232,6 +233,7 @@ pub fn parse_pango_font_size(raw: &str) -> Option<f32> {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 #[must_use]
 pub fn parse_kdeglobals_font_sizes(content: &str) -> (Option<f32>, Option<f32>) {
     let mut in_general = false;
@@ -263,6 +265,7 @@ pub fn parse_kdeglobals_font_sizes(content: &str) -> (Option<f32>, Option<f32>) 
     (ui_size, mono_size)
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn parse_kde_font_entry(val: &str) -> Option<f32> {
     let pt_token = val.split(',').nth(1)?.trim();
     let size = pt_token.parse::<f32>().ok()?;
@@ -273,6 +276,7 @@ fn parse_kde_font_entry(val: &str) -> Option<f32> {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 #[must_use]
 pub fn parse_gtk_settings_font_size(content: &str) -> Option<f32> {
     for raw_line in content.lines() {
@@ -291,6 +295,7 @@ pub fn parse_gtk_settings_font_size(content: &str) -> Option<f32> {
     None
 }
 
+#[cfg(any(target_os = "linux", test))]
 #[must_use]
 pub fn parse_xfce_xsettings_font_size(content: &str) -> Option<f32> {
     for raw_line in content.lines() {

@@ -1,0 +1,226 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0). Leave empty for a dry-run build without creating a GitHub Release.'
+        required: false
+        type: string
+        default: ''
+      draft:
+        description: 'Publish GitHub Release as draft'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      label: ${{ steps.meta.outputs.label }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      draft: ${{ steps.meta.outputs.draft }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libx11-dev libxcb1-dev libxcursor-dev libxrandr-dev libxi-dev libwayland-dev libxkbcommon-dev pkg-config
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Resolve version and release metadata
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+        run: |
+          set -euo pipefail
+          VERSION=$(grep '^version = ' Cargo.toml | head -n 1 | cut -d'"' -f2)
+          if [ -z "$VERSION" ]; then
+            echo "Could not extract workspace version from Cargo.toml" >&2
+            exit 1
+          fi
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAG="$REF_NAME"
+          else
+            TAG="$INPUT_TAG"
+          fi
+
+          if [ -n "$TAG" ]; then
+            ESCAPED_VER=${VERSION//./\\.}
+            if [[ ! "$TAG" =~ ^v${ESCAPED_VER}(-.*)?$ ]]; then
+              echo "Tag '$TAG' does not match Cargo.toml version '$VERSION' (expected v${VERSION} or v${VERSION}-...)" >&2
+              exit 1
+            fi
+            SHOULD_PUBLISH=true
+            LABEL="$TAG"
+            if [[ "$TAG" == *-* ]]; then
+              PRERELEASE=true
+            else
+              PRERELEASE=false
+            fi
+          else
+            SHOULD_PUBLISH=false
+            LABEL="v${VERSION}"
+            PRERELEASE=false
+          fi
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_DRAFT" = "true" ]; then
+            DRAFT=true
+          else
+            DRAFT=false
+          fi
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "label=$LABEL" >> "$GITHUB_OUTPUT"
+          echo "should_publish=$SHOULD_PUBLISH" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "draft=$DRAFT" >> "$GITHUB_OUTPUT"
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test workspace
+        run: cargo test --workspace --locked
+
+  build:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            bin_name: nestor
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            bin_name: nestor.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libx11-dev libxcb1-dev libxcursor-dev libxrandr-dev libxi-dev libwayland-dev libxkbcommon-dev pkg-config
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --package nestor --target ${{ matrix.target }}
+
+      - name: Package Linux archive
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          LABEL: ${{ needs.verify.outputs.label }}
+          TARGET: ${{ matrix.target }}
+          BIN_NAME: ${{ matrix.bin_name }}
+        run: |
+          set -euo pipefail
+          STAGE_NAME="nestor-${LABEL}-${TARGET}"
+          ARCHIVE="${STAGE_NAME}.tar.gz"
+          mkdir -p "staging/${STAGE_NAME}" dist
+          cp "target/${TARGET}/release/${BIN_NAME}" "staging/${STAGE_NAME}/${BIN_NAME}"
+          chmod +x "staging/${STAGE_NAME}/${BIN_NAME}"
+          cp LICENSE README.md "staging/${STAGE_NAME}/"
+          tar -czf "dist/${ARCHIVE}" -C staging "${STAGE_NAME}"
+          (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
+
+      - name: Package Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          LABEL: ${{ needs.verify.outputs.label }}
+          TARGET: ${{ matrix.target }}
+          BIN_NAME: ${{ matrix.bin_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stageName = "nestor-$env:LABEL-$env:TARGET"
+          $archive = "$stageName.zip"
+          $stageDir = Join-Path "staging" $stageName
+          New-Item -ItemType Directory -Force -Path $stageDir, "dist" | Out-Null
+          Copy-Item "target\$env:TARGET\release\$env:BIN_NAME" (Join-Path $stageDir $env:BIN_NAME)
+          Copy-Item "LICENSE", "README.md" $stageDir
+          Compress-Archive -Path $stageDir -DestinationPath (Join-Path "dist" $archive) -Force
+          $hash = (Get-FileHash -Path (Join-Path "dist" $archive) -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $archive" | Out-File -FilePath (Join-Path "dist" "$archive.sha256") -Encoding ascii -NoNewline
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: [verify, build]
+    if: needs.verify.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Combine SHA256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          awk '1' dist/*.sha256 | LC_ALL=C sort -k2 > dist/SHA256SUMS.txt
+          rm -f dist/*.sha256
+          cat dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.verify.outputs.tag }}
+          name: Nestor ${{ needs.verify.outputs.tag }}
+          draft: ${{ needs.verify.outputs.draft == 'true' }}
+          prerelease: ${{ needs.verify.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/SHA256SUMS.txt

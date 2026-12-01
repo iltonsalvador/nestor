@@ -34,7 +34,10 @@ pub fn draw_about_window(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette
         return;
     }
 
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Enter)) {
+    let just_opened = std::mem::take(&mut app.about_just_opened);
+    if !just_opened
+        && ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Enter))
+    {
         app.show_about = false;
         app.about_subview = AboutSubView::Main;
         return;
@@ -314,9 +317,19 @@ pub fn draw_about_window(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette
             });
         });
 
-    if area.response.clicked_elsewhere() {
-        app.show_about = false;
-        app.about_subview = AboutSubView::Main;
+    if !just_opened {
+        let clicked_outside = ctx.input(|i| i.pointer.any_click())
+            && !area.response.rect.contains(ctx.input(|i| {
+                i.pointer
+                    .interact_pos()
+                    .or_else(|| i.pointer.hover_pos())
+                    .unwrap_or(egui::Pos2::ZERO)
+            }));
+        if clicked_outside {
+            app.show_about = false;
+            app.about_subview = AboutSubView::Main;
+            app.suppress_grid_click_until_release = true;
+        }
     }
 }
 
