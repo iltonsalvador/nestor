@@ -18,16 +18,22 @@
 
 //! Ponto de entrada do aplicativo desktop (eframe com backend wgpu) e modo `--bench`.
 
+mod about;
 mod address_bar;
 mod bench;
 mod fonts;
+mod gallery;
 mod grid_widget;
+mod icons;
+mod menu;
 mod popovers;
+mod prefs;
 mod ribbon;
 mod state;
 mod status_bar;
 mod theme;
 
+use crate::prefs::UserPrefs;
 use crate::state::EditorApp;
 use crate::theme::ThemeMode;
 use nestor_i18n::Locale;
@@ -55,7 +61,35 @@ impl eframe::App for NestorApplication {
             ThemeMode::Dark => egui::ThemePreference::Dark,
         };
         ctx.set_theme(pref);
+        ctx.set_zoom_factor(self.app.ui_zoom);
         let pal = self.app.palette(ctx);
+
+        // Atalhos exclusivos de zoom: Ctrl+0 e Ctrl+Roda do mouse
+        let mut next_zoom: Option<f32> = None;
+        ctx.input(|i| {
+            let cmd = i.modifiers.command || i.modifiers.ctrl;
+            if cmd && i.key_pressed(egui::Key::Num0) {
+                next_zoom = Some(1.0);
+            } else if cmd {
+                let sy = i.raw_scroll_delta.y;
+                if sy > 2.0 {
+                    next_zoom = Some(self.app.ui_zoom + 0.1);
+                } else if sy < -2.0 {
+                    next_zoom = Some(self.app.ui_zoom - 0.1);
+                }
+            }
+            if i.key_pressed(egui::Key::F1) {
+                self.app.show_about = !self.app.show_about;
+                self.app.about_subview = crate::state::AboutSubView::Main;
+            }
+        });
+        if let Some(z) = next_zoom {
+            self.app.set_ui_zoom(ctx, z);
+        }
+
+        if !self.app.native_decorations {
+            handle_window_resize_handles(ctx);
+        }
 
         let win_title = self.app.window_title_display();
         if win_title != self.app.last_window_title {
@@ -86,6 +120,67 @@ impl eframe::App for NestorApplication {
             });
 
         popovers::draw_popovers_and_dialogs(ctx, &mut self.app, &pal);
+        about::draw_about_window(ctx, &mut self.app, &pal);
+        gallery::draw_component_gallery(ctx, &mut self.app.show_dev_gallery, &pal);
+    }
+}
+
+fn handle_window_resize_handles(ctx: &egui::Context) {
+    let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    if is_maximized {
+        return;
+    }
+    let screen = ctx.screen_rect();
+    let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+        return;
+    };
+    let margin = 5.0_f32;
+    let left = pos.x - screen.left() <= margin;
+    let right = screen.right() - pos.x <= margin;
+    let top = pos.y - screen.top() <= margin;
+    let bottom = screen.bottom() - pos.y <= margin;
+
+    let dir_and_cursor = match (left, right, top, bottom) {
+        (true, _, true, _) => Some((
+            egui::ResizeDirection::NorthWest,
+            egui::CursorIcon::ResizeNwSe,
+        )),
+        (_, true, true, _) => Some((
+            egui::ResizeDirection::NorthEast,
+            egui::CursorIcon::ResizeNeSw,
+        )),
+        (true, _, _, true) => Some((
+            egui::ResizeDirection::SouthWest,
+            egui::CursorIcon::ResizeNeSw,
+        )),
+        (_, true, _, true) => Some((
+            egui::ResizeDirection::SouthEast,
+            egui::CursorIcon::ResizeNwSe,
+        )),
+        (true, _, _, _) => Some((
+            egui::ResizeDirection::West,
+            egui::CursorIcon::ResizeHorizontal,
+        )),
+        (_, true, _, _) => Some((
+            egui::ResizeDirection::East,
+            egui::CursorIcon::ResizeHorizontal,
+        )),
+        (_, _, true, _) => Some((
+            egui::ResizeDirection::North,
+            egui::CursorIcon::ResizeVertical,
+        )),
+        (_, _, _, true) => Some((
+            egui::ResizeDirection::South,
+            egui::CursorIcon::ResizeVertical,
+        )),
+        _ => None,
+    };
+
+    if let Some((dir, cursor)) = dir_and_cursor {
+        ctx.set_cursor_icon(cursor);
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+        }
     }
 }
 
@@ -102,7 +197,7 @@ fn main() -> eframe::Result<()> {
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "{} {} - {}\nUsage: nestor [--demo] [--bench] [--lang <pt-BR|en>]",
+            "{} {} - {}\nUsage: nestor [--demo] [--bench] [--lang <pt-BR|en>] [--native-decorations]",
             env!("CARGO_PKG_NAME"),
             env!("CARGO_PKG_VERSION"),
             env!("CARGO_PKG_DESCRIPTION")
@@ -121,8 +216,21 @@ fn main() -> eframe::Result<()> {
         bench::run_benchmarks();
         return Ok(());
     }
+    let prefs = UserPrefs::load();
     let start_with_demo = args.iter().any(|a| a == "--demo");
-    let locale = Locale::detect(&args);
+    let show_dev_gallery = args.iter().any(|a| a == "--dev-gallery");
+    let has_cli_lang = args
+        .iter()
+        .any(|a| a == "--lang" || a.starts_with("--lang="));
+    let locale = if has_cli_lang {
+        Locale::detect(&args)
+    } else {
+        prefs
+            .parsed_locale()
+            .unwrap_or_else(|| Locale::detect(&args))
+    };
+    let native_decorations_cli = args.iter().any(|a| a == "--native-decorations");
+    let use_native_decorations = native_decorations_cli || prefs.native_decorations;
     let initial_file = args
         .iter()
         .skip(1)
@@ -134,17 +242,34 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("nestor")
             .with_app_id("nestor")
+            .with_decorations(!use_native_decorations)
             .with_inner_size([1360.0, 820.0])
             .with_min_inner_size([860.0, 520.0]),
         ..Default::default()
+    };
+
+    let native_override = if native_decorations_cli {
+        Some(true)
+    } else {
+        None
     };
 
     eframe::run_native(
         "nestor",
         options,
         Box::new(move |cc| {
-            let mut app = EditorApp::new(start_with_demo, locale);
+            let mut app =
+                EditorApp::new_with_prefs(start_with_demo, locale, prefs, native_override);
+            app.show_dev_gallery = show_dev_gallery;
+            if let Some(rs) = &cc.wgpu_render_state {
+                let info = rs.adapter.get_info();
+                app.gpu_backend_info = format!("wgpu ({:?} — {})", info.backend, info.name);
+            }
             app.fonts.apply_to_context(&cc.egui_ctx);
+            cc.egui_ctx.options_mut(|o| {
+                o.zoom_with_keyboard = false;
+            });
+            cc.egui_ctx.set_zoom_factor(app.ui_zoom);
             if let Some(path) = initial_file {
                 app.open_path(path);
             }

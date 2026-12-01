@@ -60,42 +60,31 @@ pub fn selection_to_tsv_with_locale(
     match sel {
         Selection::Cell(addr) => format_cell_for_clipboard(doc, *addr, locale),
         Selection::VisualRange { anchor, focus } => {
-            let a_box = cells_snapshot.iter().find(|(c, _, _)| c == anchor);
-            let f_box = cells_snapshot.iter().find(|(c, _, _)| c == focus);
-            if let (Some((_, ax, ay)), Some((_, fx, fy))) = (a_box, f_box) {
-                let min_x = ax.min(*fx) - 1.0;
-                let max_x = ax.max(*fx) + 1.0;
-                let min_y = (*ay).min(*fy);
-                let max_y = (*ay).max(*fy);
-
-                let mut by_y: BTreeMap<i64, Vec<(f32, CellAddress)>> = BTreeMap::new();
-                for &(addr, cx, cy) in cells_snapshot {
-                    if cx >= min_x && cx <= max_x && cy >= min_y && cy <= max_y {
-                        by_y.entry(cy).or_default().push((cx, addr));
-                    }
-                }
-                let mut lines = Vec::with_capacity(by_y.len());
-                for (_, mut row) in by_y {
-                    row.sort_by(|a, b| a.0.total_cmp(&b.0));
-                    let cols: Vec<String> = row
-                        .into_iter()
-                        .map(|(_, addr)| format_cell_for_clipboard(doc, addr, locale))
-                        .collect();
-                    lines.push(cols.join("\t"));
-                }
-                lines.join("\n")
-            } else {
-                format_cell_for_clipboard(doc, *focus, locale)
+            range_to_tsv_lines(doc, cells_snapshot, *anchor, *focus, locale).join("\n")
+        }
+        Selection::MultiRanges(ranges) => {
+            let mut lines = Vec::new();
+            for range in ranges {
+                lines.extend(range_to_tsv_lines(
+                    doc,
+                    cells_snapshot,
+                    range.anchor,
+                    range.focus,
+                    locale,
+                ));
             }
+            lines.join("\n")
         }
         Selection::Records(ids) => {
             let mut lines = Vec::new();
             let _ = cache;
+            let hidden = view.hidden_fields_by_collapsed_groups(&doc.schema);
             for &rid in ids {
                 if let Some(rec) = doc.record(rid) {
                     if let Some(td) = doc.schema.type_def(rec.type_id) {
                         let cols: Vec<String> = td
                             .scalar_fields()
+                            .filter(|f| !hidden.contains(&f.id))
                             .map(|f| {
                                 format_cell_for_clipboard(doc, CellAddress::new(rid, f.id), locale)
                             })
@@ -106,36 +95,97 @@ pub fn selection_to_tsv_with_locale(
             }
             lines.join("\n")
         }
-        Selection::Columns { type_id, fields } => {
-            let Some(td) = doc.schema.type_def(*type_id) else {
-                return String::new();
-            };
-            let ordered_fields: Vec<FieldId> = td
-                .scalar_fields()
-                .filter(|f| fields.contains(&f.id))
-                .map(|f| f.id)
-                .collect();
-            if ordered_fields.is_empty() {
+        Selection::Columns(cols) => {
+            if cols.is_empty() {
                 return String::new();
             }
-            let mut rids = Vec::new();
-            if *type_id == doc.schema.root_type {
-                rids = cache.visible_roots.clone();
-            } else {
-                for &root_id in &cache.visible_roots {
-                    collect_visible_records_of_type(doc, cache, root_id, *type_id, &mut rids);
-                }
-            }
-            let mut lines = Vec::with_capacity(rids.len());
-            for rid in rids {
-                let cols: Vec<String> = ordered_fields
-                    .iter()
-                    .map(|&fid| format_cell_for_clipboard(doc, CellAddress::new(rid, fid), locale))
+            let hidden = view.hidden_fields_by_collapsed_groups(&doc.schema);
+            // Agrupa colunas por tipo na ordem do schema (suporta múltiplos blocos), pulando ocultas (R69).
+            let mut groups: Vec<(TypeId, Vec<FieldId>, Vec<RecordId>)> = Vec::new();
+            for (tid, _) in doc.schema.preorder_types() {
+                let Some(td) = doc.schema.type_def(tid) else {
+                    continue;
+                };
+                let ordered_fields: Vec<FieldId> = td
+                    .scalar_fields()
+                    .filter(|f| cols.contains(&(tid, f.id)) && !hidden.contains(&f.id))
+                    .map(|f| f.id)
                     .collect();
-                lines.push(cols.join("\t"));
+                if ordered_fields.is_empty() {
+                    continue;
+                }
+                let mut rids = Vec::new();
+                if tid == doc.schema.root_type {
+                    rids = cache.visible_roots.clone();
+                } else {
+                    for &root_id in &cache.visible_roots {
+                        collect_visible_records_of_type(doc, cache, root_id, tid, &mut rids);
+                    }
+                }
+                groups.push((tid, ordered_fields, rids));
+            }
+            if groups.is_empty() {
+                return String::new();
+            }
+            let max_rows = groups.iter().map(|(_, _, r)| r.len()).max().unwrap_or(0);
+            let mut lines = Vec::with_capacity(max_rows);
+            for row_idx in 0..max_rows {
+                let mut row_cells = Vec::new();
+                for (_, fields, rids) in &groups {
+                    if let Some(&rid) = rids.get(row_idx) {
+                        for &fid in fields {
+                            row_cells.push(format_cell_for_clipboard(
+                                doc,
+                                CellAddress::new(rid, fid),
+                                locale,
+                            ));
+                        }
+                    } else {
+                        for _ in fields {
+                            row_cells.push(String::new());
+                        }
+                    }
+                }
+                lines.push(row_cells.join("\t"));
             }
             lines.join("\n")
         }
+    }
+}
+
+fn range_to_tsv_lines(
+    doc: &Document,
+    cells_snapshot: &[(CellAddress, f32, i64)],
+    anchor: CellAddress,
+    focus: CellAddress,
+    locale: NumberLocale,
+) -> Vec<String> {
+    let a_box = cells_snapshot.iter().find(|(c, _, _)| *c == anchor);
+    let f_box = cells_snapshot.iter().find(|(c, _, _)| *c == focus);
+    if let (Some((_, ax, ay)), Some((_, fx, fy))) = (a_box, f_box) {
+        let min_x = ax.min(*fx) - 1.0;
+        let max_x = ax.max(*fx) + 1.0;
+        let min_y = (*ay).min(*fy);
+        let max_y = (*ay).max(*fy);
+
+        let mut by_y: BTreeMap<i64, Vec<(f32, CellAddress)>> = BTreeMap::new();
+        for &(addr, cx, cy) in cells_snapshot {
+            if cx >= min_x && cx <= max_x && cy >= min_y && cy <= max_y {
+                by_y.entry(cy).or_default().push((cx, addr));
+            }
+        }
+        let mut lines = Vec::with_capacity(by_y.len());
+        for (_, mut row) in by_y {
+            row.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let cols: Vec<String> = row
+                .into_iter()
+                .map(|(_, addr)| format_cell_for_clipboard(doc, addr, locale))
+                .collect();
+            lines.push(cols.join("\t"));
+        }
+        lines
+    } else {
+        vec![format_cell_for_clipboard(doc, focus, locale)]
     }
 }
 
@@ -384,14 +434,56 @@ mod tests {
         assert_eq!(tsv_row, "501\tAlfa Ltda\t10/11/2026");
 
         let mut view_cols = ViewState::new();
-        view_cols.selection = Some(Selection::Columns {
-            type_id: ids.root_type,
-            fields: vec![ids.ped_cliente, ids.ped_num],
-        });
+        view_cols.selection = Some(Selection::Columns(vec![
+            (ids.root_type, ids.ped_cliente),
+            (ids.root_type, ids.ped_num),
+        ]));
         let tsv_cols = selection_to_tsv(&doc, &view_cols, &cache, &[]);
         assert_eq!(
             tsv_cols,
             "501\tAlfa Ltda\n502\tBeta Comércio\n503\tGama Serviços\n504\tDelta Indústria"
         );
+
+        let mut view_multi = ViewState::new();
+        view_multi.selection = Some(Selection::MultiRanges(vec![
+            nestor_view::CellRange::new(
+                CellAddress::new(doc.root_records[0], ids.ped_num),
+                CellAddress::new(doc.root_records[0], ids.ped_num),
+            ),
+            nestor_view::CellRange::new(
+                CellAddress::new(doc.root_records[2], ids.ped_cliente),
+                CellAddress::new(doc.root_records[2], ids.ped_cliente),
+            ),
+        ]));
+        let snap = vec![
+            (CellAddress::new(doc.root_records[0], ids.ped_num), 0.0, 0),
+            (
+                CellAddress::new(doc.root_records[2], ids.ped_cliente),
+                100.0,
+                48,
+            ),
+        ];
+        assert_eq!(
+            selection_to_tsv(&doc, &view_multi, &cache, &snap),
+            "501\nGama Serviços"
+        );
+
+        // R69: grupo de colunas recolhido exclui colunas ocultas da cópia TSV.
+        let mut doc_grp = doc.clone();
+        let gid = nestor_core::ColumnGroupId::new();
+        doc_grp.schema.column_groups.push(nestor_core::ColumnGroup {
+            id: gid,
+            type_id: ids.root_type,
+            fields: vec![ids.ped_cliente],
+            summary_on_left: false,
+        });
+        let mut view_grp = ViewState::new();
+        view_grp.collapsed_column_groups.insert(gid);
+        view_grp.selection = Some(Selection::Columns(vec![
+            (ids.root_type, ids.ped_num),
+            (ids.root_type, ids.ped_cliente),
+        ]));
+        let tsv_visible_only = selection_to_tsv(&doc_grp, &view_grp, &cache, &[]);
+        assert_eq!(tsv_visible_only, "501\n502\n503\n504");
     }
 }

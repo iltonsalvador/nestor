@@ -18,7 +18,8 @@
 //! Definição de schema em árvore estrita na v1.
 
 use crate::format_model::Format;
-use crate::ids::{FieldId, TypeId};
+use crate::ids::{ColumnGroupId, CustomFormatId, FieldId, TypeId};
+use crate::ColorRgba;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use thiserror::Error;
@@ -39,6 +40,8 @@ pub enum SchemaError {
     SharedTypeNotAllowed(TypeId),
     #[error("nome inválido ou vazio")]
     EmptyName,
+    #[error("já existe um campo chamado '{0}' neste bloco")]
+    DuplicateFieldName(String),
     #[error("operação incompatível com o tipo do campo")]
     IncompatibleFieldKind,
 }
@@ -69,12 +72,39 @@ pub enum FieldKind {
     List { item_type: TypeId },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ListOption {
+    pub value: String,
+    #[serde(default)]
+    pub color: Option<ColorRgba>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColumnGroup {
+    pub id: ColumnGroupId,
+    pub type_id: TypeId,
+    pub fields: Vec<FieldId>,
+    #[serde(default)]
+    pub summary_on_left: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomFormatDef {
+    pub id: CustomFormatId,
+    pub name: String,
+    pub canonical: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FieldDef {
     pub id: FieldId,
     pub name: String,
     pub kind: FieldKind,
     pub format: Format,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub list_options: Vec<ListOption>,
 }
 
 impl FieldDef {
@@ -85,6 +115,8 @@ impl FieldDef {
             name: name.into(),
             kind: FieldKind::Scalar(kind),
             format: Format::default(),
+            width: None,
+            list_options: Vec::new(),
         }
     }
 
@@ -95,6 +127,8 @@ impl FieldDef {
             name: name.into(),
             kind: FieldKind::List { item_type },
             format: Format::default(),
+            width: None,
+            list_options: Vec::new(),
         }
     }
 
@@ -159,9 +193,24 @@ impl TypeDef {
 pub struct Schema {
     pub root_type: TypeId,
     pub types: HashMap<TypeId, TypeDef>,
+    #[serde(default)]
+    pub column_groups: Vec<ColumnGroup>,
+    #[serde(default)]
+    pub custom_formats: Vec<CustomFormatDef>,
 }
 
 impl Schema {
+    /// Cria schema a partir do mapa de tipos e tipo raiz.
+    #[must_use]
+    pub fn from_types(root_type: TypeId, types: HashMap<TypeId, TypeDef>) -> Self {
+        Self {
+            root_type,
+            types,
+            column_groups: Vec::new(),
+            custom_formats: Vec::new(),
+        }
+    }
+
     /// Cria schema vazio válido com tipo raiz `"Registros"` pronto para receber campos.
     #[must_use]
     pub fn new_empty_default() -> Self {
@@ -175,10 +224,7 @@ impl Schema {
         let root_id = root.id;
         let mut types = HashMap::new();
         types.insert(root_id, root);
-        Self {
-            root_type: root_id,
-            types,
-        }
+        Self::from_types(root_id, types)
     }
 
     #[must_use]
@@ -198,6 +244,19 @@ impl Schema {
             }
         }
         None
+    }
+
+    pub fn set_field_width(&mut self, field_id: FieldId, width: Option<u32>) -> bool {
+        for td in self.types.values_mut() {
+            if let Some(f) = td.field_mut(field_id) {
+                if f.width != width {
+                    f.width = width;
+                    return true;
+                }
+                return false;
+            }
+        }
+        false
     }
 
     /// Retorna `(parent_type_id, collection_field_id)` para um tipo filho.
@@ -347,5 +406,93 @@ impl Schema {
         visiting.remove(&type_id);
         visited.insert(type_id);
         Ok(())
+    }
+
+    /// Verifica se já existe campo escalar com o mesmo nome (case-insensitive) no bloco.
+    #[must_use]
+    pub fn has_duplicate_field_name(
+        &self,
+        type_id: TypeId,
+        candidate: &str,
+        exclude_field: Option<FieldId>,
+    ) -> bool {
+        let norm = candidate.trim().to_lowercase();
+        let Some(td) = self.types.get(&type_id) else {
+            return false;
+        };
+        td.fields.iter().any(|f| {
+            Some(f.id) != exclude_field && f.is_scalar() && f.name.trim().to_lowercase() == norm
+        })
+    }
+
+    /// Lista grupos de colunas pertencentes a um bloco.
+    #[must_use]
+    pub fn groups_for_type(&self, type_id: TypeId) -> Vec<&ColumnGroup> {
+        self.column_groups
+            .iter()
+            .filter(|g| g.type_id == type_id && !g.fields.is_empty())
+            .collect()
+    }
+
+    /// Nível de aninhamento (1 = mais interno/menor conjunto ou 1..N) de um grupo no seu bloco.
+    /// Retorna a profundidade hierárquica (1 = externo/maior, até N = mais interno).
+    #[must_use]
+    pub fn group_depth_of(&self, group_id: ColumnGroupId) -> usize {
+        let Some(target) = self.column_groups.iter().find(|g| g.id == group_id) else {
+            return 1;
+        };
+        let target_set: HashSet<FieldId> = target.fields.iter().copied().collect();
+        let mut depth = 1usize;
+        for g in &self.column_groups {
+            if g.id == target.id || g.type_id != target.type_id {
+                continue;
+            }
+            if g.fields.len() > target.fields.len()
+                && target_set.iter().all(|fid| g.fields.contains(fid))
+            {
+                depth += 1;
+            }
+        }
+        depth
+    }
+
+    /// R68: se a nova coluna escalar for inserida estritamente dentro do intervalo de um grupo,
+    /// entra nele; se for inserida nas bordas (ou fora), permanece fora.
+    pub fn sync_groups_on_field_insert(&mut self, type_id: TypeId, inserted_fid: FieldId) {
+        let Some(td) = self.types.get(&type_id) else {
+            return;
+        };
+        let scalar_ids: Vec<FieldId> = td.scalar_fields().map(|f| f.id).collect();
+        let Some(ins_idx) = scalar_ids.iter().position(|id| *id == inserted_fid) else {
+            return;
+        };
+        for g in &mut self.column_groups {
+            if g.type_id != type_id || g.fields.contains(&inserted_fid) {
+                continue;
+            }
+            let mut min_i = usize::MAX;
+            let mut max_i = 0usize;
+            let mut count = 0usize;
+            for (idx, fid) in scalar_ids.iter().enumerate() {
+                if g.fields.contains(fid) {
+                    min_i = min_i.min(idx);
+                    max_i = max_i.max(idx);
+                    count += 1;
+                }
+            }
+            if count >= 2 && min_i < ins_idx && ins_idx < max_i {
+                g.fields.push(inserted_fid);
+            }
+        }
+    }
+
+    /// Remove um campo dos grupos de coluna ao excluí-lo, descartando grupos vazios.
+    pub fn sync_groups_on_field_remove(&mut self, type_id: TypeId, removed_fid: FieldId) {
+        for g in &mut self.column_groups {
+            if g.type_id == type_id {
+                g.fields.retain(|f| *f != removed_fid);
+            }
+        }
+        self.column_groups.retain(|g| !g.fields.is_empty());
     }
 }

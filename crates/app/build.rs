@@ -1,0 +1,271 @@
+// Copyright (C) 2026 Ilton Salvador
+//
+// This file is part of nestor.
+//
+// nestor is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// nestor is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with nestor.  If not, see <https://www.gnu.org/licenses/>.
+
+//! Script de build para embutir metadados da aplicação e licenças a partir de `Cargo.lock`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn main() {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
+    let workspace_root = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .unwrap_or(&manifest_dir)
+        .to_path_buf();
+    let lock_path = workspace_root.join("Cargo.lock");
+    println!("cargo:rerun-if-changed={}", lock_path.display());
+
+    let commit = git_short_commit(&workspace_root);
+    let build_date = resolve_build_date();
+    let crates = parse_cargo_lock_third_party(&lock_path);
+
+    let registry_roots = collect_cargo_registry_roots();
+    let mut enriched = Vec::with_capacity(crates.len());
+    let mut notices = String::new();
+
+    for (name, version) in crates {
+        let (license, notice_text) =
+            find_crate_license_and_notice(&registry_roots, &name, &version);
+        enriched.push((name.clone(), version.clone(), license));
+        if let Some(txt) = notice_text {
+            notices.push_str("============================================================\n");
+            notices.push_str(&format!("{name} v{version}\n"));
+            notices.push_str("============================================================\n");
+            notices.push_str(&txt);
+            if !txt.ends_with('\n') {
+                notices.push('\n');
+            }
+            notices.push('\n');
+        }
+    }
+
+    if notices.is_empty() {
+        notices.push_str(
+            "Os textos integrais das licenças dependem do cache local de fontes do Cargo ou dos repositórios oficiais de cada crate listada em Bibliotecas.\n",
+        );
+    }
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR não definido"));
+    let dest = out_dir.join("about_generated.rs");
+
+    let mut code = String::new();
+    code.push_str(&format!(
+        "pub const BUILD_DATE: &str = {};\n",
+        rust_str(&build_date)
+    ));
+    code.push_str(&format!(
+        "pub const GIT_COMMIT: &str = {};\n",
+        rust_str(&commit)
+    ));
+    code.push_str("pub const THIRD_PARTY_CRATES: &[(&str, &str, &str)] = &[\n");
+    for (name, ver, lic) in &enriched {
+        code.push_str(&format!(
+            "    ({}, {}, {}),\n",
+            rust_str(name),
+            rust_str(ver),
+            rust_str(lic)
+        ));
+    }
+    code.push_str("];\n");
+    code.push_str(&format!(
+        "pub const THIRD_PARTY_NOTICES: &str = {};\n",
+        rust_str(&notices)
+    ));
+
+    fs::write(dest, code).expect("falha ao gravar about_generated.rs");
+}
+
+fn rust_str(s: &str) -> String {
+    serde_json_escape(s)
+}
+
+fn serde_json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{{{:04x}}}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn git_short_commit(root: &Path) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "--short", "HEAD"])
+        .output();
+    if let Ok(o) = out {
+        if o.status.success() {
+            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    "local".to_string()
+}
+
+fn resolve_build_date() -> String {
+    if let Ok(d) = Command::new("date").arg("+%Y-%m-%d").output() {
+        if d.status.success() {
+            let s = String::from_utf8_lossy(&d.stdout).trim().to_string();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    "2026-11-30".to_string()
+}
+
+fn parse_cargo_lock_third_party(lock_path: &Path) -> Vec<(String, String)> {
+    let Ok(raw) = fs::read_to_string(lock_path) else {
+        return Vec::new();
+    };
+    let mut pkgs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut cur_name: Option<String> = None;
+    let mut cur_ver: Option<String> = None;
+    let mut cur_source: Option<String> = None;
+
+    let flush = |pkgs: &mut BTreeMap<String, BTreeSet<String>>,
+                 name: &mut Option<String>,
+                 ver: &mut Option<String>,
+                 source: &mut Option<String>| {
+        if let (Some(n), Some(v)) = (name.take(), ver.take()) {
+            let is_local_workspace = source.is_none() || n.starts_with("nestor");
+            if !is_local_workspace {
+                pkgs.entry(n).or_default().insert(v);
+            }
+        }
+        *source = None;
+    };
+
+    for line in raw.lines() {
+        let t = line.trim();
+        if t == "[[package]]" {
+            flush(&mut pkgs, &mut cur_name, &mut cur_ver, &mut cur_source);
+        } else if let Some(val) = t.strip_prefix("name = ") {
+            cur_name = Some(val.trim_matches('"').to_string());
+        } else if let Some(val) = t.strip_prefix("version = ") {
+            cur_ver = Some(val.trim_matches('"').to_string());
+        } else if let Some(val) = t.strip_prefix("source = ") {
+            cur_source = Some(val.trim_matches('"').to_string());
+        }
+    }
+    flush(&mut pkgs, &mut cur_name, &mut cur_ver, &mut cur_source);
+
+    let mut out = Vec::new();
+    for (name, vers) in pkgs {
+        for v in vers {
+            out.push((name.clone(), v));
+        }
+    }
+    out
+}
+
+fn collect_cargo_registry_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(ch) = env::var("CARGO_HOME") {
+        let reg = PathBuf::from(ch).join("registry").join("src");
+        if let Ok(rd) = fs::read_dir(reg) {
+            for ent in rd.flatten() {
+                roots.push(ent.path());
+            }
+        }
+    }
+    if let Ok(home) = env::var("HOME") {
+        let reg = PathBuf::from(home)
+            .join(".cargo")
+            .join("registry")
+            .join("src");
+        if let Ok(rd) = fs::read_dir(reg) {
+            for ent in rd.flatten() {
+                if !roots.contains(&ent.path()) {
+                    roots.push(ent.path());
+                }
+            }
+        }
+    }
+    roots
+}
+
+fn find_crate_license_and_notice(
+    roots: &[PathBuf],
+    name: &str,
+    version: &str,
+) -> (String, Option<String>) {
+    let dir_name = format!("{name}-{version}");
+    for r in roots {
+        let crate_dir = r.join(&dir_name);
+        if !crate_dir.is_dir() {
+            continue;
+        }
+        let manifest = crate_dir.join("Cargo.toml");
+        let lic = fs::read_to_string(&manifest)
+            .ok()
+            .and_then(|txt| extract_toml_license(&txt))
+            .unwrap_or_else(|| "Consulte o repositório".to_string());
+        let mut notice = None;
+        for cand in [
+            "LICENSE",
+            "LICENSE-MIT",
+            "LICENSE-APACHE",
+            "LICENSE.md",
+            "LICENSE.txt",
+            "COPYRIGHT",
+        ] {
+            let p = crate_dir.join(cand);
+            if let Ok(body) = fs::read_to_string(&p) {
+                let first_lines: String = body.lines().take(18).collect::<Vec<_>>().join("\n");
+                if !first_lines.trim().is_empty() {
+                    notice = Some(first_lines);
+                    break;
+                }
+            }
+        }
+        return (lic, notice);
+    }
+    ("MIT / Apache-2.0 (ver Cargo.toml)".to_string(), None)
+}
+
+fn extract_toml_license(toml: &str) -> Option<String> {
+    for line in toml.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("license") {
+            let after_eq = rest.trim().strip_prefix('=')?;
+            let val = after_eq.trim().trim_matches('"').trim_matches('\'');
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}

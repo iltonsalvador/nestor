@@ -20,7 +20,7 @@
 use crate::state::EditorApp;
 use crate::theme::Palette;
 use nestor_core::{DataOp, NaiveDate, Operation, ScalarKind};
-use nestor_format::parse_user_input;
+use nestor_format::parse_user_input_with_format;
 use nestor_i18n::{fmt1, fmt2};
 use nestor_layout::GridTarget;
 use nestor_view::Selection;
@@ -54,18 +54,27 @@ pub fn draw_address_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                 } else {
                     t.address_bar.no_selection.clone()
                 }
-            } else if let Some(Selection::Columns { type_id, fields }) = &app.view.selection {
-                let block_path = app.document.schema.block_path(*type_id).join(" › ");
-                if fields.len() == 1 {
+            } else if let Some(Selection::Columns(cols)) = &app.view.selection {
+                if cols.len() == 1 {
+                    let (type_id, fid) = cols[0];
+                    let block_path = app.document.schema.block_path(type_id).join(" › ");
                     let fname = app
                         .document
                         .schema
-                        .find_field(fields[0])
+                        .find_field(fid)
                         .map(|(_, f)| f.name.as_str())
                         .unwrap_or(&t.address_bar.fallback_column);
                     fmt2(&t.address_bar.col_single, block_path, fname)
+                } else if let Some(&(first_tid, _)) = cols.first() {
+                    let same_block = cols.iter().all(|(tid, _)| *tid == first_tid);
+                    let block_path = if same_block {
+                        app.document.schema.block_path(first_tid).join(" › ")
+                    } else {
+                        t.address_bar.fallback_block.clone()
+                    };
+                    fmt2(&t.address_bar.col_multi, block_path, cols.len())
                 } else {
-                    fmt2(&t.address_bar.col_multi, block_path, fields.len())
+                    t.address_bar.no_selection.clone()
                 }
             } else {
                 match &app.active_target {
@@ -159,15 +168,21 @@ fn commit_address_bar(app: &mut EditorApp) {
     let Some(GridTarget::Cell(addr)) = app.active_target else {
         return;
     };
-    let kind = app
+    let (kind, col_fmt) = app
         .document
         .schema
         .find_field(addr.field_id)
-        .and_then(|(_, f)| f.scalar_kind())
-        .unwrap_or(ScalarKind::Text);
-    let parsed = parse_user_input(
+        .map(|(_, f)| {
+            (
+                f.scalar_kind().unwrap_or(ScalarKind::Text),
+                f.format.clone(),
+            )
+        })
+        .unwrap_or((ScalarKind::Text, Default::default()));
+    let parsed = parse_user_input_with_format(
         &app.address_bar_buffer,
         kind,
+        Some(&col_fmt),
         NaiveDate::current_system_year(),
     );
     if parsed.is_invalid() {

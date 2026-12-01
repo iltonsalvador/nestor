@@ -17,9 +17,11 @@
 
 //! Barra de status inferior com endereço, contagens, resumo rápido e avisos.
 
+use crate::icons::{draw_icon, Icon};
+use crate::prefs::{MAX_UI_ZOOM, MIN_UI_ZOOM};
 use crate::state::EditorApp;
 use crate::theme::Palette;
-use nestor_i18n::{fmt1, fmt2, fmt4};
+use nestor_i18n::{fmt1, fmt2, fmt4, Locale};
 use nestor_layout::GridTarget;
 use nestor_store::SyncWarningKind;
 use nestor_view::Selection;
@@ -35,7 +37,10 @@ pub fn draw_status_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(format!("⚠ {err}")).color(pal.invalid_fg));
+                    let (icon_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                    draw_icon(ui.painter(), icon_rect, Icon::Warning, pal.invalid_fg);
+                    ui.label(egui::RichText::new(err).color(pal.invalid_fg));
                     if ui.small_button(&t.status_bar.close).clicked() {
                         app.error_banner = None;
                     }
@@ -56,7 +61,12 @@ pub fn draw_status_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
             .inner_margin(egui::Margin::symmetric(8, 3))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.label(egui::RichText::new(format!("ℹ {warn_text}")).size(pal.fonts.small));
+                ui.horizontal(|ui| {
+                    let (icon_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(13.0, 13.0), egui::Sense::hover());
+                    draw_icon(ui.painter(), icon_rect, Icon::Info, pal.text_muted);
+                    ui.label(egui::RichText::new(warn_text).size(pal.fonts.small));
+                });
             });
     }
 
@@ -80,18 +90,28 @@ pub fn draw_status_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                     } else {
                         "—".to_string()
                     }
-                } else if let Some(Selection::Columns { type_id, fields }) = &app.view.selection {
-                    let block_path = app.document.schema.block_path(*type_id).join(" › ");
-                    if fields.len() == 1 {
-                        let fname = app
-                            .document
-                            .schema
-                            .find_field(fields[0])
-                            .map(|(_, f)| f.name.as_str())
-                            .unwrap_or(&t.address_bar.fallback_column);
-                        fmt2(&t.address_bar.col_single, block_path, fname)
+                } else if let Some(Selection::Columns(cols)) = &app.view.selection {
+                    if let Some(&(first_tid, first_fid)) = cols.first() {
+                        let block_path = app.document.schema.block_path(first_tid).join(" › ");
+                        if cols.len() == 1 {
+                            let fname = app
+                                .document
+                                .schema
+                                .find_field(first_fid)
+                                .map(|(_, f)| f.name.as_str())
+                                .unwrap_or(&t.address_bar.fallback_column);
+                            fmt2(&t.address_bar.col_single, block_path, fname)
+                        } else if cols.iter().all(|(tid, _)| *tid == first_tid) {
+                            fmt2(&t.address_bar.col_multi, block_path, cols.len())
+                        } else {
+                            fmt2(
+                                &t.address_bar.col_multi,
+                                &t.address_bar.fallback_block,
+                                cols.len(),
+                            )
+                        }
                     } else {
-                        fmt2(&t.address_bar.col_multi, block_path, fields.len())
+                        String::new()
                     }
                 } else {
                     match &app.active_target {
@@ -121,16 +141,36 @@ pub fn draw_status_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                     .type_def(app.document.schema.root_type)
                     .map(|td| td.name.to_lowercase())
                     .unwrap_or_else(|| t.status_bar.fallback_records_plural.clone());
-                let counts_text = if app.view.has_active_filters() || hidden_total > 0 {
+                let vis_s = format_int_grouped(vis_roots, app.locale);
+                let tot_s = format_int_grouped(tot_roots, app.locale);
+                let counts_text = if app.view.has_active_filters() {
+                    if hidden_total > 0 {
+                        fmt4(
+                            &t.status_bar.counts_filtered,
+                            &vis_s,
+                            &tot_s,
+                            root_name,
+                            format_int_grouped(hidden_total, app.locale),
+                        )
+                    } else {
+                        fmt4(
+                            &t.status_bar.counts_filtered_active,
+                            &vis_s,
+                            &tot_s,
+                            root_name,
+                            "",
+                        )
+                    }
+                } else if hidden_total > 0 {
                     fmt4(
                         &t.status_bar.counts_filtered,
-                        vis_roots,
-                        tot_roots,
+                        &vis_s,
+                        &tot_s,
                         root_name,
-                        hidden_total,
+                        format_int_grouped(hidden_total, app.locale),
                     )
                 } else {
-                    fmt1(&t.status_bar.counts_total, tot_roots)
+                    fmt1(&t.status_bar.counts_total, &tot_s)
                 };
                 ui.label(
                     egui::RichText::new(counts_text)
@@ -147,6 +187,50 @@ pub fn draw_status_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // Zoom controls on the far right (RTL places first item rightmost).
+                    let zoom_pct = (app.ui_zoom * 100.0).round() as i32;
+                    let can_zoom_in = app.ui_zoom + 0.001 < MAX_UI_ZOOM;
+                    let can_zoom_out = app.ui_zoom - 0.001 > MIN_UI_ZOOM;
+                    if ui
+                        .add_enabled(
+                            can_zoom_in,
+                            egui::Button::new(egui::RichText::new("+").size(pal.fonts.small))
+                                .min_size(egui::vec2(20.0, 18.0)),
+                        )
+                        .on_hover_text(&t.status_bar.zoom_in_tip)
+                        .clicked()
+                    {
+                        app.set_ui_zoom(ui.ctx(), app.ui_zoom + 0.1);
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(format!("{zoom_pct}%"))
+                                    .size(pal.fonts.small)
+                                    .color(pal.text_muted),
+                            )
+                            .frame(false)
+                            .min_size(egui::vec2(40.0, 18.0)),
+                        )
+                        .on_hover_text(&t.status_bar.zoom_reset_tip)
+                        .clicked()
+                    {
+                        app.set_ui_zoom(ui.ctx(), 1.0);
+                    }
+                    if ui
+                        .add_enabled(
+                            can_zoom_out,
+                            egui::Button::new(egui::RichText::new("−").size(pal.fonts.small))
+                                .min_size(egui::vec2(20.0, 18.0)),
+                        )
+                        .on_hover_text(&t.status_bar.zoom_out_tip)
+                        .clicked()
+                    {
+                        app.set_ui_zoom(ui.ctx(), app.ui_zoom - 0.1);
+                    }
+
+                    ui.separator();
+
                     ui.label(
                         egui::RichText::new(&t.status_bar.local_mode)
                             .size(pal.fonts.small)
@@ -154,18 +238,22 @@ pub fn draw_status_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                     );
                     ui.separator();
 
-                    let saved_text = if app.history.is_dirty() {
-                        egui::RichText::new(&t.status_bar.unsaved)
-                            .size(pal.fonts.small)
-                            .color(pal.invalid_fg)
-                            .strong()
+                    let unsaved = app.has_unsaved_changes();
+                    let (dot_color, saved_label) = if unsaved {
+                        (pal.invalid_fg, &t.status_bar.unsaved)
                     } else {
-                        egui::RichText::new(&t.status_bar.saved)
-                            .size(pal.fonts.small)
-                            .color(pal.text_accent)
-                            .strong()
+                        (pal.text_accent, &t.status_bar.saved)
                     };
-                    ui.label(saved_text);
+                    ui.label(
+                        egui::RichText::new(saved_label)
+                            .size(pal.fonts.small)
+                            .color(dot_color)
+                            .strong(),
+                    );
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                    ui.painter()
+                        .circle_filled(dot_rect.center(), 3.5, dot_color);
                     ui.separator();
 
                     let (cur, total) = app.history.position();
@@ -182,4 +270,25 @@ pub fn draw_status_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                 });
             });
         });
+}
+
+fn format_int_grouped(n: usize, locale: Locale) -> String {
+    let sep = match locale {
+        Locale::PtBr => '.',
+        Locale::En => ',',
+    };
+    let s = n.to_string();
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    if len <= 3 {
+        return s;
+    }
+    let mut out = String::with_capacity(len + len / 3);
+    for (idx, &b) in bytes.iter().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push(sep);
+        }
+        out.push(b as char);
+    }
+    out
 }

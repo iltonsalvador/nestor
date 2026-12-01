@@ -192,10 +192,7 @@ pub fn import_json(
         .map(|t| t.id)
         .ok_or_else(|| ImportExportError::UnsupportedStructure("tipo raiz vazio".into()))?;
     let types_map: HashMap<TypeId, TypeDef> = type_defs.into_values().map(|t| (t.id, t)).collect();
-    let schema = Schema {
-        root_type: root_tid,
-        types: types_map,
-    };
+    let schema = Schema::from_types(root_tid, types_map);
 
     let mut doc = Document::from_parts(&opts.title, schema);
     let mut imported_records = 0usize;
@@ -282,6 +279,13 @@ fn value_to_json(val: &Value) -> JsonVal {
             }
         }
         Value::Date(d) => JsonVal::String(d.format_iso()),
+        Value::Time(s) => JsonVal::String(nestor_core::format_time_hms(*s)),
+        Value::DateTime { date, seconds } => JsonVal::String(format!(
+            "{}T{}",
+            date.format_iso(),
+            nestor_core::format_time_hms(*seconds)
+        )),
+        Value::Duration(secs) => JsonVal::String(nestor_core::format_duration_hms(*secs)),
         Value::Boolean(b) => JsonVal::Bool(*b),
         Value::Invalid { raw, .. } => JsonVal::String(raw.clone()),
     }

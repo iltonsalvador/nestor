@@ -79,6 +79,14 @@ define_id!(
     OperationId,
     "Identificador global de uma operação serializável."
 );
+define_id!(
+    ColumnGroupId,
+    "Identificador global de um grupo hierárquico de colunas."
+);
+define_id!(
+    CustomFormatId,
+    "Identificador global de um formato personalizado salvo no schema."
+);
 
 /// Endereço canônico de uma célula na grade, independente de nome ou posição visual.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

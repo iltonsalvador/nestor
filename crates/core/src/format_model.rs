@@ -26,19 +26,100 @@ pub enum Alignment {
     Right,
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NegativeStyle {
+    #[default]
+    Minus,
+    Parens,
+    RedMinus,
+    RedParens,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CurrencyPosition {
+    #[default]
+    Prefix,
+    Suffix,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BoolFormat {
+    YesNo,
+    TrueFalse,
+    Checkbox,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SpecialFormat {
+    Cpf,
+    Cnpj,
+    Cep,
+    PhoneBr,
+    Url,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NumberFormat {
     General,
     Integer,
     Decimal(u8),
-    Currency { symbol: String, decimals: u8 },
+    Thousands {
+        decimals: u8,
+        #[serde(default)]
+        negative: NegativeStyle,
+    },
+    Percent {
+        decimals: u8,
+    },
+    Scientific {
+        decimals: u8,
+    },
+    Currency {
+        symbol: String,
+        decimals: u8,
+        #[serde(default)]
+        position: CurrencyPosition,
+        #[serde(default)]
+        negative: NegativeStyle,
+    },
+    Accounting {
+        symbol: String,
+        decimals: u8,
+    },
+    Fraction,
+    Custom {
+        canonical: String,
+    },
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+impl NumberFormat {
+    #[must_use]
+    pub fn currency(symbol: impl Into<String>, decimals: u8) -> Self {
+        Self::Currency {
+            symbol: symbol.into(),
+            decimals,
+            position: CurrencyPosition::Prefix,
+            negative: NegativeStyle::Minus,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DateFormat {
     PtBr,
+    PtBrShortYear,
+    DayMonthNameYear,
+    LongPtBr,
+    WeekdayDayMonth,
+    MonthShortYear,
+    YearOnly,
     Iso,
     MonthYear,
+    TimeHm,
+    TimeHms,
+    DateTimePtBr,
+    DurationHms,
+    Custom { canonical: String },
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -63,6 +144,14 @@ pub struct Format {
     pub background: Option<ColorRgba>,
     pub wrap: Option<bool>,
     pub monospace: Option<bool>,
+    #[serde(default)]
+    pub bool_format: Option<BoolFormat>,
+    #[serde(default)]
+    pub special_format: Option<SpecialFormat>,
+    #[serde(default)]
+    pub force_text: Option<bool>,
+    #[serde(default)]
+    pub custom_format: Option<String>,
 }
 
 impl Format {
@@ -77,6 +166,10 @@ impl Format {
             && self.background.is_none()
             && self.wrap.is_none()
             && self.monospace.is_none()
+            && self.bool_format.is_none()
+            && self.special_format.is_none()
+            && self.force_text.is_none()
+            && self.custom_format.is_none()
     }
 
     /// Combina esta formatação sobre uma base, preservando propriedades definidas aqui.
@@ -88,13 +181,23 @@ impl Format {
                 .number_format
                 .clone()
                 .or_else(|| base.number_format.clone()),
-            date_format: self.date_format.or(base.date_format),
+            date_format: self
+                .date_format
+                .clone()
+                .or_else(|| base.date_format.clone()),
             bold: self.bold.or(base.bold),
             italic: self.italic.or(base.italic),
             foreground: self.foreground.or(base.foreground),
             background: self.background.or(base.background),
             wrap: self.wrap.or(base.wrap),
             monospace: self.monospace.or(base.monospace),
+            bool_format: self.bool_format.or(base.bool_format),
+            special_format: self.special_format.or(base.special_format),
+            force_text: self.force_text.or(base.force_text),
+            custom_format: self
+                .custom_format
+                .clone()
+                .or_else(|| base.custom_format.clone()),
         }
     }
 }

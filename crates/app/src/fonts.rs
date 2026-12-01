@@ -120,6 +120,14 @@ impl UiFonts {
         }
         detect_platform_fonts()
     }
+
+    #[must_use]
+    pub fn with_user_override(self, grid_pt: Option<f32>) -> Self {
+        match grid_pt {
+            Some(pt) if pt.is_finite() && pt > 0.0 => Self::from_user_sizes(pt, Some(pt)),
+            _ => self,
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]

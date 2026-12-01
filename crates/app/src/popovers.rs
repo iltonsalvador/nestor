@@ -15,33 +15,41 @@
 // You should have received a copy of the GNU General Public License
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
-//! Popovers (Filtro/Ordenação estilo Excel, Totais Σ, Menu de Contexto) e diálogos.
+//! Popovers e menus unificados (Filtro Excel, Totais Σ, Catálogo de Formatos, Personalizado, Menu de Contexto).
 
+use crate::icons::{draw_icon, Icon};
+use crate::menu::{
+    clamp_menu_pos, menu_footer_ok_cancel, menu_item, menu_item_nav, menu_section_label,
+    menu_separator, menu_surface_frame, primary_green_button, secondary_button, MenuItem,
+};
+use crate::prefs::{MAX_GRID_FONT_SIZE, MIN_GRID_FONT_SIZE};
 use crate::state::{ActiveDialog, ContextTarget, EditorApp, RibbonPopoverKind};
 use crate::theme::Palette;
 use nestor_core::{
-    ColorRgba, DataOp, FieldDef, FieldKind, Operation, RecordSubtree, ScalarKind, SchemaOp, TypeDef,
+    Alignment, BoolFormat, ColorRgba, CurrencyPosition, DataOp, DateFormat, Decimal, FieldKind,
+    ListOption, NaiveDate, NegativeStyle, NumberFormat, Operation, RecordSubtree, ScalarKind,
+    SchemaOp, SpecialFormat, Value,
+};
+use nestor_format::{
+    apply_custom_format, format_value_with_locale, localized_to_canonical, parse_user_input,
+    resolve_format, validate_custom_format,
 };
 use nestor_i18n::{fmt1, fmt2, fmt3, Locale};
 use nestor_import_export::{build_paste_batch, MAX_IMPORT_BYTES};
 use nestor_layout::{GridTarget, LayoutMetrics, MAX_ROW_HEIGHT, MIN_ROW_HEIGHT, ROW_HEIGHT};
 use nestor_store::Store;
-use nestor_view::{AggKind, BlockSort, ColumnFilter, FilterCondition, FilterOp, SortDirection};
+use nestor_view::{
+    AggKind, BlockSort, ColumnFilter, FilterCondition, FilterOp, Selection, SortDirection,
+};
 
 pub fn draw_popovers_and_dialogs(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
     draw_ribbon_popover(ctx, app, pal);
     draw_filter_popover(ctx, app, pal);
-    draw_agg_popover(ctx, app);
+    draw_agg_popover(ctx, app, pal);
     draw_context_menu(ctx, app, pal);
-    draw_active_dialog(ctx, app);
-}
-
-fn clamp_popup_pos(ctx: &egui::Context, pos: egui::Pos2, width: f32, height: f32) -> egui::Pos2 {
-    let screen = ctx.screen_rect();
-    egui::pos2(
-        pos.x.clamp(8.0, (screen.right() - width - 8.0).max(8.0)),
-        pos.y.clamp(8.0, (screen.bottom() - height - 8.0).max(8.0)),
-    )
+    draw_column_config_popover(ctx, app, pal);
+    draw_custom_format_popover(ctx, app, pal);
+    draw_active_dialog(ctx, app, pal);
 }
 
 fn draw_filter_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
@@ -54,235 +62,335 @@ fn draw_filter_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) 
     let mut sort_to_apply: Option<SortDirection> = None;
     let mut clear_col_filter = false;
 
-    let col_info = app
-        .document
-        .schema
-        .find_field(st.field_id)
-        .map(|(tid, f)| (tid, f.name.clone()));
+    let col_info = app.document.schema.find_field(st.field_id).map(|(tid, f)| {
+        (
+            tid,
+            f.name.clone(),
+            f.scalar_kind().unwrap_or(ScalarKind::Text),
+            f.format.clone(),
+        )
+    });
 
-    let anchor = clamp_popup_pos(ctx, st.anchor_pos, 456.0, 300.0);
-    let prev_combo_rect = st.last_combo_rect;
-    let mut cur_combo_rect: Option<egui::Rect> = None;
+    let active_sort = col_info
+        .as_ref()
+        .and_then(|(tid, _, _, _)| app.view.sorts.get(tid))
+        .filter(|s| s.field_id == st.field_id)
+        .map(|s| s.direction);
+    let has_col_filter = app
+        .view
+        .filters
+        .get(&st.field_id)
+        .is_some_and(|f| !f.is_noop());
+
+    let anchor = clamp_menu_pos(ctx, st.anchor_pos, 310.0, 440.0);
+    let ops = FilterOp::all();
+    let loc = app.number_locale();
 
     let resp = egui::Area::new(egui::Id::new("excel_filter_popover"))
         .order(egui::Order::Foreground)
         .fixed_pos(anchor)
         .show(ctx, |ui| {
-            egui::Frame::popup(ui.style())
-                .fill(if pal.dark_mode {
-                    egui::Color32::from_rgb(38, 40, 44)
+            menu_surface_frame(pal).show(ui, |ui| {
+                ui.set_width(296.0);
+                ui.spacing_mut().item_spacing.y = 3.0;
+
+                menu_section_label(ui, &t.filter.sec_sort, pal);
+                if menu_item(
+                    ui,
+                    MenuItem::new(&t.filter.sort_az)
+                        .icon(Icon::SortAZ)
+                        .checked(active_sort == Some(SortDirection::Asc)),
+                    pal,
+                )
+                .1
+                {
+                    sort_to_apply = Some(SortDirection::Asc);
+                    keep_open = false;
+                }
+                if menu_item(
+                    ui,
+                    MenuItem::new(&t.filter.sort_za)
+                        .icon(Icon::SortZA)
+                        .checked(active_sort == Some(SortDirection::Desc)),
+                    pal,
+                )
+                .1
+                {
+                    sort_to_apply = Some(SortDirection::Desc);
+                    keep_open = false;
+                }
+
+                menu_separator(ui, pal);
+                menu_section_label(ui, &t.filter.sec_filter, pal);
+
+                if menu_item(
+                    ui,
+                    MenuItem::new(&t.filter.clear_column_filter)
+                        .icon(Icon::FilterClear)
+                        .enabled(has_col_filter || active_sort.is_some())
+                        .disabled_tip(&t.filter.none_option),
+                    pal,
+                )
+                .1
+                {
+                    clear_col_filter = true;
+                    keep_open = false;
+                }
+
+                let cond_label = if st.cond_op_idx > 0 {
+                    format!(
+                        "{}: {}",
+                        t.filter.condition_submenu,
+                        app.filter_op_label(ops[st.cond_op_idx - 1])
+                    )
                 } else {
-                    egui::Color32::WHITE
-                })
-                .inner_margin(egui::Margin::same(10))
-                .show(ui, |ui| {
-                    ui.set_width(440.0);
-                    ui.set_max_width(440.0);
-                    let title = col_info
-                        .as_ref()
-                        .map(|(_, n)| fmt1(&t.filter.title_named, n))
-                        .unwrap_or_else(|| t.filter.title_default.clone());
-                    ui.strong(title);
-                    ui.separator();
+                    t.filter.condition_submenu.clone()
+                };
+                if menu_item(
+                    ui,
+                    MenuItem::new(&cond_label)
+                        .icon(Icon::Filter)
+                        .submenu(true)
+                        .checked(st.cond_op_idx > 0),
+                    pal,
+                )
+                .1
+                {
+                    st.cond_expanded = !st.cond_expanded;
+                }
 
-                    ui.horizontal_top(|ui| {
-                        // Coluna esquerda: Ordenação e Condição
-                        let left_resp = ui.vertical(|ui| {
-                            ui.set_width(200.0);
-                            if ui.button(&t.filter.sort_az).clicked() {
-                                sort_to_apply = Some(SortDirection::Asc);
-                                keep_open = false;
-                            }
-                            if ui.button(&t.filter.sort_za).clicked() {
-                                sort_to_apply = Some(SortDirection::Desc);
-                                keep_open = false;
-                            }
-                            ui.separator();
-                            if ui.button(&t.filter.clear_column_filter).clicked() {
-                                clear_col_filter = true;
-                                keep_open = false;
-                            }
-                            ui.add_space(4.0);
-                            ui.label(&t.filter.condition_label);
-                            let ops = FilterOp::all();
-                            let cur_label = if st.cond_op_idx == 0 {
-                                &t.filter.none_option
-                            } else {
-                                app.filter_op_label(ops[st.cond_op_idx - 1])
-                            };
-                            egui::ComboBox::from_id_salt("filter_op_combo")
-                                .selected_text(cur_label)
-                                .width(190.0)
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut st.cond_op_idx,
-                                        0,
-                                        &t.filter.none_option,
-                                    );
-                                    for (i, &op) in ops.iter().enumerate() {
-                                        ui.selectable_value(
-                                            &mut st.cond_op_idx,
-                                            i + 1,
-                                            app.filter_op_label(op),
-                                        );
-                                    }
-                                    cur_combo_rect = Some(ui.min_rect().expand(12.0));
-                                });
-                            if st.cond_op_idx > 0 && ops[st.cond_op_idx - 1].needs_operand() {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut st.cond_operand)
-                                        .desired_width(190.0)
-                                        .hint_text(&t.filter.value_hint),
-                                );
-                            }
-                            ui.add_space(4.0);
-                            ui.label(
-                                egui::RichText::new(&t.filter.operators_hint)
-                                    .size(pal.fonts.small)
-                                    .color(pal.text_muted),
-                            );
-                        });
-
-                        let sep_x = ui.cursor().left() + 4.0;
-                        ui.add_space(9.0);
-
-                        // Coluna direita: Busca e Valores distintos
-                        let right_resp = ui.vertical(|ui| {
-                            ui.set_width(220.0);
-                            ui.add(
-                                egui::TextEdit::singleline(&mut st.search_text)
-                                    .desired_width(214.0)
-                                    .hint_text(&t.filter.search_hint),
-                            );
-
-                            if ui
-                                .checkbox(&mut st.all_selected, &t.filter.select_all)
-                                .changed()
+                if st.cond_expanded {
+                    egui::Frame::new()
+                        .fill(pal.band_odd)
+                        .stroke(egui::Stroke::new(1.0_f32, pal.ribbon_border))
+                        .corner_radius(egui::CornerRadius::same(5))
+                        .inner_margin(egui::Margin::same(6))
+                        .show(ui, |ui| {
+                            if menu_item(
+                                ui,
+                                MenuItem::new(&t.filter.none_option).checked(st.cond_op_idx == 0),
+                                pal,
+                            )
+                            .1
                             {
-                                if st.all_selected {
-                                    st.selected_distinct =
-                                        st.distinct_items.iter().map(|(s, _)| s.clone()).collect();
-                                    st.include_empty = true;
-                                } else {
-                                    st.selected_distinct.clear();
-                                    st.include_empty = false;
+                                st.cond_op_idx = 0;
+                                st.cond_expanded = false;
+                            }
+                            for (i, &op) in ops.iter().enumerate() {
+                                if menu_item(
+                                    ui,
+                                    MenuItem::new(app.filter_op_label(op))
+                                        .checked(st.cond_op_idx == i + 1),
+                                    pal,
+                                )
+                                .1
+                                {
+                                    st.cond_op_idx = i + 1;
+                                    if !op.needs_operand() {
+                                        st.cond_expanded = false;
+                                    }
                                 }
                             }
-
-                            let search_q = st.search_text.trim().to_lowercase();
-                            egui::ScrollArea::vertical()
-                                .id_salt("filter_distinct_scroll")
-                                .min_scrolled_height(120.0)
-                                .max_height(150.0)
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| {
-                                    for (val_str, count) in &st.distinct_items {
-                                        if !search_q.is_empty()
-                                            && !val_str.to_lowercase().contains(&search_q)
-                                        {
-                                            continue;
-                                        }
-                                        let mut checked = st.selected_distinct.contains(val_str);
-                                        ui.horizontal(|ui| {
-                                            ui.set_width(204.0);
-                                            if ui.checkbox(&mut checked, val_str).changed() {
-                                                if checked {
-                                                    st.selected_distinct.insert(val_str.clone());
-                                                } else {
-                                                    st.selected_distinct.remove(val_str);
-                                                    st.all_selected = false;
-                                                }
-                                            }
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    ui.label(
-                                                        egui::RichText::new(format!("({count})"))
-                                                            .size(pal.fonts.small)
-                                                            .color(pal.text_muted),
-                                                    );
-                                                },
-                                            );
-                                        });
-                                    }
-                                    if st.empty_count > 0
-                                        && (search_q.is_empty()
-                                            || t.filter.empty_search_keyword.contains(&search_q))
-                                    {
-                                        ui.horizontal(|ui| {
-                                            ui.set_width(204.0);
-                                            if ui
-                                                .checkbox(
-                                                    &mut st.include_empty,
-                                                    &t.filter.empty_item,
-                                                )
-                                                .changed()
-                                                && !st.include_empty
-                                            {
-                                                st.all_selected = false;
-                                            }
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    ui.label(
-                                                        egui::RichText::new(format!(
-                                                            "({})",
-                                                            st.empty_count
-                                                        ))
-                                                        .size(pal.fonts.small)
-                                                        .color(pal.text_muted),
-                                                    );
-                                                },
-                                            );
-                                        });
-                                    }
-                                });
                         });
+                }
 
-                        let sep_top = left_resp
-                            .response
-                            .rect
-                            .top()
-                            .min(right_resp.response.rect.top());
-                        let sep_bottom = left_resp
-                            .response
-                            .rect
-                            .bottom()
-                            .max(right_resp.response.rect.bottom());
-                        ui.painter().line_segment(
-                            [egui::pos2(sep_x, sep_top), egui::pos2(sep_x, sep_bottom)],
-                            egui::Stroke::new(1.0_f32, pal.ribbon_border),
+                if st.cond_op_idx > 0 && ops[st.cond_op_idx - 1].needs_operand() {
+                    ui.horizontal(|ui| {
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut st.cond_operand)
+                                .desired_width(276.0)
+                                .hint_text(&t.filter.value_hint),
                         );
                     });
+                }
 
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.set_width(440.0);
-                        ui.checkbox(&mut st.show_empty_parents, &t.filter.show_empty_parents);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button(&t.filter.cancel).clicked() {
-                                keep_open = false;
-                            }
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new(&t.filter.ok)
-                                            .color(egui::Color32::WHITE)
-                                            .strong(),
-                                    )
-                                    .fill(pal.accent),
-                                )
-                                .clicked()
-                            {
-                                apply_filter = true;
-                                keep_open = false;
+                menu_separator(ui, pal);
+
+                // Caixa de busca com lupa vetorial e botão limpar (R81)
+                egui::Frame::new()
+                    .fill(pal.band_odd)
+                    .stroke(egui::Stroke::new(1.0_f32, pal.ribbon_border))
+                    .corner_radius(egui::CornerRadius::same(4))
+                    .inner_margin(egui::Margin::symmetric(6, 3))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (sr, _) = ui
+                                .allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                            draw_icon(ui.painter(), sr, Icon::Search, pal.text_muted);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut st.search_text)
+                                    .frame(false)
+                                    .desired_width(230.0)
+                                    .hint_text(&t.filter.search_hint),
+                            );
+                            if !st.search_text.is_empty() {
+                                let (cr, cresp) = ui.allocate_exact_size(
+                                    egui::vec2(14.0, 14.0),
+                                    egui::Sense::click(),
+                                );
+                                draw_icon(ui.painter(), cr, Icon::Close, pal.text_muted);
+                                if cresp.clicked() {
+                                    st.search_text.clear();
+                                }
                             }
                         });
                     });
-                });
-        });
 
-    st.last_combo_rect = cur_combo_rect;
+                let search_q = st.search_text.trim().to_lowercase();
+                let (sk, col_fmt) = col_info
+                    .as_ref()
+                    .map(|(_, _, k, f)| (*k, f.clone()))
+                    .unwrap_or((ScalarKind::Text, Default::default()));
+                let resolved_col_fmt = resolve_format(None, Some(&col_fmt), sk);
+                let year = NaiveDate::current_system_year();
+
+                // Índice filtrado com rótulo formatado como a coluna (R81)
+                let mut filtered_rows: Vec<(String, String, usize)> = Vec::new();
+                for (raw_val, count) in &st.distinct_items {
+                    let parsed = parse_user_input(raw_val, sk, year);
+                    let display = if parsed.is_invalid() {
+                        raw_val.clone()
+                    } else {
+                        let d = format_value_with_locale(&parsed, &resolved_col_fmt, loc);
+                        if d.is_empty() {
+                            raw_val.clone()
+                        } else {
+                            d
+                        }
+                    };
+                    if search_q.is_empty()
+                        || display.to_lowercase().contains(&search_q)
+                        || raw_val.to_lowercase().contains(&search_q)
+                    {
+                        filtered_rows.push((raw_val.clone(), display, *count));
+                    }
+                }
+                let show_empty_row = st.empty_count > 0
+                    && (search_q.is_empty() || t.filter.empty_search_keyword.contains(&search_q));
+
+                let total_selectable = st.distinct_items.len() + usize::from(st.empty_count > 0);
+                let selected_cnt = st.selected_distinct.len()
+                    + usize::from(st.empty_count > 0 && st.include_empty);
+                st.all_selected = selected_cnt == total_selectable && total_selectable > 0;
+                let tri_state = if selected_cnt == 0 {
+                    None
+                } else if selected_cnt >= total_selectable {
+                    Some(true)
+                } else {
+                    Some(false)
+                };
+
+                // (Selecionar tudo) com estado indeterminado + resumo (R81 / R83)
+                ui.horizontal(|ui| {
+                    if tri_state_checkbox(ui, tri_state, &t.filter.select_all, pal) {
+                        let next_all = tri_state != Some(true);
+                        if next_all {
+                            st.selected_distinct =
+                                st.distinct_items.iter().map(|(s, _)| s.clone()).collect();
+                            st.include_empty = true;
+                        } else {
+                            st.selected_distinct.clear();
+                            st.include_empty = false;
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(fmt2(
+                                &t.filter.selected_summary,
+                                selected_cnt,
+                                total_selectable,
+                            ))
+                            .size(pal.fonts.small)
+                            .color(pal.text_muted),
+                        );
+                    });
+                });
+
+                // Lista virtualizada (R81)
+                let total_rows = filtered_rows.len() + usize::from(show_empty_row);
+                let row_h = 22.0_f32;
+                egui::ScrollArea::vertical()
+                    .id_salt("filter_distinct_scroll")
+                    .min_scrolled_height(130.0)
+                    .max_height(165.0)
+                    .auto_shrink([false, true])
+                    .show_rows(ui, row_h, total_rows, |ui, row_range| {
+                        for r_idx in row_range {
+                            if r_idx < filtered_rows.len() {
+                                let (raw_val, display, count) = &filtered_rows[r_idx];
+                                let mut checked = st.selected_distinct.contains(raw_val);
+                                ui.horizontal(|ui| {
+                                    ui.set_height(row_h - 2.0);
+                                    if custom_checkbox(ui, checked, display, pal) {
+                                        checked = !checked;
+                                        if checked {
+                                            st.selected_distinct.insert(raw_val.clone());
+                                        } else {
+                                            st.selected_distinct.remove(raw_val);
+                                        }
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new(format!("{count}"))
+                                                    .size(pal.fonts.small)
+                                                    .color(pal.text_muted),
+                                            );
+                                        },
+                                    );
+                                });
+                            } else if show_empty_row {
+                                ui.horizontal(|ui| {
+                                    ui.set_height(row_h - 2.0);
+                                    if custom_checkbox(
+                                        ui,
+                                        st.include_empty,
+                                        &t.filter.empty_item,
+                                        pal,
+                                    ) {
+                                        st.include_empty = !st.include_empty;
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new(format!("{}", st.empty_count))
+                                                    .size(pal.fonts.small)
+                                                    .color(pal.text_muted),
+                                            );
+                                        },
+                                    );
+                                });
+                            }
+                        }
+                    });
+
+                menu_separator(ui, pal);
+
+                // Rodapé: ativo em blocos filhos; desabilitado só no raiz com dica (R82)
+                let is_child_block = col_info
+                    .as_ref()
+                    .is_some_and(|(tid, _, _, _)| *tid != app.document.schema.root_type);
+                ui.add_enabled_ui(is_child_block, |ui| {
+                    ui.checkbox(&mut st.show_empty_parents, &t.filter.show_empty_parents);
+                })
+                .response
+                .on_disabled_hover_text(&t.filter.root_parent_disabled_tip);
+
+                ui.add_space(4.0);
+                let (cancel_clicked, ok_clicked) =
+                    menu_footer_ok_cancel(ui, &t.filter.cancel, &t.filter.ok, pal);
+                if cancel_clicked {
+                    keep_open = false;
+                }
+                if ok_clicked {
+                    apply_filter = true;
+                    keep_open = false;
+                }
+            });
+        });
 
     if st.just_opened {
         st.just_opened = false;
@@ -298,10 +406,7 @@ fn draw_filter_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) 
                 .or_else(|| i.pointer.hover_pos())
                 .unwrap_or(egui::Pos2::ZERO)
         });
-        let in_popover = resp.response.rect.contains(pos);
-        let in_combo = cur_combo_rect.is_some_and(|r| r.contains(pos))
-            || prev_combo_rect.is_some_and(|r| r.contains(pos));
-        if !in_popover && !in_combo {
+        if !resp.response.rect.contains(pos) {
             keep_open = false;
             apply_filter = false;
             sort_to_apply = None;
@@ -318,7 +423,7 @@ fn draw_filter_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) 
     }
 
     if let Some(dir) = sort_to_apply {
-        if let Some((tid, _)) = col_info {
+        if let Some((tid, _, _, _)) = col_info {
             app.view.sorts.insert(
                 tid,
                 BlockSort {
@@ -330,7 +435,7 @@ fn draw_filter_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) 
         }
     } else if clear_col_filter {
         app.view.filters.remove(&st.field_id);
-        if let Some((tid, _)) = col_info {
+        if let Some((tid, _, _, _)) = col_info {
             if app
                 .view
                 .sorts
@@ -344,7 +449,7 @@ fn draw_filter_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) 
     } else if apply_filter {
         let condition = if st.cond_op_idx > 0 {
             Some(FilterCondition {
-                op: FilterOp::all()[st.cond_op_idx - 1],
+                op: ops[st.cond_op_idx - 1],
                 operand: st.cond_operand.clone(),
             })
         } else {
@@ -376,49 +481,135 @@ fn draw_filter_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) 
     }
 }
 
-fn draw_agg_popover(ctx: &egui::Context, app: &mut EditorApp) {
+fn tri_state_checkbox(ui: &mut egui::Ui, state: Option<bool>, label: &str, pal: &Palette) -> bool {
+    let w = 135.0;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 20.0), egui::Sense::click());
+    let box_r = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + 2.0, rect.center().y - 7.0),
+        egui::vec2(14.0, 14.0),
+    );
+    let filled = state.is_some();
+    ui.painter().rect(
+        box_r,
+        egui::CornerRadius::same(3),
+        if filled { pal.accent } else { pal.band_odd },
+        egui::Stroke::new(
+            1.0_f32,
+            if filled {
+                pal.accent
+            } else {
+                pal.ribbon_border
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    if state == Some(true) {
+        draw_icon(
+            ui.painter(),
+            box_r.shrink(2.0),
+            Icon::Check,
+            egui::Color32::WHITE,
+        );
+    } else if state == Some(false) {
+        draw_icon(
+            ui.painter(),
+            box_r.shrink(2.0),
+            Icon::CheckIndeterminate,
+            egui::Color32::WHITE,
+        );
+    }
+    ui.painter().text(
+        egui::pos2(box_r.right() + 6.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        pal.fonts.body_font(),
+        pal.text_primary,
+    );
+    resp.clicked()
+}
+
+fn custom_checkbox(ui: &mut egui::Ui, checked: bool, label: &str, pal: &Palette) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(215.0, 20.0), egui::Sense::click());
+    let box_r = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + 2.0, rect.center().y - 6.5),
+        egui::vec2(13.0, 13.0),
+    );
+    ui.painter().rect(
+        box_r,
+        egui::CornerRadius::same(3),
+        if checked { pal.accent } else { pal.band_odd },
+        egui::Stroke::new(
+            1.0_f32,
+            if checked {
+                pal.accent
+            } else {
+                pal.ribbon_border
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    if checked {
+        draw_icon(
+            ui.painter(),
+            box_r.shrink(1.8),
+            Icon::Check,
+            egui::Color32::WHITE,
+        );
+    }
+    let clip = ui.painter().with_clip_rect(rect);
+    clip.text(
+        egui::pos2(box_r.right() + 6.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        pal.fonts.body_font(),
+        pal.text_primary,
+    );
+    resp.clicked()
+}
+
+fn draw_agg_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
     let t = app.t();
     let Some(mut st) = app.agg_popover.take() else {
         return;
     };
     let mut keep_open = true;
-    let anchor = clamp_popup_pos(ctx, st.anchor_pos, 200.0, 230.0);
+    let anchor = clamp_menu_pos(ctx, st.anchor_pos, 220.0, 260.0);
     let resp = egui::Area::new(egui::Id::new("agg_popover"))
         .order(egui::Order::Foreground)
         .fixed_pos(anchor)
         .show(ctx, |ui| {
-            egui::Frame::popup(ui.style())
-                .inner_margin(egui::Margin::same(8))
-                .show(ui, |ui| {
-                    ui.set_width(190.0);
-                    ui.strong(&t.aggregations.title);
-                    ui.separator();
-                    let active = app
-                        .view
-                        .aggregations
-                        .get(&st.field_id)
-                        .cloned()
-                        .unwrap_or_default();
-                    for &kind in AggKind::all() {
-                        let mut on = active.contains(&kind);
-                        if ui.checkbox(&mut on, app.agg_kind_label(kind)).changed() {
-                            app.toggle_column_agg(st.field_id, kind);
-                        }
+            menu_surface_frame(pal).show(ui, |ui| {
+                ui.set_width(210.0);
+                menu_section_label(ui, &t.aggregations.title, pal);
+                let active = app
+                    .view
+                    .aggregations
+                    .get(&st.field_id)
+                    .cloned()
+                    .unwrap_or_default();
+                for &kind in AggKind::all() {
+                    let on = active.contains(&kind);
+                    if menu_item(ui, MenuItem::new(app.agg_kind_label(kind)).checked(on), pal).1 {
+                        app.toggle_column_agg(st.field_id, kind);
                     }
-                    ui.separator();
-                    if ui
-                        .checkbox(
-                            &mut app.view.include_filtered_in_totals,
-                            &t.aggregations.include_hidden,
-                        )
-                        .changed()
-                    {
-                        app.rebuild_view_and_layout();
-                    }
-                    if ui.button(&t.aggregations.close).clicked() {
-                        keep_open = false;
-                    }
-                });
+                }
+                menu_separator(ui, pal);
+                if menu_item(
+                    ui,
+                    MenuItem::new(&t.aggregations.include_hidden)
+                        .checked(app.view.include_filtered_in_totals),
+                    pal,
+                )
+                .1
+                {
+                    app.view.include_filtered_in_totals = !app.view.include_filtered_in_totals;
+                    app.rebuild_view_and_layout();
+                }
+                menu_separator(ui, pal);
+                if secondary_button(ui, &t.aggregations.close, pal).clicked() {
+                    keep_open = false;
+                }
+            });
         });
 
     if st.just_opened {
@@ -451,110 +642,151 @@ fn draw_context_menu(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
         return;
     };
     let mut keep_open = true;
+    let target = cm.target.clone();
+    cm.nav.begin_frame(ctx);
 
-    let anchor = clamp_popup_pos(ctx, cm.pos, 250.0, 320.0);
+    let anchor = clamp_menu_pos(ctx, cm.pos, 276.0, 380.0);
     let resp = egui::Area::new(egui::Id::new("grid_context_menu"))
         .order(egui::Order::Foreground)
         .fixed_pos(anchor)
         .show(ctx, |ui| {
-            egui::Frame::popup(ui.style())
-                .inner_margin(egui::Margin::same(6))
-                .show(ui, |ui| {
-                    ui.set_min_width(235.0);
-                    match &cm.target {
-                        ContextTarget::Cell { address } => {
-                            if menu_shortcut_btn(ui, &t.context_menu.cut, "Ctrl+X", pal).clicked() {
-                                app.copy_selection();
-                                app.clear_selected_cells();
-                                keep_open = false;
-                            }
-                            if menu_shortcut_btn(ui, &t.context_menu.copy_tsv, "Ctrl+C", pal)
-                                .clicked()
-                            {
-                                app.copy_selection();
-                                keep_open = false;
-                            }
-                            if menu_shortcut_btn(ui, &t.context_menu.paste, "Ctrl+V", pal).clicked()
-                            {
-                                app.paste_from_clipboard();
-                                keep_open = false;
-                            }
-                            ui.separator();
-                            if menu_shortcut_btn(ui, &t.context_menu.clear_content, "Delete", pal)
-                                .clicked()
-                            {
-                                app.clear_selected_cells();
-                                keep_open = false;
-                            }
-                            if ui.button(&t.context_menu.clear_cell_format).clicked() {
-                                app.clear_selection_formats();
-                                keep_open = false;
-                            }
-                            if ui.button(&t.context_menu.format_or_change_type).clicked() {
-                                if let Some((tid, fdef)) =
-                                    app.document.schema.find_field(address.field_id)
-                                {
-                                    let sk = fdef.scalar_kind().unwrap_or(ScalarKind::Text);
-                                    app.dialog = Some(ActiveDialog::ChangeFieldKind {
-                                        type_id: tid,
-                                        field_id: address.field_id,
-                                        current_kind: sk,
-                                        new_kind: sk,
-                                    });
-                                }
-                                keep_open = false;
-                            }
+            menu_surface_frame(pal).show(ui, |ui| {
+                ui.set_width(268.0);
+                let mut menu_item = |ui: &mut egui::Ui, spec: MenuItem<'_>, pal: &Palette| {
+                    menu_item_nav(ui, spec, pal, Some(&mut cm.nav))
+                };
+                match &target {
+                    ContextTarget::Cell { address } => {
+                        menu_section_label(ui, &t.context_menu.sec_clipboard, pal);
+                        if menu_item(
+                            ui,
+                            MenuItem::new(&t.context_menu.cut)
+                                .icon(Icon::Scissors)
+                                .shortcut("Ctrl+X"),
+                            pal,
+                        )
+                        .1
+                        {
+                            app.copy_selection();
+                            app.clear_selected_cells();
+                            keep_open = false;
                         }
-                        ContextTarget::RecordBar { record_id, type_id } => {
-                            let block_name = app
-                                .document
-                                .schema
-                                .type_def(*type_id)
-                                .map(|td| td.name.clone())
-                                .unwrap_or_else(|| t.context_menu.fallback_record.clone());
-                            ui.label(
-                                egui::RichText::new(fmt1(
-                                    &t.context_menu.record_bar_title,
-                                    block_name,
-                                ))
-                                .size(pal.fonts.small)
-                                .color(pal.text_muted)
-                                .strong(),
-                            );
-                            ui.separator();
-
-                            let is_sorted = app.view.sorts.contains_key(type_id);
-                            if ui
-                                .add_enabled(
-                                    !is_sorted,
-                                    egui::Button::new(&t.context_menu.insert_above),
-                                )
-                                .clicked()
+                        if menu_item(
+                            ui,
+                            MenuItem::new(&t.context_menu.copy_tsv)
+                                .icon(Icon::Copy)
+                                .shortcut("Ctrl+C"),
+                            pal,
+                        )
+                        .1
+                        {
+                            app.copy_selection();
+                            keep_open = false;
+                        }
+                        if menu_item(
+                            ui,
+                            MenuItem::new(&t.context_menu.paste)
+                                .icon(Icon::Paste)
+                                .shortcut("Ctrl+V"),
+                            pal,
+                        )
+                        .1
+                        {
+                            app.paste_from_clipboard();
+                            keep_open = false;
+                        }
+                        menu_separator(ui, pal);
+                        menu_section_label(ui, &t.context_menu.sec_format, pal);
+                        if menu_item(
+                            ui,
+                            MenuItem::new(&t.context_menu.clear_content)
+                                .icon(Icon::Eraser)
+                                .shortcut("Delete"),
+                            pal,
+                        )
+                        .1
+                        {
+                            app.clear_selected_cells();
+                            keep_open = false;
+                        }
+                        if menu_item(
+                            ui,
+                            MenuItem::new(&t.context_menu.clear_cell_format)
+                                .icon(Icon::EraserBrush),
+                            pal,
+                        )
+                        .1
+                        {
+                            app.clear_selection_formats();
+                            keep_open = false;
+                        }
+                        if menu_item(
+                            ui,
+                            MenuItem::new(&t.context_menu.col_config_popover)
+                                .icon(Icon::ColumnGear),
+                            pal,
+                        )
+                        .1
+                        {
+                            if let Some((tid, _)) = app.document.schema.find_field(address.field_id)
                             {
-                                app.insert_sibling_record(*record_id, false);
-                                keep_open = false;
+                                app.open_column_config_popover(tid, address.field_id, cm.pos);
                             }
-                            if ui
-                                .add_enabled(
-                                    !is_sorted,
-                                    egui::Button::new(&t.context_menu.insert_below),
-                                )
-                                .clicked()
-                            {
-                                app.insert_sibling_record(*record_id, true);
-                                keep_open = false;
-                            }
-                            if is_sorted && ui.button(&t.context_menu.insert_at_end).clicked() {
-                                app.insert_sibling_record(*record_id, true);
-                                keep_open = false;
-                            }
-
-                            let list_fields: Vec<(
-                                nestor_core::FieldId,
-                                String,
-                                nestor_core::TypeId,
-                            )> = app
-                                .document
+                            keep_open = false;
+                        }
+                    }
+                    ContextTarget::RecordBar { record_id, type_id } => {
+                        let block_name = app
+                            .document
+                            .schema
+                            .type_def(*type_id)
+                            .map(|td| td.name.clone())
+                            .unwrap_or_else(|| t.context_menu.fallback_record.clone());
+                        menu_section_label(
+                            ui,
+                            &fmt1(&t.context_menu.record_bar_title, block_name),
+                            pal,
+                        );
+                        let is_sorted = app.view.sorts.contains_key(type_id);
+                        if menu_item(
+                            ui,
+                            MenuItem::new(&t.context_menu.insert_above)
+                                .icon(Icon::ArrowUp)
+                                .enabled(!is_sorted)
+                                .disabled_tip(&t.context_menu.sorted_insert_hint),
+                            pal,
+                        )
+                        .1
+                        {
+                            app.insert_sibling_record(*record_id, false);
+                            keep_open = false;
+                        }
+                        if menu_item(
+                            ui,
+                            MenuItem::new(&t.context_menu.insert_below)
+                                .icon(Icon::ArrowDown)
+                                .enabled(!is_sorted)
+                                .disabled_tip(&t.context_menu.sorted_insert_hint),
+                            pal,
+                        )
+                        .1
+                        {
+                            app.insert_sibling_record(*record_id, true);
+                            keep_open = false;
+                        }
+                        if is_sorted
+                            && menu_item(
+                                ui,
+                                MenuItem::new(&t.context_menu.insert_at_end).icon(Icon::ArrowDown),
+                                pal,
+                            )
+                            .1
+                        {
+                            app.insert_sibling_record(*record_id, true);
+                            keep_open = false;
+                        }
+                        let list_fields: Vec<(nestor_core::FieldId, String, nestor_core::TypeId)> =
+                            app.document
                                 .schema
                                 .type_def(*type_id)
                                 .map(|td| {
@@ -565,256 +797,442 @@ fn draw_context_menu(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
                                         .collect()
                                 })
                                 .unwrap_or_default();
-                            for (cfid, cname, ctid) in list_fields {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new(fmt1(
-                                                &t.context_menu.insert_child,
-                                                cname,
-                                            ))
-                                            .color(pal.text_accent)
-                                            .strong(),
-                                        )
-                                        .fill(pal.accent_soft),
-                                    )
-                                    .clicked()
-                                {
-                                    app.insert_child_record(*record_id, cfid, ctid);
-                                    keep_open = false;
-                                }
-                            }
-
-                            ui.separator();
-                            if menu_shortcut_btn(
-                                ui,
-                                &t.context_menu.select_record,
-                                "Shift+Space",
-                                pal,
-                            )
-                            .clicked()
-                            {
-                                app.select_record(*record_id, false, false);
+                        for (cfid, cname, ctid) in list_fields {
+                            let lbl = fmt1(&t.context_menu.insert_child, cname);
+                            if menu_item(ui, MenuItem::new(&lbl).icon(Icon::ArrowNested), pal).1 {
+                                app.insert_child_record(*record_id, cfid, ctid);
                                 keep_open = false;
                             }
-                            if menu_shortcut_btn(ui, &t.context_menu.copy_record, "Ctrl+C", pal)
-                                .clicked()
+                        }
+
+                        menu_separator(ui, pal);
+                        menu_section_label(ui, &t.context_menu.sec_view, pal);
+                        if menu_item(
+                            ui,
+                            MenuItem::new(&t.context_menu.select_record)
+                                .icon(Icon::DashedRect)
+                                .shortcut("Shift+Space"),
+                            pal,
+                        )
+                        .1
+                        {
+                            app.select_record(*record_id, false, false);
+                            keep_open = false;
+                        }
+                        if menu_item(
+                            ui,
+                            MenuItem::new(&t.context_menu.copy_record)
+                                .icon(Icon::Copy)
+                                .shortcut("Ctrl+C"),
+                            pal,
+                        )
+                        .1
+                        {
+                            app.select_record(*record_id, false, false);
+                            app.copy_selection();
+                            keep_open = false;
+                        }
+                        if menu_item(
+                            ui,
+                            MenuItem::new(&t.context_menu.paste_in_record)
+                                .icon(Icon::Paste)
+                                .shortcut("Ctrl+V"),
+                            pal,
+                        )
+                        .1
+                        {
+                            app.select_record(*record_id, false, false);
+                            app.paste_from_clipboard();
+                            keep_open = false;
+                        }
+                        if menu_item(
+                            ui,
+                            MenuItem::new(&t.context_menu.row_height).icon(Icon::ResizeVertical),
+                            pal,
+                        )
+                        .1
+                        {
+                            let cur_h = LayoutMetrics::base_row_height(&app.view, *record_id);
+                            app.dialog = Some(ActiveDialog::SetRowHeight {
+                                record_id: *record_id,
+                                height_text: cur_h.to_string(),
+                            });
+                            keep_open = false;
+                        }
+                        if menu_item(
+                            ui,
+                            MenuItem::new(&t.context_menu.fit_content).icon(Icon::FitContent),
+                            pal,
+                        )
+                        .1
+                        {
+                            app.auto_fit_row_height(*record_id);
+                            keep_open = false;
+                        }
+                        if menu_item(
+                            ui,
+                            MenuItem::new(&t.context_menu.hide_row).icon(Icon::EyeOff),
+                            pal,
+                        )
+                        .1
+                        {
+                            app.hide_record(*record_id);
+                            keep_open = false;
+                        }
+                        if app.view.has_hidden_records()
+                            && menu_item(
+                                ui,
+                                MenuItem::new(&t.context_menu.unhide_rows).icon(Icon::Eye),
+                                pal,
+                            )
+                            .1
+                        {
+                            app.unhide_all_records();
+                            keep_open = false;
+                        }
+
+                        menu_separator(ui, pal);
+                        menu_section_label(ui, &t.context_menu.sec_danger, pal);
+                        let descendants = app.document.count_descendants(*record_id);
+                        let del_label = if descendants > 0 {
+                            fmt1(&t.context_menu.delete_with_children, descendants)
+                        } else {
+                            t.context_menu.delete_record.clone()
+                        };
+                        if menu_item(
+                            ui,
+                            MenuItem::new(&del_label)
+                                .icon(Icon::Trash)
+                                .shortcut("Ctrl+−")
+                                .destructive(true),
+                            pal,
+                        )
+                        .1
+                        {
+                            app.apply_op(
+                                Operation::Data(DataOp::DeleteRecord {
+                                    record_id: *record_id,
+                                }),
+                                &t.messages.op_delete_record,
+                            );
+                            keep_open = false;
+                        }
+                    }
+                    ContextTarget::HeaderColumn { type_id, field_id } => {
+                        if app.document.schema.find_field(*field_id).is_some() {
+                            menu_section_label(ui, &t.context_menu.sec_clipboard, pal);
+                            if menu_item(
+                                ui,
+                                MenuItem::new(&t.context_menu.select_column)
+                                    .icon(Icon::DashedRect)
+                                    .shortcut("Ctrl+Space"),
+                                pal,
+                            )
+                            .1
                             {
-                                app.select_record(*record_id, false, false);
+                                app.select_column(*type_id, *field_id, false, false);
+                                keep_open = false;
+                            }
+                            if menu_item(
+                                ui,
+                                MenuItem::new(&t.context_menu.copy_column)
+                                    .icon(Icon::Copy)
+                                    .shortcut("Ctrl+C"),
+                                pal,
+                            )
+                            .1
+                            {
+                                app.select_column(*type_id, *field_id, false, false);
                                 app.copy_selection();
                                 keep_open = false;
                             }
-                            if menu_shortcut_btn(ui, &t.context_menu.paste_in_record, "Ctrl+V", pal)
-                                .clicked()
+                            if menu_item(
+                                ui,
+                                MenuItem::new(&t.context_menu.paste_in_column)
+                                    .icon(Icon::Paste)
+                                    .shortcut("Ctrl+V"),
+                                pal,
+                            )
+                            .1
                             {
-                                app.select_record(*record_id, false, false);
+                                app.select_column(*type_id, *field_id, false, false);
                                 app.paste_from_clipboard();
                                 keep_open = false;
                             }
-                            if ui.button(&t.context_menu.row_height).clicked() {
-                                let cur_h = LayoutMetrics::base_row_height(&app.view, *record_id);
-                                app.dialog = Some(ActiveDialog::SetRowHeight {
-                                    record_id: *record_id,
-                                    height_text: cur_h.to_string(),
-                                });
-                                keep_open = false;
-                            }
-                            if ui.button(&t.context_menu.fit_content).clicked() {
-                                app.auto_fit_row_height(*record_id);
-                                keep_open = false;
-                            }
-                            if ui.button(&t.context_menu.hide_row).clicked() {
-                                app.hide_record(*record_id);
-                                keep_open = false;
-                            }
-                            if app.view.has_hidden_records()
-                                && ui.button(&t.context_menu.unhide_rows).clicked()
+
+                            menu_separator(ui, pal);
+                            menu_section_label(ui, &t.context_menu.sec_format, pal);
+                            if menu_item(
+                                ui,
+                                MenuItem::new(&t.context_menu.col_config_popover)
+                                    .icon(Icon::ColumnGear),
+                                pal,
+                            )
+                            .1
                             {
-                                app.unhide_all_records();
+                                app.open_column_config_popover(*type_id, *field_id, cm.pos);
+                                keep_open = false;
+                            }
+                            if menu_item(
+                                ui,
+                                MenuItem::new(&t.context_menu.clear_column_format)
+                                    .icon(Icon::EraserBrush),
+                                pal,
+                            )
+                            .1
+                            {
+                                app.select_column(*type_id, *field_id, false, false);
+                                app.clear_selection_formats();
+                                keep_open = false;
+                            }
+                            if menu_item(
+                                ui,
+                                MenuItem::new(&t.context_menu.totals_ellipsis).icon(Icon::Sigma),
+                                pal,
+                            )
+                            .1
+                            {
+                                app.agg_popover = Some(crate::state::AggPopoverState {
+                                    field_id: *field_id,
+                                    anchor_pos: cm.pos,
+                                    just_opened: true,
+                                });
                                 keep_open = false;
                             }
 
-                            ui.separator();
-                            let descendants = app.document.count_descendants(*record_id);
-                            let del_label = if descendants > 0 {
-                                fmt1(&t.context_menu.delete_with_children, descendants)
-                            } else {
-                                t.context_menu.delete_record.clone()
-                            };
-                            if ui
-                                .add(egui::Button::new(
-                                    egui::RichText::new(fmt1(
-                                        &t.context_menu.delete_shortcut_fmt,
-                                        del_label,
-                                    ))
-                                    .color(pal.invalid_fg),
-                                ))
-                                .clicked()
+                            menu_separator(ui, pal);
+                            menu_section_label(ui, &t.context_menu.sec_structure, pal);
+                            if menu_item(
+                                ui,
+                                MenuItem::new(&t.context_menu.rename_column)
+                                    .icon(Icon::Pencil)
+                                    .shortcut("F2"),
+                                pal,
+                            )
+                            .1
                             {
-                                app.apply_op(
-                                    Operation::Data(DataOp::DeleteRecord {
-                                        record_id: *record_id,
-                                    }),
-                                    &t.messages.op_delete_record,
-                                );
+                                app.start_rename_column_inline(*type_id, *field_id);
                                 keep_open = false;
                             }
-                            if is_sorted {
-                                ui.label(
-                                    egui::RichText::new(&t.context_menu.sorted_insert_hint)
-                                        .size(pal.fonts.small)
-                                        .color(pal.text_muted),
-                                );
-                            }
-                        }
-                        ContextTarget::HeaderColumn { type_id, field_id } => {
-                            if let Some((_, fdef)) = app.document.schema.find_field(*field_id) {
-                                let fname = fdef.name.clone();
-                                let sk = fdef.scalar_kind().unwrap_or(ScalarKind::Text);
-                                if menu_shortcut_btn(
-                                    ui,
-                                    &t.context_menu.select_column,
-                                    "Ctrl+Space",
-                                    pal,
-                                )
-                                .clicked()
-                                {
-                                    app.select_column(*type_id, *field_id, false, false);
-                                    keep_open = false;
-                                }
-                                if menu_shortcut_btn(ui, &t.context_menu.copy_column, "Ctrl+C", pal)
-                                    .clicked()
-                                {
-                                    app.select_column(*type_id, *field_id, false, false);
-                                    app.copy_selection();
-                                    keep_open = false;
-                                }
-                                if menu_shortcut_btn(
-                                    ui,
-                                    &t.context_menu.paste_in_column,
-                                    "Ctrl+V",
-                                    pal,
-                                )
-                                .clicked()
-                                {
-                                    app.select_column(*type_id, *field_id, false, false);
-                                    app.paste_from_clipboard();
-                                    keep_open = false;
-                                }
-                                if ui.button(&t.context_menu.clear_column_format).clicked() {
-                                    app.select_column(*type_id, *field_id, false, false);
-                                    app.clear_selection_formats();
-                                    keep_open = false;
-                                }
-                                ui.separator();
-                                if ui.button(&t.context_menu.rename_column).clicked() {
-                                    app.dialog = Some(ActiveDialog::RenameField {
-                                        type_id: *type_id,
-                                        field_id: *field_id,
-                                        name: fname.clone(),
-                                    });
-                                    keep_open = false;
-                                }
-                                if ui.button(&t.context_menu.change_column_type).clicked() {
-                                    app.dialog = Some(ActiveDialog::ChangeFieldKind {
-                                        type_id: *type_id,
-                                        field_id: *field_id,
-                                        current_kind: sk,
-                                        new_kind: sk,
-                                    });
-                                    keep_open = false;
-                                }
-                                if ui.button(&t.context_menu.totals_ellipsis).clicked() {
-                                    app.agg_popover = Some(crate::state::AggPopoverState {
-                                        field_id: *field_id,
-                                        anchor_pos: cm.pos,
-                                        just_opened: true,
-                                    });
-                                    keep_open = false;
-                                }
-                                ui.separator();
-                                if ui.button(&t.context_menu.remove_column_ellipsis).clicked() {
-                                    let affected =
-                                        app.document.count_non_null_in_field(*type_id, *field_id);
-                                    app.dialog = Some(ActiveDialog::ConfirmDeleteField {
-                                        type_id: *type_id,
-                                        field_id: *field_id,
-                                        field_name: fname,
-                                        affected_values: affected,
-                                    });
-                                    keep_open = false;
-                                }
-                            }
-                        }
-                        ContextTarget::HeaderBlock {
-                            type_id,
-                            collection_field,
-                        } => {
-                            if ui.button(&t.context_menu.add_column).clicked() {
-                                app.dialog = Some(ActiveDialog::AddField {
-                                    type_id: *type_id,
-                                    name: String::new(),
-                                    kind: ScalarKind::Text,
-                                });
-                                keep_open = false;
-                            }
-                            if ui.button(&t.context_menu.add_child_collection).clicked() {
-                                app.dialog = Some(ActiveDialog::AddCollection {
-                                    parent_type_id: *type_id,
-                                    name: String::new(),
-                                    first_col_name: t.context_menu.default_first_col_name.clone(),
-                                });
-                                keep_open = false;
-                            }
-                            if ui.button(&t.context_menu.rename_block).clicked() {
-                                let name = app
+                            if menu_item(
+                                ui,
+                                MenuItem::new(&t.context_menu.add_column)
+                                    .icon(Icon::ColumnPlus)
+                                    .shortcut("Ctrl++"),
+                                pal,
+                            )
+                            .1
+                            {
+                                let idx = app
                                     .document
                                     .schema
                                     .type_def(*type_id)
-                                    .map(|td| td.name.clone())
-                                    .unwrap_or_default();
-                                app.dialog = Some(ActiveDialog::RenameBlock {
-                                    type_id: *type_id,
-                                    name,
-                                });
+                                    .and_then(|td| td.fields.iter().position(|f| f.id == *field_id))
+                                    .map(|p| p + 1)
+                                    .unwrap_or(0);
+                                app.start_insert_column_inline(*type_id, idx);
                                 keep_open = false;
                             }
-                            if *type_id != app.document.schema.root_type {
-                                if let Some(cfid) = collection_field {
-                                    let collapsed = app.view.collapsed_blocks.contains(cfid);
-                                    let lbl = if collapsed {
-                                        &t.context_menu.expand_block
-                                    } else {
-                                        &t.context_menu.collapse_block
-                                    };
-                                    if ui.button(lbl).clicked() {
-                                        if collapsed {
-                                            app.view.collapsed_blocks.remove(cfid);
-                                        } else {
-                                            app.view.collapsed_blocks.insert(*cfid);
-                                        }
-                                        app.rebuild_view_and_layout();
-                                        keep_open = false;
-                                    }
-                                }
-                                ui.separator();
-                                if ui.button(&t.context_menu.remove_block).clicked() {
-                                    app.apply_op(
-                                        Operation::Schema(SchemaOp::RemoveRecordType {
-                                            type_id: *type_id,
-                                        }),
-                                        &t.messages.op_remove_collection,
-                                    );
-                                    keep_open = false;
-                                }
-                            } else if ui.button(&t.context_menu.insert_new_root).clicked() {
-                                app.insert_root_record();
+                            if menu_item(
+                                ui,
+                                MenuItem::new(&t.context_menu.group_columns)
+                                    .icon(Icon::GroupCols)
+                                    .shortcut("Alt+Shift+→"),
+                                pal,
+                            )
+                            .1
+                            {
+                                app.group_selected_columns();
+                                keep_open = false;
+                            }
+                            if menu_item(
+                                ui,
+                                MenuItem::new(&t.context_menu.ungroup_columns)
+                                    .icon(Icon::UngroupCols)
+                                    .shortcut("Alt+Shift+←"),
+                                pal,
+                            )
+                            .1
+                            {
+                                app.ungroup_selected_columns();
+                                keep_open = false;
+                            }
+
+                            menu_separator(ui, pal);
+                            menu_section_label(ui, &t.context_menu.sec_danger, pal);
+                            if menu_item(
+                                ui,
+                                MenuItem::new(&t.context_menu.remove_column_ellipsis)
+                                    .icon(Icon::Trash)
+                                    .shortcut("Ctrl+−")
+                                    .destructive(true),
+                                pal,
+                            )
+                            .1
+                            {
+                                app.delete_columns_with_toast(vec![(*type_id, *field_id)]);
                                 keep_open = false;
                             }
                         }
                     }
-                });
+                    ContextTarget::HeaderBlock {
+                        type_id,
+                        collection_field,
+                    } => {
+                        menu_section_label(ui, &t.context_menu.sec_structure, pal);
+                        if menu_item(
+                            ui,
+                            MenuItem::new(&t.context_menu.add_column).icon(Icon::ColumnPlus),
+                            pal,
+                        )
+                        .1
+                        {
+                            let idx = app
+                                .document
+                                .schema
+                                .type_def(*type_id)
+                                .map(|td| td.fields.len())
+                                .unwrap_or(0);
+                            app.start_insert_column_inline(*type_id, idx);
+                            keep_open = false;
+                        }
+                        if menu_item(
+                            ui,
+                            MenuItem::new(&t.context_menu.add_child_collection)
+                                .icon(Icon::BlocksPlus),
+                            pal,
+                        )
+                        .1
+                        {
+                            app.start_insert_collection_inline(*type_id);
+                            keep_open = false;
+                        }
+                        if menu_item(
+                            ui,
+                            MenuItem::new(&t.context_menu.rename_block)
+                                .icon(Icon::Pencil)
+                                .shortcut("F2"),
+                            pal,
+                        )
+                        .1
+                        {
+                            app.start_rename_block_inline(*type_id);
+                            keep_open = false;
+                        }
+                        if *type_id == app.document.schema.root_type
+                            && menu_item(
+                                ui,
+                                MenuItem::new(&t.context_menu.insert_new_root).icon(Icon::Plus),
+                                pal,
+                            )
+                            .1
+                        {
+                            app.insert_root_record();
+                            keep_open = false;
+                        }
+
+                        menu_separator(ui, pal);
+                        menu_section_label(ui, &t.context_menu.sec_view, pal);
+                        if *type_id != app.document.schema.root_type {
+                            if let Some(cfid) = collection_field {
+                                let collapsed = app.view.collapsed_blocks.contains(cfid);
+                                let lbl = if collapsed {
+                                    &t.context_menu.expand_block
+                                } else {
+                                    &t.context_menu.collapse_block
+                                };
+                                let ic = if collapsed {
+                                    Icon::ExpandAll
+                                } else {
+                                    Icon::CollapseAll
+                                };
+                                if menu_item(ui, MenuItem::new(lbl).icon(ic), pal).1 {
+                                    if collapsed {
+                                        app.view.collapsed_blocks.remove(cfid);
+                                    } else {
+                                        app.view.collapsed_blocks.insert(*cfid);
+                                    }
+                                    app.rebuild_view_and_layout();
+                                    keep_open = false;
+                                }
+                            }
+                            if menu_item(
+                                ui,
+                                MenuItem::new(&t.context_menu.collapse_others)
+                                    .icon(Icon::CollapseAll),
+                                pal,
+                            )
+                            .1
+                            {
+                                app.collapse_other_blocks(*type_id);
+                                keep_open = false;
+                            }
+                            let sibling_count = app
+                                .document
+                                .schema
+                                .parent_of_type(*type_id)
+                                .and_then(|(ptid, _)| app.document.schema.type_def(ptid))
+                                .map(|ptd| ptd.list_fields().count())
+                                .unwrap_or(0);
+                            if sibling_count > 1 {
+                                if menu_item(
+                                    ui,
+                                    MenuItem::new(&t.context_menu.move_block_left)
+                                        .icon(Icon::ArrowUp),
+                                    pal,
+                                )
+                                .1
+                                {
+                                    app.move_block_sibling(*type_id, -1);
+                                    keep_open = false;
+                                }
+                                if menu_item(
+                                    ui,
+                                    MenuItem::new(&t.context_menu.move_block_right)
+                                        .icon(Icon::ArrowDown),
+                                    pal,
+                                )
+                                .1
+                                {
+                                    app.move_block_sibling(*type_id, 1);
+                                    keep_open = false;
+                                }
+                            }
+                        }
+                        if !app.document.schema.groups_for_type(*type_id).is_empty()
+                            && menu_item(
+                                ui,
+                                MenuItem::new(&t.context_menu.ungroup_all_block)
+                                    .icon(Icon::UngroupCols),
+                                pal,
+                            )
+                            .1
+                        {
+                            app.ungroup_all_in_block(*type_id);
+                            keep_open = false;
+                        }
+
+                        if *type_id != app.document.schema.root_type {
+                            menu_separator(ui, pal);
+                            menu_section_label(ui, &t.context_menu.sec_danger, pal);
+                            if menu_item(
+                                ui,
+                                MenuItem::new(&t.context_menu.remove_block)
+                                    .icon(Icon::Trash)
+                                    .destructive(true),
+                                pal,
+                            )
+                            .1
+                            {
+                                app.delete_block_with_toast(*type_id);
+                                keep_open = false;
+                            }
+                        }
+                    }
+                }
+            });
         });
+    cm.nav.end_frame();
 
     if cm.just_opened {
         cm.just_opened = false;
@@ -935,368 +1353,450 @@ fn draw_ribbon_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) 
     };
     let mut keep_open = true;
     let (est_w, est_h) = match st.kind {
-        RibbonPopoverKind::ImportExport => (220.0, 230.0),
-        RibbonPopoverKind::TextColor | RibbonPopoverKind::FillColor => (240.0, 300.0),
-        RibbonPopoverKind::NumberFormat => (210.0, 235.0),
-        RibbonPopoverKind::ExtraLevels => (185.0, 145.0),
-        RibbonPopoverKind::Totals => (230.0, 255.0),
-        RibbonPopoverKind::More => (225.0, 220.0),
-        RibbonPopoverKind::Language => (200.0, 95.0),
+        RibbonPopoverKind::ImportExport => (240.0, 260.0),
+        RibbonPopoverKind::TextColor | RibbonPopoverKind::FillColor => (244.0, 310.0),
+        RibbonPopoverKind::NumberFormat => (320.0, 520.0),
+        RibbonPopoverKind::ExtraLevels => (220.0, 200.0),
+        RibbonPopoverKind::Totals => (245.0, 280.0),
+        RibbonPopoverKind::More => (275.0, 360.0),
+        RibbonPopoverKind::Language => (210.0, 90.0),
     };
-    let anchor = clamp_popup_pos(ctx, st.anchor_pos, est_w, est_h);
+    let anchor = clamp_menu_pos(ctx, st.anchor_pos, est_w, est_h);
 
     let resp = egui::Area::new(egui::Id::new("ribbon_unified_popover"))
         .order(egui::Order::Foreground)
         .fixed_pos(anchor)
         .show(ctx, |ui| {
-            egui::Frame::popup(ui.style())
-                .fill(if pal.dark_mode {
-                    egui::Color32::from_rgb(38, 40, 44)
-                } else {
-                    egui::Color32::WHITE
-                })
-                .inner_margin(egui::Margin::same(8))
-                .show(ui, |ui| match st.kind {
-                    RibbonPopoverKind::ImportExport => {
-                        ui.set_min_width(200.0);
-                        if ui.button(&t.ribbon.imp_open_demo).clicked() {
-                            app.load_demo();
-                            keep_open = false;
-                        }
-                        ui.separator();
-                        if ui.button(&t.ribbon.imp_json).clicked() {
-                            app.start_json_import();
-                            keep_open = false;
-                        }
-                        if ui.button(&t.ribbon.imp_csv).clicked() {
-                            app.start_csv_import();
-                            keep_open = false;
-                        }
-                        ui.separator();
-                        if ui.button(&t.ribbon.exp_json_all).clicked() {
-                            app.export_json_dialog(false);
-                            keep_open = false;
-                        }
-                        if ui.button(&t.ribbon.exp_json_visible).clicked() {
-                            app.export_json_dialog(true);
-                            keep_open = false;
-                        }
-                        if ui.button(&t.ribbon.exp_csv_block).clicked() {
-                            app.dialog = Some(ActiveDialog::CsvExportPick {
-                                selected_type: app.document.schema.root_type,
-                                delimiter: if app.locale == Locale::PtBr { ';' } else { ',' },
-                                only_visible: true,
-                            });
-                            keep_open = false;
-                        }
-                        ui.separator();
-                        if ui.button(&t.ribbon.save_as).clicked() {
-                            app.save_as();
-                            keep_open = false;
-                        }
+            menu_surface_frame(pal).show(ui, |ui| match st.kind {
+                RibbonPopoverKind::ImportExport => {
+                    ui.set_width(230.0);
+                    if menu_item(
+                        ui,
+                        MenuItem::new(&t.ribbon.imp_open_demo).icon(Icon::BlocksPlus),
+                        pal,
+                    )
+                    .1
+                    {
+                        app.load_demo();
+                        keep_open = false;
                     }
-                    RibbonPopoverKind::TextColor | RibbonPopoverKind::FillColor => {
-                        let is_fill = st.kind == RibbonPopoverKind::FillColor;
-                        let current_col = app.active_resolved_format().and_then(|r| {
+                    menu_separator(ui, pal);
+                    if menu_item(
+                        ui,
+                        MenuItem::new(&t.ribbon.imp_json).icon(Icon::ImportSheet),
+                        pal,
+                    )
+                    .1
+                    {
+                        app.start_json_import();
+                        keep_open = false;
+                    }
+                    if menu_item(
+                        ui,
+                        MenuItem::new(&t.ribbon.imp_csv).icon(Icon::ImportSheet),
+                        pal,
+                    )
+                    .1
+                    {
+                        app.start_csv_import();
+                        keep_open = false;
+                    }
+                    menu_separator(ui, pal);
+                    if menu_item(
+                        ui,
+                        MenuItem::new(&t.ribbon.exp_json_all).icon(Icon::ExportSheet),
+                        pal,
+                    )
+                    .1
+                    {
+                        app.export_json_dialog(false);
+                        keep_open = false;
+                    }
+                    if menu_item(
+                        ui,
+                        MenuItem::new(&t.ribbon.exp_json_visible).icon(Icon::ExportSheet),
+                        pal,
+                    )
+                    .1
+                    {
+                        app.export_json_dialog(true);
+                        keep_open = false;
+                    }
+                    if menu_item(
+                        ui,
+                        MenuItem::new(&t.ribbon.exp_csv_block).icon(Icon::ExportSheet),
+                        pal,
+                    )
+                    .1
+                    {
+                        app.dialog = Some(ActiveDialog::CsvExportPick {
+                            selected_type: app.document.schema.root_type,
+                            delimiter: if app.locale == Locale::PtBr { ';' } else { ',' },
+                            only_visible: true,
+                        });
+                        keep_open = false;
+                    }
+                    menu_separator(ui, pal);
+                    if menu_item(ui, MenuItem::new(&t.ribbon.save_as).icon(Icon::Save), pal).1 {
+                        app.save_as();
+                        keep_open = false;
+                    }
+                }
+                RibbonPopoverKind::TextColor | RibbonPopoverKind::FillColor => {
+                    let is_fill = st.kind == RibbonPopoverKind::FillColor;
+                    let current_col = app.active_resolved_format().and_then(|r| {
+                        if is_fill {
+                            r.background
+                        } else {
+                            r.foreground
+                        }
+                    });
+                    ui.set_width(224.0);
+                    let reset_lbl = if is_fill {
+                        &t.ribbon.color_no_fill
+                    } else {
+                        &t.ribbon.color_auto
+                    };
+                    if menu_item(ui, MenuItem::new(reset_lbl).icon(Icon::EraserBrush), pal).1 {
+                        app.apply_format_to_selection(|f| {
                             if is_fill {
-                                r.background
+                                f.background = None;
                             } else {
-                                r.foreground
+                                f.foreground = None;
                             }
                         });
-                        ui.set_width(220.0);
-                        let reset_lbl = if is_fill {
-                            &t.ribbon.color_no_fill
-                        } else {
-                            &t.ribbon.color_auto
-                        };
-                        if ui
-                            .add(egui::Button::new(reset_lbl).min_size(egui::vec2(216.0, 22.0)))
-                            .clicked()
-                        {
-                            app.apply_format_to_selection(|f| {
-                                if is_fill {
-                                    f.background = None;
-                                } else {
-                                    f.foreground = None;
-                                }
-                            });
-                            keep_open = false;
+                        keep_open = false;
+                    }
+                    menu_separator(ui, pal);
+                    menu_section_label(ui, &t.ribbon.color_theme, pal);
+                    let mut picked: Option<ColorRgba> = None;
+                    for (r_idx, row) in THEME_COLOR_RGBS.iter().enumerate() {
+                        if r_idx == 1 {
+                            ui.add_space(3.0);
                         }
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(&t.ribbon.color_theme)
-                                .size(pal.fonts.small)
-                                .color(pal.text_muted)
-                                .strong(),
-                        );
-                        ui.add_space(2.0);
-                        let mut picked: Option<ColorRgba> = None;
-                        for (r_idx, row) in THEME_COLOR_RGBS.iter().enumerate() {
-                            if r_idx == 1 {
-                                ui.add_space(3.0);
-                            }
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing = egui::vec2(3.0, 0.0);
-                                for (c_idx, &rgb) in row.iter().enumerate() {
-                                    let rgba = ColorRgba::new(rgb[0], rgb[1], rgb[2], 255);
-                                    let name = &t.colors.theme_names[r_idx][c_idx];
-                                    if color_swatch_btn(
-                                        ui,
-                                        rgba,
-                                        name,
-                                        current_col == Some(rgba),
-                                        pal,
-                                    ) {
-                                        picked = Some(rgba);
-                                    }
-                                }
-                            });
-                            ui.add_space(2.0);
-                        }
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(&t.ribbon.color_standard)
-                                .size(pal.fonts.small)
-                                .color(pal.text_muted)
-                                .strong(),
-                        );
-                        ui.add_space(2.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(3.0, 0.0);
-                            for (c_idx, &rgb) in STANDARD_COLOR_RGBS.iter().enumerate() {
+                            for (c_idx, &rgb) in row.iter().enumerate() {
                                 let rgba = ColorRgba::new(rgb[0], rgb[1], rgb[2], 255);
-                                let name = &t.colors.standard_names[c_idx];
+                                let name = &t.colors.theme_names[r_idx][c_idx];
                                 if color_swatch_btn(ui, rgba, name, current_col == Some(rgba), pal)
                                 {
                                     picked = Some(rgba);
                                 }
                             }
                         });
-                        ui.separator();
-                        if ui.button(&t.ribbon.color_more_hex).clicked() {
-                            st.show_custom = !st.show_custom;
-                            if st.show_custom && st.custom_hex.is_empty() {
-                                let cur = if is_fill {
-                                    app.last_fill_color
-                                } else {
-                                    app.last_text_color
-                                };
-                                st.custom_hex =
-                                    format!("#{:02X}{:02X}{:02X}", cur.0[0], cur.0[1], cur.0[2]);
+                        ui.add_space(2.0);
+                    }
+                    menu_section_label(ui, &t.ribbon.color_standard, pal);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(3.0, 0.0);
+                        for (c_idx, &rgb) in STANDARD_COLOR_RGBS.iter().enumerate() {
+                            let rgba = ColorRgba::new(rgb[0], rgb[1], rgb[2], 255);
+                            let name = &t.colors.standard_names[c_idx];
+                            if color_swatch_btn(ui, rgba, name, current_col == Some(rgba), pal) {
+                                picked = Some(rgba);
                             }
                         }
-                        if st.show_custom {
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut st.custom_hex)
-                                        .desired_width(82.0)
-                                        .hint_text("#RRGGBB"),
-                                );
-                                let parsed = parse_hex_color(&st.custom_hex);
-                                if let Some(c) = parsed {
-                                    let (r, _) = ui.allocate_exact_size(
-                                        egui::vec2(18.0, 18.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    ui.painter().rect(
-                                        r,
-                                        egui::CornerRadius::same(2),
-                                        EditorApp::to_color32(c),
-                                        egui::Stroke::new(1.0_f32, pal.ribbon_border),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                }
-                                if ui
-                                    .add_enabled(
-                                        parsed.is_some(),
-                                        egui::Button::new(&t.ribbon.color_apply),
-                                    )
-                                    .clicked()
-                                {
-                                    picked = parsed;
-                                }
-                            });
-                        }
-                        if let Some(col) = picked {
-                            if is_fill {
-                                app.last_fill_color = col;
-                                app.apply_format_to_selection(|f| f.background = Some(col));
+                    });
+                    menu_separator(ui, pal);
+                    if menu_item(
+                        ui,
+                        MenuItem::new(&t.ribbon.color_more_hex).icon(Icon::Palette),
+                        pal,
+                    )
+                    .1
+                    {
+                        st.show_custom = !st.show_custom;
+                        if st.show_custom && st.custom_hex.is_empty() {
+                            let cur = if is_fill {
+                                app.last_fill_color
                             } else {
-                                app.last_text_color = col;
-                                app.apply_format_to_selection(|f| f.foreground = Some(col));
-                            }
-                            keep_open = false;
+                                app.last_text_color
+                            };
+                            st.custom_hex =
+                                format!("#{:02X}{:02X}{:02X}", cur.0[0], cur.0[1], cur.0[2]);
                         }
                     }
-                    RibbonPopoverKind::NumberFormat => {
-                        ui.set_min_width(190.0);
-                        if ui.button(&t.ribbon.num_general).clicked() {
-                            app.apply_number_format_to_selection(
-                                nestor_core::NumberFormat::General,
-                            );
-                            keep_open = false;
-                        }
-                        if ui.button(&t.ribbon.num_integer).clicked() {
-                            app.apply_number_format_to_selection(
-                                nestor_core::NumberFormat::Integer,
-                            );
-                            keep_open = false;
-                        }
-                        if ui.button(&t.ribbon.num_decimal_2).clicked() {
-                            app.apply_number_format_to_selection(
-                                nestor_core::NumberFormat::Decimal(2),
-                            );
-                            keep_open = false;
-                        }
-                        if ui.button(&t.ribbon.num_currency).clicked() {
-                            app.apply_number_format_to_selection(
-                                nestor_core::NumberFormat::Currency {
-                                    symbol: t.ribbon.currency_symbol.clone(),
-                                    decimals: 2,
-                                },
-                            );
-                            keep_open = false;
-                        }
-                        ui.separator();
-                        if ui.button(&t.ribbon.date_pt_br).clicked() {
-                            app.apply_date_format_to_selection(nestor_core::DateFormat::PtBr);
-                            keep_open = false;
-                        }
-                        if ui.button(&t.ribbon.date_month_year).clicked() {
-                            app.apply_date_format_to_selection(nestor_core::DateFormat::MonthYear);
-                            keep_open = false;
-                        }
-                        if ui.button(&t.ribbon.date_iso).clicked() {
-                            app.apply_date_format_to_selection(nestor_core::DateFormat::Iso);
-                            keep_open = false;
-                        }
-                    }
-                    RibbonPopoverKind::ExtraLevels => {
-                        ui.set_min_width(170.0);
-                        for lvl in 4..=6 {
-                            if ui.button(fmt1(&t.ribbon.level_up_to, lvl)).clicked() {
-                                app.view.expand_to_level(&app.document.schema, lvl);
-                                app.active_level_filter = Some(lvl);
-                                app.rebuild_view_and_layout();
-                                keep_open = false;
-                            }
-                        }
-                        ui.separator();
-                        if ui.button(&t.ribbon.new_root_record).clicked() {
-                            app.insert_root_record();
-                            keep_open = false;
-                        }
-                    }
-                    RibbonPopoverKind::Totals => {
-                        ui.set_min_width(210.0);
-                        let active_fid = match &app.view.selection {
-                            Some(nestor_view::Selection::Columns { fields, .. }) => {
-                                fields.first().copied()
-                            }
-                            _ => match app.active_target {
-                                Some(GridTarget::Cell(addr)) => Some(addr.field_id),
-                                _ => None,
-                            },
-                        };
-                        if let Some(fid) = active_fid {
-                            let col_name = app
-                                .document
-                                .schema
-                                .find_field(fid)
-                                .map(|(_, f)| f.name.clone())
-                                .unwrap_or_else(|| t.address_bar.fallback_column.clone());
-                            ui.strong(fmt1(&t.ribbon.totals_of, col_name));
-                            ui.separator();
-                            let active =
-                                app.view.aggregations.get(&fid).cloned().unwrap_or_default();
-                            for &kind in AggKind::all() {
-                                let mut on = active.contains(&kind);
-                                if ui.checkbox(&mut on, app.agg_kind_label(kind)).changed() {
-                                    app.toggle_column_agg(fid, kind);
-                                }
-                            }
-                        } else {
-                            ui.label(&t.ribbon.totals_select_hint);
-                        }
-                        ui.separator();
-                        if ui
-                            .checkbox(
-                                &mut app.view.include_filtered_in_totals,
-                                &t.ribbon.totals_include_hidden,
-                            )
-                            .changed()
-                        {
-                            app.rebuild_view_and_layout();
-                        }
-                    }
-                    RibbonPopoverKind::More => {
-                        ui.set_min_width(210.0);
-                        if ui.button(&t.ribbon.new_root_record).clicked() {
-                            app.insert_root_record();
-                            keep_open = false;
-                        }
-                        if app.view.has_hidden_records() {
-                            let n = app.view.hidden_records.len();
-                            if ui.button(fmt1(&t.ribbon.more_unhide_rows, n)).clicked() {
-                                app.unhide_all_records();
-                                keep_open = false;
-                            }
-                        }
-                        if ui.button(&t.ribbon.more_clear_all_filters).clicked() {
-                            app.view.clear_all_filters();
-                            app.rebuild_view_and_layout();
-                            keep_open = false;
-                        }
-                        if ui
-                            .checkbox(
-                                &mut app.view.include_filtered_in_totals,
-                                &t.ribbon.more_include_hidden_totals,
-                            )
-                            .changed()
-                        {
-                            app.rebuild_view_and_layout();
-                        }
-                        ui.separator();
-                        ui.label(
-                            egui::RichText::new(fmt1(
-                                &t.ribbon.more_language,
-                                app.locale.native_name(),
-                            ))
-                            .size(pal.fonts.small)
-                            .color(pal.text_muted),
-                        );
+                    if st.show_custom {
                         ui.horizontal(|ui| {
-                            for &loc in Locale::all() {
-                                if ui
-                                    .selectable_label(app.locale == loc, loc.native_name())
-                                    .clicked()
-                                {
-                                    app.set_locale(loc);
-                                    keep_open = false;
-                                }
+                            ui.add(
+                                egui::TextEdit::singleline(&mut st.custom_hex)
+                                    .desired_width(86.0)
+                                    .hint_text("#RRGGBB"),
+                            );
+                            let parsed = parse_hex_color(&st.custom_hex);
+                            if let Some(c) = parsed {
+                                let (r, _) = ui.allocate_exact_size(
+                                    egui::vec2(18.0, 18.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect(
+                                    r,
+                                    egui::CornerRadius::same(2),
+                                    EditorApp::to_color32(c),
+                                    egui::Stroke::new(1.0_f32, pal.ribbon_border),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            if ui
+                                .add_enabled(
+                                    parsed.is_some(),
+                                    egui::Button::new(&t.ribbon.color_apply),
+                                )
+                                .clicked()
+                            {
+                                picked = parsed;
                             }
                         });
-                        ui.separator();
-                        if ui.button(&t.ribbon.more_about).clicked() {
-                            app.dialog = Some(ActiveDialog::About);
+                    }
+                    if let Some(col) = picked {
+                        if is_fill {
+                            app.last_fill_color = col;
+                            app.apply_format_to_selection(|f| f.background = Some(col));
+                        } else {
+                            app.last_text_color = col;
+                            app.apply_format_to_selection(|f| f.foreground = Some(col));
+                        }
+                        keep_open = false;
+                    }
+                }
+                RibbonPopoverKind::NumberFormat => {
+                    draw_format_catalog_menu(ui, app, pal, &mut st, &mut keep_open);
+                }
+                RibbonPopoverKind::ExtraLevels => {
+                    ui.set_width(210.0);
+                    for lvl in 4..=6 {
+                        let lbl = fmt1(&t.ribbon.level_up_to, lvl);
+                        if menu_item(
+                            ui,
+                            MenuItem::new(&lbl).checked(app.active_level_filter == Some(lvl)),
+                            pal,
+                        )
+                        .1
+                        {
+                            app.view.expand_to_level(&app.document.schema, lvl);
+                            app.active_level_filter = Some(lvl);
+                            app.rebuild_view_and_layout();
                             keep_open = false;
                         }
                     }
-                    RibbonPopoverKind::Language => {
-                        ui.set_min_width(180.0);
-                        for &loc in Locale::all() {
-                            let is_selected = app.locale == loc;
-                            let check = if is_selected { "✔ " } else { "   " };
-                            let label_text =
-                                format!("{check}{} ({})", loc.native_name(), loc.short_badge());
-                            if ui.selectable_label(is_selected, label_text).clicked() {
-                                app.set_locale(loc);
-                                keep_open = false;
+                    menu_separator(ui, pal);
+                    if menu_item(
+                        ui,
+                        MenuItem::new(&t.ribbon.new_root_record).icon(Icon::Plus),
+                        pal,
+                    )
+                    .1
+                    {
+                        app.insert_root_record();
+                        keep_open = false;
+                    }
+                }
+                RibbonPopoverKind::Totals => {
+                    ui.set_width(232.0);
+                    let active_fid = match &app.view.selection {
+                        Some(Selection::Columns(cols)) => cols.first().map(|&(_, f)| f),
+                        _ => match app.active_target {
+                            Some(GridTarget::Cell(addr)) => Some(addr.field_id),
+                            _ => None,
+                        },
+                    };
+                    if let Some(fid) = active_fid {
+                        let col_name = app
+                            .document
+                            .schema
+                            .find_field(fid)
+                            .map(|(_, f)| f.name.clone())
+                            .unwrap_or_else(|| t.address_bar.fallback_column.clone());
+                        menu_section_label(ui, &fmt1(&t.ribbon.totals_of, col_name), pal);
+                        let active = app.view.aggregations.get(&fid).cloned().unwrap_or_default();
+                        for &kind in AggKind::all() {
+                            if menu_item(
+                                ui,
+                                MenuItem::new(app.agg_kind_label(kind))
+                                    .checked(active.contains(&kind)),
+                                pal,
+                            )
+                            .1
+                            {
+                                app.toggle_column_agg(fid, kind);
                             }
                         }
+                    } else {
+                        ui.label(&t.ribbon.totals_select_hint);
                     }
-                });
+                    menu_separator(ui, pal);
+                    if menu_item(
+                        ui,
+                        MenuItem::new(&t.ribbon.totals_include_hidden)
+                            .checked(app.view.include_filtered_in_totals),
+                        pal,
+                    )
+                    .1
+                    {
+                        app.view.include_filtered_in_totals = !app.view.include_filtered_in_totals;
+                        app.rebuild_view_and_layout();
+                    }
+                }
+                RibbonPopoverKind::More => {
+                    ui.set_width(260.0);
+                    if menu_item(
+                        ui,
+                        MenuItem::new(&t.ribbon.new_root_record).icon(Icon::Plus),
+                        pal,
+                    )
+                    .1
+                    {
+                        app.insert_root_record();
+                        keep_open = false;
+                    }
+                    if app.view.has_hidden_records() {
+                        let n = app.view.hidden_records.len();
+                        let lbl = fmt1(&t.ribbon.more_unhide_rows, n);
+                        if menu_item(ui, MenuItem::new(&lbl).icon(Icon::Eye), pal).1 {
+                            app.unhide_all_records();
+                            keep_open = false;
+                        }
+                    }
+                    if menu_item(
+                        ui,
+                        MenuItem::new(&t.ribbon.more_clear_all_filters)
+                            .icon(Icon::FilterClear)
+                            .enabled(app.view.has_active_filters())
+                            .disabled_tip(&t.filter.none_option),
+                        pal,
+                    )
+                    .1
+                    {
+                        app.view.clear_all_filters();
+                        app.rebuild_view_and_layout();
+                        keep_open = false;
+                    }
+                    menu_separator(ui, pal);
+                    if menu_item(
+                        ui,
+                        MenuItem::new(&t.ribbon.more_include_hidden_totals)
+                            .checked(app.view.include_filtered_in_totals),
+                        pal,
+                    )
+                    .1
+                    {
+                        app.view.include_filtered_in_totals = !app.view.include_filtered_in_totals;
+                        app.rebuild_view_and_layout();
+                    }
+                    if menu_item(
+                        ui,
+                        MenuItem::new(&t.ribbon.more_toggle_hints).checked(app.show_ribbon_hints),
+                        pal,
+                    )
+                    .1
+                    {
+                        app.show_ribbon_hints = !app.show_ribbon_hints;
+                        app.save_prefs();
+                    }
+                    if menu_item(
+                        ui,
+                        MenuItem::new(&t.ribbon.more_native_decorations)
+                            .checked(app.native_decorations),
+                        pal,
+                    )
+                    .1
+                    {
+                        app.native_decorations = !app.native_decorations;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(
+                            app.native_decorations,
+                        ));
+                        app.save_prefs();
+                    }
+                    if menu_item(
+                        ui,
+                        MenuItem::new(&t.ribbon.more_number_system)
+                            .checked(app.number_locale_follow_system),
+                        pal,
+                    )
+                    .1
+                    {
+                        app.number_locale_follow_system = !app.number_locale_follow_system;
+                        app.update_quick_summary();
+                        app.save_prefs();
+                    }
+                    menu_separator(ui, pal);
+                    menu_section_label(ui, &t.ribbon.more_grid_font, pal);
+                    let cur_pt = app.grid_font_size.unwrap_or(pal.fonts.body);
+                    ui.horizontal(|ui| {
+                        ui.add_space(24.0);
+                        if ui
+                            .add_enabled(
+                                cur_pt > MIN_GRID_FONT_SIZE + 0.1,
+                                egui::Button::new("−").min_size(egui::vec2(24.0, 20.0)),
+                            )
+                            .clicked()
+                        {
+                            app.set_grid_font_override(
+                                ctx,
+                                Some((cur_pt - 1.0).clamp(MIN_GRID_FONT_SIZE, MAX_GRID_FONT_SIZE)),
+                                app.grid_monospace,
+                            );
+                        }
+                        ui.label(format!("{cur_pt:.0} pt"));
+                        if ui
+                            .add_enabled(
+                                cur_pt + 0.1 < MAX_GRID_FONT_SIZE,
+                                egui::Button::new("+").min_size(egui::vec2(24.0, 20.0)),
+                            )
+                            .clicked()
+                        {
+                            app.set_grid_font_override(
+                                ctx,
+                                Some((cur_pt + 1.0).clamp(MIN_GRID_FONT_SIZE, MAX_GRID_FONT_SIZE)),
+                                app.grid_monospace,
+                            );
+                        }
+                        if ui
+                            .add_enabled(
+                                app.grid_font_size.is_some(),
+                                egui::Button::new(&t.ribbon.more_grid_font_reset),
+                            )
+                            .clicked()
+                        {
+                            app.set_grid_font_override(ctx, None, app.grid_monospace);
+                        }
+                    });
+                    if menu_item(
+                        ui,
+                        MenuItem::new(&t.ribbon.more_grid_mono).checked(app.grid_monospace),
+                        pal,
+                    )
+                    .1
+                    {
+                        app.set_grid_font_override(ctx, app.grid_font_size, !app.grid_monospace);
+                    }
+                    menu_separator(ui, pal);
+                    if menu_item(
+                        ui,
+                        MenuItem::new(&t.ribbon.more_about)
+                            .icon(Icon::QuestionMark)
+                            .shortcut("F1"),
+                        pal,
+                    )
+                    .1
+                    {
+                        app.show_about = true;
+                        app.about_subview = crate::state::AboutSubView::Main;
+                        keep_open = false;
+                    }
+                }
+                RibbonPopoverKind::Language => {
+                    ui.set_width(196.0);
+                    for &loc in Locale::all() {
+                        let lbl = format!("{} ({})", loc.native_name(), loc.short_badge());
+                        if menu_item(ui, MenuItem::new(&lbl).checked(app.locale == loc), pal).1 {
+                            app.set_locale(loc);
+                            keep_open = false;
+                        }
+                    }
+                }
+            });
         });
 
     if st.just_opened {
@@ -1320,6 +1820,747 @@ fn draw_ribbon_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) 
 
     if keep_open {
         app.ribbon_popover = Some(st);
+    }
+}
+
+/// Menu reorganizado do catálogo de formatos (Seção 16: R98–R114) com prévia ao vivo e rodapé de escopo.
+fn draw_format_catalog_menu(
+    ui: &mut egui::Ui,
+    app: &mut EditorApp,
+    pal: &Palette,
+    st: &mut crate::state::RibbonPopoverState,
+    keep_open: &mut bool,
+) {
+    let t = app.t();
+    let loc = app.number_locale();
+    let active_res = app.active_resolved_format();
+    let sample_num = match app.active_target {
+        Some(GridTarget::Cell(addr)) => match app.document.cell_value(addr) {
+            v @ Value::Number(_) => v.clone(),
+            _ => Value::Number(Decimal::parse_canonical("1234.56").unwrap()),
+        },
+        _ => Value::Number(Decimal::parse_canonical("1234.56").unwrap()),
+    };
+    let sample_date = match app.active_target {
+        Some(GridTarget::Cell(addr)) => match app.document.cell_value(addr) {
+            v @ Value::Date(_) => v.clone(),
+            _ => Value::Date(NaiveDate::from_ymd(2026, 11, 10).unwrap()),
+        },
+        _ => Value::Date(NaiveDate::from_ymd(2026, 11, 10).unwrap()),
+    };
+
+    let preview_num = |nf: &NumberFormat| -> String {
+        let mut r = resolve_format(None, None, ScalarKind::Number);
+        r.number_format = nf.clone();
+        format_value_with_locale(&sample_num, &r, loc)
+    };
+    let preview_date = |df: &DateFormat, val: &Value| -> String {
+        let mut r = resolve_format(None, None, ScalarKind::Date);
+        r.date_format = df.clone();
+        format_value_with_locale(val, &r, loc)
+    };
+
+    ui.set_width(305.0);
+    egui::ScrollArea::vertical()
+        .max_height(430.0)
+        .show(ui, |ui| {
+            // 1. Geral
+            menu_section_label(ui, &t.ribbon.sec_general, pal);
+            let p_gen = preview_num(&NumberFormat::General);
+            if menu_item(
+                ui,
+                MenuItem::new(&t.ribbon.num_general)
+                    .shortcut(&p_gen)
+                    .checked(active_res.as_ref().is_some_and(|r| {
+                        !r.force_text
+                            && r.custom_format.is_none()
+                            && matches!(r.number_format, NumberFormat::General)
+                    })),
+                pal,
+            )
+            .1
+            {
+                app.apply_number_format_to_selection(NumberFormat::General);
+                *keep_open = false;
+            }
+
+            // 2. Número
+            menu_separator(ui, pal);
+            menu_section_label(ui, &t.ribbon.sec_number, pal);
+            let num_items = [
+                (t.ribbon.num_integer.as_str(), NumberFormat::Integer),
+                (t.ribbon.num_decimal_2.as_str(), NumberFormat::Decimal(2)),
+                (
+                    t.ribbon.num_thousands.as_str(),
+                    NumberFormat::Thousands {
+                        decimals: 2,
+                        negative: NegativeStyle::Minus,
+                    },
+                ),
+                (
+                    t.ribbon.num_percent.as_str(),
+                    NumberFormat::Percent { decimals: 2 },
+                ),
+                (
+                    t.ribbon.num_scientific.as_str(),
+                    NumberFormat::Scientific { decimals: 2 },
+                ),
+                (t.ribbon.num_fraction.as_str(), NumberFormat::Fraction),
+            ];
+            for (lbl, nf) in num_items {
+                let pv = preview_num(&nf);
+                let checked = active_res.as_ref().is_some_and(|r| r.number_format == nf);
+                if menu_item(ui, MenuItem::new(lbl).shortcut(&pv).checked(checked), pal).1 {
+                    app.apply_number_format_to_selection(nf);
+                    *keep_open = false;
+                }
+            }
+
+            // 3. Moeda
+            menu_separator(ui, pal);
+            menu_section_label(ui, &t.ribbon.sec_currency, pal);
+            let cur_nf = NumberFormat::currency(t.ribbon.currency_symbol.clone(), 2);
+            let p_cur = preview_num(&cur_nf);
+            if menu_item(
+                ui,
+                MenuItem::new(&t.ribbon.num_currency)
+                    .shortcut(&p_cur)
+                    .checked(
+                        active_res
+                            .as_ref()
+                            .is_some_and(|r| r.number_format == cur_nf),
+                    ),
+                pal,
+            )
+            .1
+            {
+                app.apply_number_format_to_selection(cur_nf);
+                *keep_open = false;
+            }
+            let acc_nf = NumberFormat::Accounting {
+                symbol: t.ribbon.currency_symbol.clone(),
+                decimals: 2,
+            };
+            let p_acc = preview_num(&acc_nf);
+            if menu_item(
+                ui,
+                MenuItem::new(&t.ribbon.num_accounting)
+                    .shortcut(&p_acc)
+                    .checked(
+                        active_res
+                            .as_ref()
+                            .is_some_and(|r| r.number_format == acc_nf),
+                    ),
+                pal,
+            )
+            .1
+            {
+                app.apply_number_format_to_selection(acc_nf);
+                *keep_open = false;
+            }
+            if menu_item(
+                ui,
+                MenuItem::new(&t.ribbon.num_other_currencies)
+                    .submenu(true)
+                    .checked(st.active_submenu == Some(1)),
+                pal,
+            )
+            .1
+            {
+                st.active_submenu = if st.active_submenu == Some(1) {
+                    None
+                } else {
+                    Some(1)
+                };
+            }
+            if st.active_submenu == Some(1) {
+                for (sym, lbl) in [
+                    ("R$", "Real (R$)"),
+                    ("US$", "Dólar (US$)"),
+                    ("€", "Euro (€)"),
+                    ("£", "Libra (£)"),
+                ] {
+                    let nf = NumberFormat::Currency {
+                        symbol: sym.into(),
+                        decimals: 2,
+                        position: CurrencyPosition::Prefix,
+                        negative: NegativeStyle::RedParens,
+                    };
+                    let pv = preview_num(&nf);
+                    if menu_item(ui, MenuItem::new(lbl).shortcut(&pv), pal).1 {
+                        app.apply_number_format_to_selection(nf);
+                        *keep_open = false;
+                    }
+                }
+            }
+
+            // 4. Data e hora
+            menu_separator(ui, pal);
+            menu_section_label(ui, &t.ribbon.sec_date_time, pal);
+            let date_items = [
+                (
+                    t.ribbon.date_pt_br.as_str(),
+                    DateFormat::PtBr,
+                    sample_date.clone(),
+                ),
+                (
+                    t.ribbon.date_short_year.as_str(),
+                    DateFormat::PtBrShortYear,
+                    sample_date.clone(),
+                ),
+                (
+                    t.ribbon.date_day_month_name.as_str(),
+                    DateFormat::DayMonthNameYear,
+                    sample_date.clone(),
+                ),
+                (
+                    t.ribbon.date_long.as_str(),
+                    DateFormat::LongPtBr,
+                    sample_date.clone(),
+                ),
+                (
+                    t.ribbon.date_weekday.as_str(),
+                    DateFormat::WeekdayDayMonth,
+                    sample_date.clone(),
+                ),
+                (
+                    t.ribbon.date_month_short_year.as_str(),
+                    DateFormat::MonthShortYear,
+                    sample_date.clone(),
+                ),
+                (
+                    t.ribbon.date_iso.as_str(),
+                    DateFormat::Iso,
+                    sample_date.clone(),
+                ),
+                (
+                    t.ribbon.date_time_hm.as_str(),
+                    DateFormat::TimeHm,
+                    Value::Time(14 * 3600 + 30 * 60),
+                ),
+                (
+                    t.ribbon.date_time_hms.as_str(),
+                    DateFormat::TimeHms,
+                    Value::Time(14 * 3600 + 30 * 60 + 5),
+                ),
+                (
+                    t.ribbon.date_datetime.as_str(),
+                    DateFormat::DateTimePtBr,
+                    Value::DateTime {
+                        date: NaiveDate::from_ymd(2026, 11, 10).unwrap(),
+                        seconds: 14 * 3600 + 30 * 60,
+                    },
+                ),
+                (
+                    t.ribbon.date_duration.as_str(),
+                    DateFormat::DurationHms,
+                    Value::Duration(32 * 3600 + 15 * 60),
+                ),
+            ];
+            for (lbl, df, ex_val) in date_items {
+                let pv = preview_date(&df, &ex_val);
+                let checked = active_res.as_ref().is_some_and(|r| r.date_format == df);
+                if menu_item(
+                    ui,
+                    MenuItem::new(lbl)
+                        .icon(Icon::Clock)
+                        .shortcut(&pv)
+                        .checked(checked),
+                    pal,
+                )
+                .1
+                {
+                    app.apply_date_format_to_selection(df);
+                    *keep_open = false;
+                }
+            }
+
+            // 5. Texto e lógicos
+            menu_separator(ui, pal);
+            menu_section_label(ui, &t.ribbon.sec_text_bool, pal);
+            if menu_item(
+                ui,
+                MenuItem::new(&t.ribbon.num_text)
+                    .checked(active_res.as_ref().is_some_and(|r| r.force_text)),
+                pal,
+            )
+            .1
+            {
+                app.apply_force_text_to_selection();
+                *keep_open = false;
+            }
+            for (lbl, bf) in [
+                (t.ribbon.num_bool_yesno.as_str(), BoolFormat::YesNo),
+                (t.ribbon.num_bool_truefalse.as_str(), BoolFormat::TrueFalse),
+                (t.ribbon.num_bool_checkbox.as_str(), BoolFormat::Checkbox),
+            ] {
+                if menu_item(
+                    ui,
+                    MenuItem::new(lbl).checked(
+                        active_res
+                            .as_ref()
+                            .is_some_and(|r| r.bool_format == Some(bf)),
+                    ),
+                    pal,
+                )
+                .1
+                {
+                    app.apply_bool_format_to_selection(bf);
+                    *keep_open = false;
+                }
+            }
+
+            // 6. Especiais
+            menu_separator(ui, pal);
+            if menu_item(
+                ui,
+                MenuItem::new(&t.ribbon.num_specials)
+                    .submenu(true)
+                    .checked(st.active_submenu == Some(2)),
+                pal,
+            )
+            .1
+            {
+                st.active_submenu = if st.active_submenu == Some(2) {
+                    None
+                } else {
+                    Some(2)
+                };
+            }
+            if st.active_submenu == Some(2) {
+                for (lbl, sf, ic) in [
+                    (
+                        t.ribbon.num_cpf.as_str(),
+                        SpecialFormat::Cpf,
+                        Icon::DashedRect,
+                    ),
+                    (
+                        t.ribbon.num_cnpj.as_str(),
+                        SpecialFormat::Cnpj,
+                        Icon::DashedRect,
+                    ),
+                    (
+                        t.ribbon.num_cep.as_str(),
+                        SpecialFormat::Cep,
+                        Icon::DashedRect,
+                    ),
+                    (
+                        t.ribbon.num_phone.as_str(),
+                        SpecialFormat::PhoneBr,
+                        Icon::DashedRect,
+                    ),
+                    (
+                        t.ribbon.num_url.as_str(),
+                        SpecialFormat::Url,
+                        Icon::LinkChain,
+                    ),
+                ] {
+                    if menu_item(
+                        ui,
+                        MenuItem::new(lbl).icon(ic).checked(
+                            active_res
+                                .as_ref()
+                                .is_some_and(|r| r.special_format == Some(sf)),
+                        ),
+                        pal,
+                    )
+                    .1
+                    {
+                        app.apply_special_format_to_selection(sf);
+                        *keep_open = false;
+                    }
+                }
+            }
+
+            // 7. Meus formatos (R110) + Personalizado… (R107)
+            if !app.document.schema.custom_formats.is_empty() {
+                menu_separator(ui, pal);
+                menu_section_label(ui, &t.ribbon.sec_my_formats, pal);
+                let saved = app.document.schema.custom_formats.clone();
+                for cf in saved {
+                    let pv = apply_custom_format(&sample_num, &cf.canonical, loc).text;
+                    if menu_item(
+                        ui,
+                        MenuItem::new(&cf.name).shortcut(&pv).checked(
+                            active_res.as_ref().and_then(|r| r.custom_format.as_ref())
+                                == Some(&cf.canonical),
+                        ),
+                        pal,
+                    )
+                    .1
+                    {
+                        app.apply_custom_format_to_selection(cf.canonical);
+                        *keep_open = false;
+                    }
+                }
+            }
+
+            menu_separator(ui, pal);
+            if menu_item(
+                ui,
+                MenuItem::new(&t.ribbon.num_custom).icon(Icon::ColumnGear),
+                pal,
+            )
+            .1
+            {
+                app.open_custom_format_popover(st.anchor_pos);
+                *keep_open = false;
+            }
+        });
+
+    // Rodapé explícito de escopo (R114)
+    menu_separator(ui, pal);
+    let scope_txt = match &app.view.selection {
+        Some(Selection::Columns(cols)) if !cols.is_empty() => {
+            let cname = app
+                .document
+                .schema
+                .find_field(cols[0].1)
+                .map(|(_, f)| f.name.as_str())
+                .unwrap_or(&t.address_bar.fallback_column);
+            fmt1(&t.ribbon.num_scope_col, cname)
+        }
+        _ => fmt1(
+            &t.ribbon.num_scope_cells,
+            app.selected_cell_addresses().len().max(1),
+        ),
+    };
+    ui.label(
+        egui::RichText::new(scope_txt)
+            .size(pal.fonts.small)
+            .color(pal.text_muted),
+    );
+}
+
+/// Popover ancorado de configuração da coluna (tipo, formato rápido, decimais, alinhamento, lista de opções — R49 / R105).
+fn draw_column_config_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
+    let t = app.t();
+    let Some(mut st) = app.col_config_popover.take() else {
+        return;
+    };
+    let Some((_, fdef)) = app.document.schema.find_field(st.field_id) else {
+        return;
+    };
+    let current_kind = fdef.scalar_kind().unwrap_or(ScalarKind::Text);
+    let col_fmt = fdef.format.clone();
+    let list_opts = fdef.list_options.clone();
+    let col_name = fdef.name.clone();
+
+    let mut keep_open = true;
+    let anchor = clamp_menu_pos(ctx, st.anchor_pos, 310.0, 380.0);
+    let resp = egui::Area::new(egui::Id::new("col_config_popover_area"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(anchor)
+        .show(ctx, |ui| {
+            menu_surface_frame(pal).show(ui, |ui| {
+                ui.set_width(300.0);
+                menu_section_label(ui, &format!("{}: {col_name}", t.dialogs.col_cfg_title), pal);
+
+                ui.label(egui::RichText::new(&t.dialogs.col_cfg_type).size(pal.fonts.small));
+                ui.horizontal(|ui| {
+                    for sk in [
+                        ScalarKind::Text,
+                        ScalarKind::Number,
+                        ScalarKind::Date,
+                        ScalarKind::Boolean,
+                    ] {
+                        if ui
+                            .selectable_label(current_kind == sk, app.scalar_kind_label(sk))
+                            .clicked()
+                            && sk != current_kind
+                        {
+                            let lbl = t.messages.op_change_col_type.clone();
+                            app.apply_op(
+                                Operation::Schema(SchemaOp::ChangeFieldKind {
+                                    type_id: st.type_id,
+                                    field_id: st.field_id,
+                                    new_kind: FieldKind::Scalar(sk),
+                                    default_year: NaiveDate::current_system_year(),
+                                }),
+                                &lbl,
+                            );
+                        }
+                    }
+                });
+
+                menu_separator(ui, pal);
+                ui.label(egui::RichText::new(&t.dialogs.col_cfg_align).size(pal.fonts.small));
+                ui.horizontal(|ui| {
+                    for (al, lbl) in [
+                        (Alignment::Left, "Esq."),
+                        (Alignment::Center, "Centro"),
+                        (Alignment::Right, "Dir."),
+                    ] {
+                        let active = col_fmt.alignment == Some(al);
+                        if ui.selectable_label(active, lbl).clicked() {
+                            app.select_column(st.type_id, st.field_id, false, false);
+                            app.apply_format_to_selection(|f| f.alignment = Some(al));
+                        }
+                    }
+                });
+
+                menu_separator(ui, pal);
+                ui.label(egui::RichText::new(&t.dialogs.col_cfg_format).size(pal.fonts.small));
+                ui.horizontal_wrapped(|ui| {
+                    let presets: Vec<(&str, NumberFormat)> = vec![
+                        (&t.ribbon.fmt_general, NumberFormat::General),
+                        (&t.ribbon.fmt_integer, NumberFormat::Integer),
+                        (&t.ribbon.fmt_decimal, NumberFormat::Decimal(2)),
+                        (
+                            &t.ribbon.currency_symbol,
+                            NumberFormat::currency(&t.ribbon.currency_symbol, 2),
+                        ),
+                        (&t.ribbon.pct_btn, NumberFormat::Percent { decimals: 2 }),
+                    ];
+                    for (lbl, nf) in presets {
+                        let on = col_fmt.number_format.as_ref() == Some(&nf);
+                        if ui.selectable_label(on, lbl).clicked() {
+                            app.select_column(st.type_id, st.field_id, false, false);
+                            app.apply_number_format_to_selection(nf);
+                        }
+                    }
+                });
+
+                // Opções da lista (R105)
+                menu_separator(ui, pal);
+                ui.label(
+                    egui::RichText::new(&t.dialogs.col_cfg_list_options).size(pal.fonts.small),
+                );
+                let mut next_opts = list_opts;
+                let mut opts_changed = false;
+                let mut remove_idx = None;
+                for (idx, opt) in next_opts.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        let col32 = opt
+                            .color
+                            .map(EditorApp::to_color32)
+                            .unwrap_or(pal.accent_soft);
+                        let (sr, sresp) =
+                            ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::click());
+                        ui.painter()
+                            .rect_filled(sr, egui::CornerRadius::same(3), col32);
+                        if sresp.clicked() {
+                            // Alterna cor padrão de destaque ao clicar no chip
+                            let palette_cycle = [
+                                Some(ColorRgba::new(33, 115, 70, 255)),
+                                Some(ColorRgba::new(68, 114, 196, 255)),
+                                Some(ColorRgba::new(237, 125, 49, 255)),
+                                Some(ColorRgba::new(196, 43, 28, 255)),
+                                None,
+                            ];
+                            let cur_i = palette_cycle
+                                .iter()
+                                .position(|c| *c == opt.color)
+                                .unwrap_or(0);
+                            opt.color = palette_cycle[(cur_i + 1) % palette_cycle.len()];
+                            opts_changed = true;
+                        }
+                        ui.label(&opt.value);
+                        if ui.small_button("×").clicked() {
+                            remove_idx = Some(idx);
+                        }
+                    });
+                }
+                if let Some(ri) = remove_idx {
+                    next_opts.remove(ri);
+                    opts_changed = true;
+                }
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut st.new_option_text)
+                            .desired_width(190.0)
+                            .hint_text(&t.dialogs.col_cfg_add_option_hint),
+                    );
+                    if secondary_button(ui, &t.dialogs.col_cfg_add_option_btn, pal).clicked()
+                        && !st.new_option_text.trim().is_empty()
+                    {
+                        next_opts.push(ListOption {
+                            value: st.new_option_text.trim().to_string(),
+                            color: Some(ColorRgba::new(33, 115, 70, 255)),
+                        });
+                        st.new_option_text.clear();
+                        opts_changed = true;
+                    }
+                });
+                if opts_changed {
+                    app.set_field_list_options(st.type_id, st.field_id, next_opts);
+                }
+
+                menu_separator(ui, pal);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if primary_green_button(ui, &t.dialogs.close_btn, pal).clicked() {
+                        keep_open = false;
+                    }
+                });
+            });
+        });
+
+    if st.just_opened {
+        st.just_opened = false;
+    } else if ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        || (ctx.input(|i| i.pointer.any_pressed())
+            && !resp
+                .response
+                .rect
+                .contains(ctx.input(|i| i.pointer.interact_pos().unwrap_or(egui::Pos2::ZERO))))
+    {
+        keep_open = false;
+    }
+
+    if keep_open {
+        app.col_config_popover = Some(st);
+    }
+}
+
+/// Popover ancorado de formato personalizado estilo Excel (R107–R110).
+fn draw_custom_format_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
+    let t = app.t();
+    let Some(mut st) = app.custom_format_popover.take() else {
+        return;
+    };
+    let loc = app.number_locale();
+    let active_val = match app.active_target {
+        Some(GridTarget::Cell(addr)) => app.document.cell_value(addr).clone(),
+        _ => Value::Number(Decimal::parse_canonical("1234.56").unwrap()),
+    };
+
+    let mut keep_open = true;
+    let anchor = clamp_menu_pos(ctx, st.anchor_pos, 370.0, 420.0);
+    let resp = egui::Area::new(egui::Id::new("custom_format_popover_area"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(anchor)
+        .show(ctx, |ui| {
+            menu_surface_frame(pal).show(ui, |ui| {
+                ui.set_width(356.0);
+                menu_section_label(ui, &t.dialogs.custom_fmt_title, pal);
+
+                ui.label(
+                    egui::RichText::new(&t.dialogs.custom_fmt_code_label).size(pal.fonts.small),
+                );
+                let edit_resp = ui.add(
+                    egui::TextEdit::singleline(&mut st.code_buffer)
+                        .desired_width(346.0)
+                        .font(pal.fonts.mono_font()),
+                );
+                if edit_resp.changed() {
+                    st.error_msg = None;
+                }
+
+                let canonical = localized_to_canonical(&st.code_buffer, loc);
+                let validation = validate_custom_format(&canonical);
+                if let Err(err) = &validation {
+                    ui.label(
+                        egui::RichText::new(err.to_string())
+                            .size(pal.fonts.small)
+                            .color(pal.invalid_fg),
+                    );
+                } else {
+                    let prev = apply_custom_format(&active_val, &canonical, loc);
+                    ui.label(
+                        egui::RichText::new(fmt1(&t.dialogs.custom_fmt_preview_active, &prev.text))
+                            .size(pal.fonts.body)
+                            .color(
+                                prev.color_override
+                                    .map(EditorApp::to_color32)
+                                    .unwrap_or(pal.text_accent),
+                            )
+                            .strong(),
+                    );
+                    let pos_ex = apply_custom_format(
+                        &Value::Number(Decimal::parse_canonical("1234.5").unwrap()),
+                        &canonical,
+                        loc,
+                    );
+                    let neg_ex = apply_custom_format(
+                        &Value::Number(Decimal::parse_canonical("-42.1").unwrap()),
+                        &canonical,
+                        loc,
+                    );
+                    let zero_ex =
+                        apply_custom_format(&Value::Number(Decimal::ZERO), &canonical, loc);
+                    let txt_ex = apply_custom_format(&Value::Text("Texto".into()), &canonical, loc);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "+: {}  |  −: {}  |  0: {}  |  Aa: {}",
+                            pos_ex.text, neg_ex.text, zero_ex.text, txt_ex.text
+                        ))
+                        .size(pal.fonts.small)
+                        .color(pal.text_muted),
+                    );
+                }
+
+                menu_separator(ui, pal);
+                ui.label(egui::RichText::new(&t.dialogs.custom_fmt_examples).size(pal.fonts.small));
+                let samples = [
+                    "\"R$\" #,##0.00;[Red](#,##0.00);\"—\";@",
+                    "#,##0.00;[Red]-#,##0.00",
+                    "0.00%",
+                    "dd/mm/yyyy",
+                    "\"Nº \"0000",
+                ];
+                for s in samples {
+                    let shown = nestor_format::canonical_to_localized(s, loc);
+                    if ui.small_button(&shown).clicked() {
+                        st.code_buffer = shown;
+                        st.error_msg = None;
+                    }
+                }
+
+                menu_separator(ui, pal);
+                ui.label(
+                    egui::RichText::new(&t.dialogs.custom_fmt_save_name_label)
+                        .size(pal.fonts.small),
+                );
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut st.save_name_buffer).desired_width(220.0),
+                    );
+                    if ui
+                        .add_enabled(
+                            validation.is_ok() && !st.save_name_buffer.trim().is_empty(),
+                            egui::Button::new(&t.dialogs.custom_fmt_save_btn),
+                        )
+                        .clicked()
+                    {
+                        app.save_custom_format(
+                            st.save_name_buffer.trim().to_string(),
+                            canonical.clone(),
+                        );
+                        st.save_name_buffer.clear();
+                    }
+                });
+
+                menu_separator(ui, pal);
+                let (cancel, ok) = menu_footer_ok_cancel(
+                    ui,
+                    &t.dialogs.cancel_btn,
+                    &t.dialogs.custom_fmt_apply_btn,
+                    pal,
+                );
+                if cancel {
+                    keep_open = false;
+                }
+                if ok && validation.is_ok() {
+                    app.apply_custom_format_to_selection(canonical);
+                    keep_open = false;
+                }
+            });
+        });
+
+    if st.just_opened {
+        st.just_opened = false;
+    } else if ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        || (ctx.input(|i| i.pointer.any_pressed())
+            && !resp
+                .response
+                .rect
+                .contains(ctx.input(|i| i.pointer.interact_pos().unwrap_or(egui::Pos2::ZERO))))
+    {
+        keep_open = false;
+    }
+
+    if keep_open {
+        app.custom_format_popover = Some(st);
     }
 }
 
@@ -1361,16 +2602,7 @@ fn parse_hex_color(raw: &str) -> Option<ColorRgba> {
     Some(ColorRgba::new(r, g, b, 255))
 }
 
-fn menu_shortcut_btn(
-    ui: &mut egui::Ui,
-    label: &str,
-    shortcut: &str,
-    _pal: &Palette,
-) -> egui::Response {
-    ui.button(format!("{label}  ({shortcut})"))
-}
-
-fn draw_active_dialog(ctx: &egui::Context, app: &mut EditorApp) {
+fn draw_active_dialog(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
     let t = app.t();
     let Some(mut dlg) = app.dialog.take() else {
         return;
@@ -1378,230 +2610,6 @@ fn draw_active_dialog(ctx: &egui::Context, app: &mut EditorApp) {
     let mut keep = true;
 
     match &mut dlg {
-        ActiveDialog::AddField {
-            type_id,
-            name,
-            kind,
-        } => {
-            egui::Window::new(&t.dialogs.add_field_title)
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(&t.dialogs.name_label);
-                        ui.text_edit_singleline(name);
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(&t.dialogs.type_label);
-                        for sk in [
-                            ScalarKind::Text,
-                            ScalarKind::Number,
-                            ScalarKind::Date,
-                            ScalarKind::Boolean,
-                        ] {
-                            ui.selectable_value(kind, sk, app.scalar_kind_label(sk));
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        if ui.button(&t.dialogs.add_btn).clicked() && !name.trim().is_empty() {
-                            let idx = app
-                                .document
-                                .schema
-                                .type_def(*type_id)
-                                .map(|td| td.fields.len())
-                                .unwrap_or(0);
-                            app.apply_op(
-                                Operation::Schema(SchemaOp::AddField {
-                                    type_id: *type_id,
-                                    field: FieldDef::scalar(name.trim(), *kind),
-                                    index: idx,
-                                }),
-                                &t.messages.op_add_col,
-                            );
-                            keep = false;
-                        }
-                        if ui.button(&t.dialogs.cancel_btn).clicked() {
-                            keep = false;
-                        }
-                    });
-                });
-        }
-        ActiveDialog::RenameField {
-            type_id,
-            field_id,
-            name,
-        } => {
-            egui::Window::new(&t.dialogs.rename_field_title)
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    ui.text_edit_singleline(name);
-                    ui.horizontal(|ui| {
-                        if ui.button(&t.dialogs.save_btn).clicked() && !name.trim().is_empty() {
-                            app.apply_op(
-                                Operation::Schema(SchemaOp::RenameField {
-                                    type_id: *type_id,
-                                    field_id: *field_id,
-                                    new_name: name.trim().to_string(),
-                                }),
-                                &t.messages.op_rename_col,
-                            );
-                            keep = false;
-                        }
-                        if ui.button(&t.dialogs.cancel_btn).clicked() {
-                            keep = false;
-                        }
-                    });
-                });
-        }
-        ActiveDialog::ChangeFieldKind {
-            type_id,
-            field_id,
-            current_kind,
-            new_kind,
-        } => {
-            egui::Window::new(&t.dialogs.change_kind_title)
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    ui.label(fmt1(
-                        &t.dialogs.current_type,
-                        app.scalar_kind_label(*current_kind),
-                    ));
-                    ui.horizontal(|ui| {
-                        for sk in [
-                            ScalarKind::Text,
-                            ScalarKind::Number,
-                            ScalarKind::Date,
-                            ScalarKind::Boolean,
-                        ] {
-                            ui.selectable_value(new_kind, sk, app.scalar_kind_label(sk));
-                        }
-                    });
-                    ui.label(&t.dialogs.change_kind_warning);
-                    ui.horizontal(|ui| {
-                        if ui.button(&t.dialogs.convert_btn).clicked() {
-                            app.apply_op(
-                                Operation::Schema(SchemaOp::ChangeFieldKind {
-                                    type_id: *type_id,
-                                    field_id: *field_id,
-                                    new_kind: FieldKind::Scalar(*new_kind),
-                                    default_year: nestor_core::NaiveDate::current_system_year(),
-                                }),
-                                &t.messages.op_change_col_type,
-                            );
-                            keep = false;
-                        }
-                        if ui.button(&t.dialogs.cancel_btn).clicked() {
-                            keep = false;
-                        }
-                    });
-                });
-        }
-        ActiveDialog::AddCollection {
-            parent_type_id,
-            name,
-            first_col_name,
-        } => {
-            egui::Window::new(&t.dialogs.add_collection_title)
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(&t.dialogs.collection_name_label);
-                        ui.text_edit_singleline(name);
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(&t.dialogs.first_column_label);
-                        ui.text_edit_singleline(first_col_name);
-                    });
-                    ui.horizontal(|ui| {
-                        if ui.button(&t.dialogs.create_btn).clicked() && !name.trim().is_empty() {
-                            let first_f = if first_col_name.trim().is_empty() {
-                                vec![]
-                            } else {
-                                vec![FieldDef::scalar(first_col_name.trim(), ScalarKind::Text)]
-                            };
-                            let new_type = TypeDef::new(name.trim(), first_f);
-                            let coll_field = FieldDef::list(name.trim(), new_type.id);
-                            let idx = app
-                                .document
-                                .schema
-                                .type_def(*parent_type_id)
-                                .map(|td| td.fields.len())
-                                .unwrap_or(0);
-                            app.apply_op(
-                                Operation::Schema(SchemaOp::AddRecordType {
-                                    parent_type_id: *parent_type_id,
-                                    collection_field: coll_field,
-                                    new_type,
-                                    field_index: idx,
-                                }),
-                                &t.messages.op_add_collection,
-                            );
-                            keep = false;
-                        }
-                        if ui.button(&t.dialogs.cancel_btn).clicked() {
-                            keep = false;
-                        }
-                    });
-                });
-        }
-        ActiveDialog::RenameBlock { type_id, name } => {
-            egui::Window::new(&t.dialogs.rename_block_title)
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    ui.text_edit_singleline(name);
-                    ui.horizontal(|ui| {
-                        if ui.button(&t.dialogs.save_btn).clicked() && !name.trim().is_empty() {
-                            app.apply_op(
-                                Operation::Schema(SchemaOp::RenameRecordType {
-                                    type_id: *type_id,
-                                    new_name: name.trim().to_string(),
-                                }),
-                                &t.messages.op_rename_block,
-                            );
-                            keep = false;
-                        }
-                        if ui.button(&t.dialogs.cancel_btn).clicked() {
-                            keep = false;
-                        }
-                    });
-                });
-        }
-        ActiveDialog::ConfirmDeleteField {
-            type_id,
-            field_id,
-            field_name,
-            affected_values,
-        } => {
-            egui::Window::new(&t.dialogs.delete_field_title)
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    ui.label(fmt2(
-                        &t.dialogs.delete_field_confirm,
-                        field_name,
-                        affected_values,
-                    ));
-                    ui.horizontal(|ui| {
-                        if ui.button(&t.dialogs.remove_btn).clicked() {
-                            app.apply_op(
-                                Operation::Schema(SchemaOp::RemoveField {
-                                    type_id: *type_id,
-                                    field_id: *field_id,
-                                }),
-                                &t.messages.op_remove_col,
-                            );
-                            keep = false;
-                        }
-                        if ui.button(&t.dialogs.cancel_btn).clicked() {
-                            keep = false;
-                        }
-                    });
-                });
-        }
         ActiveDialog::JsonImportPreview {
             path,
             bytes,
@@ -1632,14 +2640,28 @@ fn draw_active_dialog(ctx: &egui::Context, app: &mut EditorApp) {
                         ui.separator();
                         ui.strong(&t.dialogs.json_type_conflicts);
                         for c in &preview.type_conflicts {
-                            ui.label(format!("⚠ {c}"));
+                            ui.horizontal(|ui| {
+                                let (r, _) = ui.allocate_exact_size(
+                                    egui::vec2(13.0, 13.0),
+                                    egui::Sense::hover(),
+                                );
+                                draw_icon(ui.painter(), r, Icon::Warning, pal.invalid_fg);
+                                ui.label(c);
+                            });
                         }
                     }
                     if !preview.scalar_array_warnings.is_empty() {
                         ui.separator();
                         ui.strong(&t.dialogs.json_scalar_arrays);
                         for w in &preview.scalar_array_warnings {
-                            ui.label(format!("ℹ {w}"));
+                            ui.horizontal(|ui| {
+                                let (r, _) = ui.allocate_exact_size(
+                                    egui::vec2(13.0, 13.0),
+                                    egui::Sense::hover(),
+                                );
+                                draw_icon(ui.painter(), r, Icon::Info, pal.text_muted);
+                                ui.label(w);
+                            });
                         }
                         ui.checkbox(skip_scalar_arrays, &t.dialogs.json_skip_scalar_arrays);
                     }
@@ -1840,26 +2862,9 @@ fn draw_active_dialog(ctx: &egui::Context, app: &mut EditorApp) {
                     });
                 });
         }
-        ActiveDialog::About => {
-            egui::Window::new(&t.dialogs.about_title)
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    ui.heading(&t.dialogs.about_heading);
-                    ui.strong(&t.dialogs.about_desc);
-                    ui.label(&t.dialogs.about_subtitle);
-                    ui.label(&t.dialogs.about_license);
-                    ui.label(&t.dialogs.about_repo);
-                    ui.separator();
-                    ui.label(&t.dialogs.about_libs);
-                    let _ = MAX_IMPORT_BYTES;
-                    let _ = RecordSubtree::new_empty;
-                    if ui.button(&t.dialogs.close_btn).clicked() {
-                        keep = false;
-                    }
-                });
-        }
     }
+
+    let _ = (MAX_IMPORT_BYTES, RecordSubtree::new_empty);
 
     if keep {
         app.dialog = Some(dlg);

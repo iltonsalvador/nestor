@@ -15,12 +15,13 @@
 // You should have received a copy of the GNU General Public License
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
-//! Barra de título estilo Excel e faixa de comandos compacta com grupos visuais separados.
+//! Barra de título própria estilo Excel e faixa de comandos com ícones vetoriais e cores por grupo.
 
+use crate::icons::{draw_icon, Icon};
 use crate::state::{EditorApp, RibbonPopoverKind};
-use crate::theme::Palette;
-use nestor_core::{Alignment, DateFormat, NumberFormat, ScalarKind};
-use nestor_i18n::{fmt1, Locale};
+use crate::theme::{GroupAccent, Palette};
+use nestor_core::{Alignment, NumberFormat, ScalarKind};
+use nestor_i18n::fmt1;
 
 pub fn draw_title_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
     let t = app.t();
@@ -29,9 +30,13 @@ pub fn draw_title_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
         .inner_margin(egui::Margin::symmetric(10, 4));
 
     frame.show(ui, |ui| {
-        let row_h = (pal.fonts.body + 10.0).max(24.0);
-        let btn_h = (pal.fonts.body + 8.0).max(22.0);
+        let row_h = (pal.fonts.body + 12.0).max(26.0);
+        let btn_h = (pal.fonts.body + 10.0).max(22.0);
         let row_rect = ui.allocate_space(egui::vec2(ui.available_width(), row_h)).1;
+
+        let normal_fill = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 36);
+        let hover_fill = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 64);
+
         let mut left_ui = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(row_rect)
@@ -39,66 +44,49 @@ pub fn draw_title_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
         );
         left_ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
 
-        let btn_fill = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 36);
-        if left_ui
-            .add(
-                egui::Button::new(
-                    egui::RichText::new("💾")
-                        .size(pal.fonts.body)
-                        .color(egui::Color32::WHITE),
-                )
-                .fill(btn_fill)
-                .stroke(egui::Stroke::NONE)
-                .min_size(egui::vec2(24.0, btn_h)),
-            )
-            .on_hover_text(&t.title_bar.save_tooltip)
-            .clicked()
+        if title_icon_btn(
+            &mut left_ui,
+            "tb_save",
+            Icon::Save,
+            egui::vec2(26.0, btn_h),
+            &t.title_bar.save_tooltip,
+            normal_fill,
+            hover_fill,
+            true,
+        )
+        .clicked()
         {
             app.save();
         }
-        if left_ui
-            .add_enabled(
-                app.history.can_undo(),
-                egui::Button::new(
-                    egui::RichText::new("↶")
-                        .size(pal.fonts.body)
-                        .color(egui::Color32::WHITE),
-                )
-                .fill(btn_fill)
-                .stroke(egui::Stroke::NONE)
-                .min_size(egui::vec2(24.0, btn_h)),
-            )
-            .on_hover_text(&t.title_bar.undo_tooltip)
-            .clicked()
+        if title_icon_btn(
+            &mut left_ui,
+            "tb_undo",
+            Icon::Undo,
+            egui::vec2(26.0, btn_h),
+            &t.title_bar.undo_tooltip,
+            normal_fill,
+            hover_fill,
+            app.history.can_undo(),
+        )
+        .clicked()
         {
             app.undo();
         }
-        if left_ui
-            .add_enabled(
-                app.history.can_redo(),
-                egui::Button::new(
-                    egui::RichText::new("↷")
-                        .size(pal.fonts.body)
-                        .color(egui::Color32::WHITE),
-                )
-                .fill(btn_fill)
-                .stroke(egui::Stroke::NONE)
-                .min_size(egui::vec2(24.0, btn_h)),
-            )
-            .on_hover_text(&t.title_bar.redo_tooltip)
-            .clicked()
+        if title_icon_btn(
+            &mut left_ui,
+            "tb_redo",
+            Icon::Redo,
+            egui::vec2(26.0, btn_h),
+            &t.title_bar.redo_tooltip,
+            normal_fill,
+            hover_fill,
+            app.history.can_redo(),
+        )
+        .clicked()
         {
             app.redo();
         }
-
-        // Título centralizado
-        ui.painter().text(
-            row_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            app.window_title_display(),
-            pal.fonts.body_font(),
-            egui::Color32::WHITE,
-        );
+        let left_end = left_ui.min_rect().right();
 
         let mut right_ui = ui.new_child(
             egui::UiBuilder::new()
@@ -106,50 +94,247 @@ pub fn draw_title_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                 .layout(egui::Layout::right_to_left(egui::Align::Center)),
         );
         right_ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
-        if right_ui
-            .add(
-                egui::Button::new(
-                    egui::RichText::new(&t.title_bar.theme_btn)
-                        .size(pal.fonts.small)
-                        .color(egui::Color32::WHITE),
-                )
-                .fill(btn_fill)
-                .stroke(egui::Stroke::NONE)
-                .min_size(egui::vec2(56.0, btn_h)),
+
+        if !app.native_decorations {
+            let is_maximized = right_ui.input(|i| i.viewport().maximized.unwrap_or(false));
+            if title_icon_btn(
+                &mut right_ui,
+                "tb_close",
+                Icon::Close,
+                egui::vec2(30.0, btn_h),
+                &t.title_bar.close_tooltip,
+                egui::Color32::TRANSPARENT,
+                pal.close_hover_bg,
+                true,
             )
-            .on_hover_text(fmt1(
+            .clicked()
+            {
+                right_ui
+                    .ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            let max_icon = if is_maximized {
+                Icon::Restore
+            } else {
+                Icon::Maximize
+            };
+            let max_tip = if is_maximized {
+                &t.title_bar.restore_tooltip
+            } else {
+                &t.title_bar.max_tooltip
+            };
+            if title_icon_btn(
+                &mut right_ui,
+                "tb_max",
+                max_icon,
+                egui::vec2(28.0, btn_h),
+                max_tip,
+                egui::Color32::TRANSPARENT,
+                hover_fill,
+                true,
+            )
+            .clicked()
+            {
+                right_ui
+                    .ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+            }
+            if title_icon_btn(
+                &mut right_ui,
+                "tb_min",
+                Icon::Minimize,
+                egui::vec2(28.0, btn_h),
+                &t.title_bar.min_tooltip,
+                egui::Color32::TRANSPARENT,
+                hover_fill,
+                true,
+            )
+            .clicked()
+            {
+                right_ui
+                    .ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+            right_ui.add_space(4.0);
+        }
+
+        if title_pill_btn(
+            &mut right_ui,
+            "tb_theme",
+            Icon::Theme,
+            &t.title_bar.theme_btn,
+            btn_h,
+            pal,
+            &fmt1(
                 &t.title_bar.theme_tooltip,
                 app.theme_mode.localized_label(t),
-            ))
-            .clicked()
+            ),
+            normal_fill,
+            hover_fill,
+        )
+        .clicked()
         {
             app.theme_mode = app.theme_mode.next();
+            app.save_prefs();
         }
+
         let is_lang_open = app
             .ribbon_popover
             .as_ref()
             .is_some_and(|p| p.kind == RibbonPopoverKind::Language);
-        let lang_fill = if is_lang_open {
-            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 60)
+        let lang_normal = if is_lang_open {
+            hover_fill
         } else {
-            btn_fill
+            normal_fill
         };
-        let lang_resp = right_ui
-            .add(
-                egui::Button::new(
-                    egui::RichText::new(format!("🌐 {}", app.locale.short_badge()))
-                        .size(pal.fonts.small)
-                        .color(egui::Color32::WHITE),
-                )
-                .fill(lang_fill)
-                .stroke(egui::Stroke::NONE)
-                .min_size(egui::vec2(58.0, btn_h)),
-            )
-            .on_hover_text(fmt1(&t.title_bar.lang_tooltip, app.locale.native_name()));
+        let lang_resp = title_pill_btn(
+            &mut right_ui,
+            "tb_lang",
+            Icon::Globe,
+            app.locale.short_badge(),
+            btn_h,
+            pal,
+            &fmt1(&t.title_bar.lang_tooltip, app.locale.native_name()),
+            lang_normal,
+            hover_fill,
+        );
         if lang_resp.clicked() {
             app.open_ribbon_popover(RibbonPopoverKind::Language, lang_resp.rect.left_bottom());
         }
+        let about_normal = if app.show_about {
+            hover_fill
+        } else {
+            normal_fill
+        };
+        if title_icon_btn(
+            &mut right_ui,
+            "tb_about",
+            Icon::QuestionMark,
+            egui::vec2(btn_h, btn_h),
+            &t.title_bar.about_tooltip,
+            about_normal,
+            hover_fill,
+            false,
+        )
+        .clicked()
+        {
+            app.show_about = !app.show_about;
+            app.about_subview = crate::state::AboutSubView::Main;
+        }
+        let right_start = right_ui.min_rect().left();
+
+        // Área livre central: arrastar move a janela; duplo clique maximiza/restaura
+        let drag_rect = egui::Rect::from_min_max(
+            egui::pos2(left_end + 6.0, row_rect.top()),
+            egui::pos2((right_start - 6.0).max(left_end + 6.0), row_rect.bottom()),
+        );
+        if drag_rect.width() > 16.0 {
+            let drag_resp = ui.interact(
+                drag_rect,
+                ui.id().with("title_drag"),
+                egui::Sense::click_and_drag(),
+            );
+            if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            if drag_resp.double_clicked() {
+                let is_max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+            }
+        }
+
+        // Título centralizado
+        let title_clip = ui.painter().with_clip_rect(drag_rect);
+        title_clip.text(
+            row_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            app.window_title_display(),
+            pal.fonts.body_font(),
+            egui::Color32::WHITE,
+        );
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn title_icon_btn(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    icon: Icon,
+    size: egui::Vec2,
+    tip: &str,
+    normal_fill: egui::Color32,
+    hover_fill: egui::Color32,
+    enabled: bool,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let fill = if !enabled {
+        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 14)
+    } else if resp.hovered() || resp.is_pointer_button_down_on() {
+        hover_fill
+    } else {
+        normal_fill
+    };
+    if fill != egui::Color32::TRANSPARENT {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(3), fill);
+    }
+    let fg = if enabled {
+        egui::Color32::WHITE
+    } else {
+        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 110)
+    };
+    let icon_size = (rect.height() * 0.56).clamp(11.0, 14.5);
+    let icon_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(icon_size, icon_size));
+    draw_icon(ui.painter(), icon_rect, icon, fg);
+    let _ = id_salt;
+    resp.on_hover_text(tip)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn title_pill_btn(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    icon: Icon,
+    label: &str,
+    height: f32,
+    pal: &Palette,
+    tip: &str,
+    normal_fill: egui::Color32,
+    hover_fill: egui::Color32,
+) -> egui::Response {
+    let galley = ui.fonts(|f| {
+        f.layout_no_wrap(
+            label.to_string(),
+            pal.fonts.small_font(),
+            egui::Color32::WHITE,
+        )
+    });
+    let icon_sz = 13.0_f32;
+    let width = (8.0 + icon_sz + 5.0 + galley.size().x + 8.0).max(56.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+    let fill = if resp.hovered() || resp.is_pointer_button_down_on() {
+        hover_fill
+    } else {
+        normal_fill
+    };
+    ui.painter()
+        .rect_filled(rect, egui::CornerRadius::same(3), fill);
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 8.0 + icon_sz * 0.5, rect.center().y),
+        egui::vec2(icon_sz, icon_sz),
+    );
+    draw_icon(ui.painter(), icon_rect, icon, egui::Color32::WHITE);
+    ui.painter().galley(
+        egui::pos2(
+            icon_rect.right() + 5.0,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        egui::Color32::WHITE,
+    );
+    let _ = id_salt;
+    resp.on_hover_text(tip)
 }
 
 pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
@@ -165,38 +350,74 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(5.0, 2.0);
 
-            // 1. Grupo Arquivo
+            // 1. Grupo Arquivo (Verde)
             group_box(ui, &t.ribbon.group_file, pal, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(3.0, 0.0);
-                    if ribbon_tall_btn(ui, "📄", &t.ribbon.new, &t.ribbon.new_tip, pal, false)
-                        .clicked()
+                    if ribbon_tall_btn(
+                        ui,
+                        Icon::FileNew,
+                        &t.ribbon.new,
+                        &t.ribbon.new_tip,
+                        false,
+                        pal.group_file,
+                        pal,
+                        false,
+                        true,
+                    )
+                    .clicked()
                     {
                         app.new_document();
                     }
-                    if ribbon_tall_btn(ui, "📂", &t.ribbon.open, &t.ribbon.open_tip, pal, false)
-                        .clicked()
+                    if ribbon_tall_btn(
+                        ui,
+                        Icon::FolderOpen,
+                        &t.ribbon.open,
+                        &t.ribbon.open_tip,
+                        false,
+                        pal.group_file,
+                        pal,
+                        false,
+                        true,
+                    )
+                    .clicked()
                     {
                         app.open_dialog();
                     }
-                    let save_lbl = if app.history.is_dirty() {
+                    let save_lbl = if app.has_unsaved_changes() {
                         &t.ribbon.save_dirty
                     } else {
                         &t.ribbon.save
                     };
-                    if ribbon_tall_btn(ui, "💾", save_lbl, &t.ribbon.save_tip, pal, true).clicked()
+                    if ribbon_tall_btn(
+                        ui,
+                        Icon::Save,
+                        save_lbl,
+                        &t.ribbon.save_tip,
+                        false,
+                        pal.group_file,
+                        pal,
+                        true,
+                        true,
+                    )
+                    .clicked()
                     {
                         app.save();
                     }
+                    let imp_open = app
+                        .ribbon_popover
+                        .as_ref()
+                        .is_some_and(|p| p.kind == RibbonPopoverKind::ImportExport);
                     let imp_resp = ribbon_tall_btn(
                         ui,
-                        "⇄",
+                        Icon::ImportExport,
                         &t.ribbon.imp_exp,
                         &t.ribbon.imp_exp_tip,
+                        true,
+                        pal.group_file,
                         pal,
-                        app.ribbon_popover
-                            .as_ref()
-                            .is_some_and(|p| p.kind == RibbonPopoverKind::ImportExport),
+                        imp_open,
+                        true,
                     );
                     if imp_resp.clicked() {
                         app.open_ribbon_popover(
@@ -209,17 +430,37 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
 
             group_sep(ui, pal);
 
-            // 2. Grupo Transferência
+            // 2. Grupo Transferência (Azul)
             group_box(ui, &t.ribbon.group_clipboard, pal, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(3.0, 0.0);
-                    if ribbon_tall_btn(ui, "❐", &t.ribbon.copy, &t.ribbon.copy_tip, pal, false)
-                        .clicked()
+                    if ribbon_tall_btn(
+                        ui,
+                        Icon::Copy,
+                        &t.ribbon.copy,
+                        &t.ribbon.copy_tip,
+                        false,
+                        pal.group_clipboard,
+                        pal,
+                        false,
+                        true,
+                    )
+                    .clicked()
                     {
                         app.copy_selection();
                     }
-                    if ribbon_tall_btn(ui, "📋", &t.ribbon.paste, &t.ribbon.paste_tip, pal, false)
-                        .clicked()
+                    if ribbon_tall_btn(
+                        ui,
+                        Icon::Paste,
+                        &t.ribbon.paste,
+                        &t.ribbon.paste_tip,
+                        false,
+                        pal.group_clipboard,
+                        pal,
+                        false,
+                        true,
+                    )
+                    .clicked()
                     {
                         app.paste_from_clipboard();
                     }
@@ -233,40 +474,56 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                 let resolved = app.active_resolved_format();
                 group_box(ui, &t.ribbon.group_font, pal, |ui| {
                     ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
+                        ui.spacing_mut().item_spacing = egui::vec2(2.0, 3.0);
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
+                            ui.spacing_mut().item_spacing = egui::vec2(3.0, 0.0);
                             let is_bold = resolved.as_ref().is_some_and(|r| r.bold);
                             let is_italic = resolved.as_ref().is_some_and(|r| r.italic);
-                            if ui
-                                .selectable_label(
-                                    is_bold,
-                                    egui::RichText::new(&t.ribbon.bold_symbol).strong(),
-                                )
-                                .on_hover_text(&t.ribbon.bold_tip)
-                                .clicked()
+                            if ribbon_text_toggle_btn(
+                                ui,
+                                &t.ribbon.bold_symbol,
+                                true,
+                                false,
+                                &t.ribbon.bold_tip,
+                                pal.group_file,
+                                pal,
+                                is_bold,
+                            )
+                            .clicked()
                             {
                                 app.apply_format_to_selection(|f| f.bold = Some(!is_bold));
                             }
-                            if ui
-                                .selectable_label(
-                                    is_italic,
-                                    egui::RichText::new(&t.ribbon.italic_symbol).italics(),
-                                )
-                                .on_hover_text(&t.ribbon.italic_tip)
-                                .clicked()
+                            if ribbon_text_toggle_btn(
+                                ui,
+                                &t.ribbon.italic_symbol,
+                                false,
+                                true,
+                                &t.ribbon.italic_tip,
+                                pal.group_file,
+                                pal,
+                                is_italic,
+                            )
+                            .clicked()
                             {
                                 app.apply_format_to_selection(|f| f.italic = Some(!is_italic));
                             }
+
                             // Botão dividido Cor do texto [A̲][▾]
+                            let active_fg = resolved
+                                .as_ref()
+                                .and_then(|r| r.foreground)
+                                .unwrap_or(app.last_text_color);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-                                let text_btn = ui
-                                    .add(egui::Button::new("").min_size(egui::vec2(22.0, 20.0)))
-                                    .on_hover_text(&t.ribbon.text_color_apply_tip);
+                                let text_btn = paint_split_main_btn(
+                                    ui,
+                                    egui::vec2(24.0, 22.0),
+                                    pal,
+                                    &t.ribbon.text_color_apply_tip,
+                                );
                                 let tr = text_btn.rect;
                                 ui.painter().text(
-                                    egui::pos2(tr.center().x, tr.top() + 8.0),
+                                    egui::pos2(tr.center().x, tr.top() + 9.0),
                                     egui::Align2::CENTER_CENTER,
                                     "A",
                                     pal.fonts.body_font(),
@@ -278,21 +535,19 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                                         egui::vec2(tr.width() - 8.0, 3.0),
                                     ),
                                     egui::CornerRadius::ZERO,
-                                    EditorApp::to_color32(app.last_text_color),
+                                    EditorApp::to_color32(active_fg),
                                 );
                                 if text_btn.clicked() {
                                     let col = app.last_text_color;
                                     app.apply_format_to_selection(|f| f.foreground = Some(col));
                                 }
 
-                                let drop_btn = ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new("▾").size(pal.fonts.small),
-                                        )
-                                        .min_size(egui::vec2(14.0, 20.0)),
-                                    )
-                                    .on_hover_text(&t.ribbon.text_color_pick_tip);
+                                let drop_btn = paint_split_drop_btn(
+                                    ui,
+                                    egui::vec2(14.0, 22.0),
+                                    pal,
+                                    &t.ribbon.text_color_pick_tip,
+                                );
                                 if drop_btn.clicked() {
                                     app.open_ribbon_popover(
                                         RibbonPopoverKind::TextColor,
@@ -302,20 +557,27 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                             });
 
                             // Botão dividido Cor de preenchimento [■][▾]
+                            let active_bg = resolved
+                                .as_ref()
+                                .and_then(|r| r.background)
+                                .unwrap_or(app.last_fill_color);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-                                let fill_btn = ui
-                                    .add(egui::Button::new("").min_size(egui::vec2(22.0, 20.0)))
-                                    .on_hover_text(&t.ribbon.fill_color_apply_tip);
+                                let fill_btn = paint_split_main_btn(
+                                    ui,
+                                    egui::vec2(24.0, 22.0),
+                                    pal,
+                                    &t.ribbon.fill_color_apply_tip,
+                                );
                                 let fr = fill_btn.rect;
                                 let swatch = egui::Rect::from_center_size(
                                     fr.center(),
-                                    egui::vec2(12.0, 12.0),
+                                    egui::vec2(13.0, 13.0),
                                 );
                                 ui.painter().rect(
                                     swatch,
-                                    egui::CornerRadius::same(1),
-                                    EditorApp::to_color32(app.last_fill_color),
+                                    egui::CornerRadius::same(2),
+                                    EditorApp::to_color32(active_bg),
                                     egui::Stroke::new(1.0_f32, pal.ribbon_border),
                                     egui::StrokeKind::Inside,
                                 );
@@ -324,14 +586,12 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                                     app.apply_format_to_selection(|f| f.background = Some(col));
                                 }
 
-                                let drop_btn = ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new("▾").size(pal.fonts.small),
-                                        )
-                                        .min_size(egui::vec2(14.0, 20.0)),
-                                    )
-                                    .on_hover_text(&t.ribbon.fill_color_pick_tip);
+                                let drop_btn = paint_split_drop_btn(
+                                    ui,
+                                    egui::vec2(14.0, 22.0),
+                                    pal,
+                                    &t.ribbon.fill_color_pick_tip,
+                                );
                                 if drop_btn.clicked() {
                                     app.open_ribbon_popover(
                                         RibbonPopoverKind::FillColor,
@@ -340,16 +600,20 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                                 }
                             });
                         });
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new(&t.ribbon.clear_format)
-                                        .size(pal.fonts.small),
-                                )
-                                .min_size(egui::vec2(118.0, 18.0)),
-                            )
-                            .on_hover_text(&t.ribbon.clear_format_tip)
-                            .clicked()
+
+                        if ribbon_small_btn(
+                            ui,
+                            Some(Icon::ClearFormat),
+                            &t.ribbon.clear_format,
+                            &t.ribbon.clear_format_tip,
+                            false,
+                            None,
+                            pal,
+                            false,
+                            true,
+                            132.0,
+                        )
+                        .clicked()
                         {
                             app.clear_selection_formats();
                         }
@@ -358,45 +622,69 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                 group_sep(ui, pal);
             }
 
-            // 4. Grupo Alinhamento
+            // 4. Grupo Alinhamento (Azul-petróleo)
             if avail_w > 820.0 {
                 let resolved = app.active_resolved_format();
                 group_box(ui, &t.ribbon.group_alignment, pal, |ui| {
                     ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
+                        ui.spacing_mut().item_spacing = egui::vec2(2.0, 3.0);
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
+                            ui.spacing_mut().item_spacing = egui::vec2(3.0, 0.0);
                             let align = resolved.as_ref().map(|r| r.alignment);
-                            if ui
-                                .selectable_label(align == Some(Alignment::Left), " ⫷ ")
-                                .on_hover_text(&t.ribbon.align_left_tip)
-                                .clicked()
+                            if ribbon_icon_btn(
+                                ui,
+                                Icon::AlignLeft,
+                                &t.ribbon.align_left_tip,
+                                pal.group_format,
+                                pal,
+                                align == Some(Alignment::Left),
+                                true,
+                            )
+                            .clicked()
                             {
                                 app.set_active_alignment(Alignment::Left);
                             }
-                            if ui
-                                .selectable_label(align == Some(Alignment::Center), " ☰ ")
-                                .on_hover_text(&t.ribbon.align_center_tip)
-                                .clicked()
+                            if ribbon_icon_btn(
+                                ui,
+                                Icon::AlignCenter,
+                                &t.ribbon.align_center_tip,
+                                pal.group_format,
+                                pal,
+                                align == Some(Alignment::Center),
+                                true,
+                            )
+                            .clicked()
                             {
                                 app.set_active_alignment(Alignment::Center);
                             }
-                            if ui
-                                .selectable_label(align == Some(Alignment::Right), " ⫸ ")
-                                .on_hover_text(&t.ribbon.align_right_tip)
-                                .clicked()
+                            if ribbon_icon_btn(
+                                ui,
+                                Icon::AlignRight,
+                                &t.ribbon.align_right_tip,
+                                pal.group_format,
+                                pal,
+                                align == Some(Alignment::Right),
+                                true,
+                            )
+                            .clicked()
                             {
                                 app.set_active_alignment(Alignment::Right);
                             }
                         });
                         let wrap = resolved.as_ref().is_some_and(|r| r.wrap);
-                        if ui
-                            .selectable_label(
-                                wrap,
-                                egui::RichText::new(&t.ribbon.wrap_text).size(pal.fonts.small),
-                            )
-                            .on_hover_text(&t.ribbon.wrap_text_tip)
-                            .clicked()
+                        if ribbon_small_btn(
+                            ui,
+                            Some(Icon::WrapText),
+                            &t.ribbon.wrap_text,
+                            &t.ribbon.wrap_text_tip,
+                            false,
+                            Some(pal.group_format),
+                            pal,
+                            wrap,
+                            true,
+                            84.0,
+                        )
+                        .clicked()
                         {
                             app.apply_format_to_selection(|f| f.wrap = Some(!wrap));
                         }
@@ -405,29 +693,65 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                 group_sep(ui, pal);
             }
 
-            // 5. Grupo Número
+            // 5. Grupo Número (Azul-petróleo)
             if avail_w > 940.0 {
-                let fmt_label = match (app.active_scalar_kind(), app.active_resolved_format()) {
-                    (Some(ScalarKind::Date), _) => &t.ribbon.fmt_date,
-                    (_, Some(r)) => match r.number_format {
-                        NumberFormat::Currency { .. } => &t.ribbon.fmt_currency,
-                        NumberFormat::Decimal(_) => &t.ribbon.fmt_decimal,
-                        NumberFormat::Integer => &t.ribbon.fmt_integer,
-                        NumberFormat::General => &t.ribbon.fmt_general,
-                    },
-                    _ => &t.ribbon.fmt_currency,
+                let active_res = app.active_resolved_format();
+                let is_date = app.active_scalar_kind() == Some(ScalarKind::Date);
+                let fmt_label = if is_date {
+                    t.ribbon.fmt_date.clone()
+                } else if let Some(ref res) = active_res {
+                    if res.custom_format.is_some() {
+                        t.ribbon.num_custom.clone()
+                    } else if res.force_text {
+                        t.ribbon.num_text.clone()
+                    } else {
+                        match &res.number_format {
+                            NumberFormat::Currency { .. } => t.ribbon.fmt_currency.clone(),
+                            NumberFormat::Accounting { .. } => t.ribbon.num_accounting.clone(),
+                            NumberFormat::Thousands { .. } => t.ribbon.thousands_btn.clone(),
+                            NumberFormat::Percent { .. } => t.ribbon.pct_btn.clone(),
+                            NumberFormat::Scientific { .. } => t.ribbon.num_scientific.clone(),
+                            NumberFormat::Fraction => t.ribbon.num_fraction.clone(),
+                            NumberFormat::Custom { .. } => t.ribbon.num_custom.clone(),
+                            NumberFormat::Decimal(_) => t.ribbon.fmt_decimal.clone(),
+                            NumberFormat::Integer => t.ribbon.fmt_integer.clone(),
+                            NumberFormat::General => t.ribbon.fmt_general.clone(),
+                        }
+                    }
+                } else {
+                    t.ribbon.fmt_currency.clone()
                 };
+                let is_currency = active_res.as_ref().is_some_and(|r| {
+                    matches!(
+                        r.number_format,
+                        NumberFormat::Currency { .. } | NumberFormat::Accounting { .. }
+                    )
+                });
+                let is_percent = active_res
+                    .as_ref()
+                    .is_some_and(|r| matches!(r.number_format, NumberFormat::Percent { .. }));
+                let is_thousands = active_res
+                    .as_ref()
+                    .is_some_and(|r| matches!(r.number_format, NumberFormat::Thousands { .. }));
                 group_box(ui, &t.ribbon.group_number, pal, |ui| {
                     ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
-                        let fmt_btn = ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new(fmt_label).size(pal.fonts.small),
-                                )
-                                .min_size(egui::vec2(91.0, 20.0)),
-                            )
-                            .on_hover_text(&t.ribbon.fmt_tip);
+                        ui.spacing_mut().item_spacing = egui::vec2(2.0, 3.0);
+                        let num_open = app
+                            .ribbon_popover
+                            .as_ref()
+                            .is_some_and(|p| p.kind == RibbonPopoverKind::NumberFormat);
+                        let fmt_btn = ribbon_small_btn(
+                            ui,
+                            None,
+                            &fmt_label,
+                            &t.ribbon.fmt_tip,
+                            true,
+                            Some(pal.group_format),
+                            pal,
+                            num_open,
+                            true,
+                            138.0,
+                        );
                         if fmt_btn.clicked() {
                             app.open_ribbon_popover(
                                 RibbonPopoverKind::NumberFormat,
@@ -435,36 +759,85 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                             );
                         }
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing = egui::vec2(3.0, 0.0);
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new(&t.ribbon.decimal_btn)
-                                            .size(pal.fonts.small),
-                                    )
-                                    .min_size(egui::vec2(44.0, 18.0)),
-                                )
-                                .on_hover_text(&t.ribbon.decimal_tip)
-                                .clicked()
+                            ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
+                            if ribbon_small_btn(
+                                ui,
+                                None,
+                                &t.ribbon.currency_symbol,
+                                &t.ribbon.num_currency,
+                                false,
+                                Some(pal.group_format),
+                                pal,
+                                is_currency,
+                                true,
+                                28.0,
+                            )
+                            .clicked()
                             {
-                                app.apply_number_format_to_selection(NumberFormat::Decimal(2));
+                                app.apply_number_format_to_selection(NumberFormat::currency(
+                                    t.ribbon.currency_symbol.clone(),
+                                    2,
+                                ));
                             }
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new(&t.ribbon.date_btn)
-                                            .size(pal.fonts.small),
-                                    )
-                                    .min_size(egui::vec2(44.0, 18.0)),
-                                )
-                                .on_hover_text(&t.ribbon.date_tip)
-                                .clicked()
+                            if ribbon_icon_btn(
+                                ui,
+                                Icon::Percent,
+                                &t.ribbon.pct_tip,
+                                pal.group_format,
+                                pal,
+                                is_percent,
+                                true,
+                            )
+                            .clicked()
                             {
-                                let df = match app.locale {
-                                    Locale::PtBr => DateFormat::PtBr,
-                                    Locale::En => DateFormat::Iso,
-                                };
-                                app.apply_date_format_to_selection(df);
+                                app.apply_number_format_to_selection(NumberFormat::Percent {
+                                    decimals: 2,
+                                });
+                            }
+                            if ribbon_small_btn(
+                                ui,
+                                None,
+                                &t.ribbon.thousands_btn,
+                                &t.ribbon.thousands_tip,
+                                false,
+                                Some(pal.group_format),
+                                pal,
+                                is_thousands,
+                                true,
+                                32.0,
+                            )
+                            .clicked()
+                            {
+                                app.apply_number_format_to_selection(NumberFormat::Thousands {
+                                    decimals: 2,
+                                    negative: nestor_core::NegativeStyle::Minus,
+                                });
+                            }
+                            if ribbon_icon_btn(
+                                ui,
+                                Icon::DecimalInc,
+                                &t.ribbon.dec_inc_tip,
+                                pal.group_format,
+                                pal,
+                                false,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                app.adjust_decimals(1);
+                            }
+                            if ribbon_icon_btn(
+                                ui,
+                                Icon::DecimalDec,
+                                &t.ribbon.dec_dec_tip,
+                                pal.group_format,
+                                pal,
+                                false,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                app.adjust_decimals(-1);
                             }
                         });
                     });
@@ -472,36 +845,43 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                 group_sep(ui, pal);
             }
 
-            // 6. Grupo Estrutura Aninhada
+            // 6. Grupo Estrutura Aninhada (Roxo)
             group_box(ui, &t.ribbon.group_nested, pal, |ui| {
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(3.0, 2.0);
+                    ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(3.0, 0.0);
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new(&t.ribbon.collapse_all)
-                                        .size(pal.fonts.small),
-                                )
-                                .min_size(egui::vec2(82.0, 20.0)),
-                            )
-                            .on_hover_text(&t.ribbon.collapse_all_tip)
-                            .clicked()
+                        if ribbon_small_btn(
+                            ui,
+                            Some(Icon::CollapseAll),
+                            &t.ribbon.collapse_all,
+                            &t.ribbon.collapse_all_tip,
+                            false,
+                            Some(pal.group_structure),
+                            pal,
+                            false,
+                            true,
+                            90.0,
+                        )
+                        .clicked()
                         {
                             app.view.collapse_all(&app.document.schema);
                             app.active_level_filter = Some(1);
                             app.rebuild_view_and_layout();
                         }
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new(&t.ribbon.expand_all).size(pal.fonts.small),
-                                )
-                                .min_size(egui::vec2(84.0, 20.0)),
-                            )
-                            .on_hover_text(&t.ribbon.expand_all_tip)
-                            .clicked()
+                        if ribbon_small_btn(
+                            ui,
+                            Some(Icon::ExpandAll),
+                            &t.ribbon.expand_all,
+                            &t.ribbon.expand_all_tip,
+                            false,
+                            Some(pal.group_structure),
+                            pal,
+                            false,
+                            true,
+                            90.0,
+                        )
+                        .clicked()
                         {
                             app.view.expand_all();
                             app.active_level_filter = None;
@@ -509,7 +889,7 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                         }
                     });
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
+                        ui.spacing_mut().item_spacing = egui::vec2(3.0, 0.0);
                         ui.label(
                             egui::RichText::new(&t.ribbon.to_level)
                                 .size(pal.fonts.small)
@@ -517,38 +897,69 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                         );
                         for lvl in 1..=3 {
                             let active = app.active_level_filter == Some(lvl);
-                            let btn = if active {
-                                egui::Button::new(
-                                    egui::RichText::new(format!("{lvl}"))
-                                        .size(pal.fonts.small)
-                                        .color(egui::Color32::WHITE)
-                                        .strong(),
-                                )
-                                .fill(pal.accent)
-                                .min_size(egui::vec2(22.0, 18.0))
-                            } else {
-                                egui::Button::new(
-                                    egui::RichText::new(format!("{lvl}")).size(pal.fonts.small),
-                                )
-                                .min_size(egui::vec2(22.0, 18.0))
-                            };
-                            if ui.add(btn).clicked() {
+                            if ribbon_small_btn(
+                                ui,
+                                None,
+                                &format!("{lvl}"),
+                                &fmt1(&t.ribbon.level_up_to, lvl),
+                                false,
+                                Some(pal.group_structure),
+                                pal,
+                                active,
+                                true,
+                                24.0,
+                            )
+                            .clicked()
+                            {
                                 app.view.expand_to_level(&app.document.schema, lvl);
                                 app.active_level_filter = Some(lvl);
                                 app.rebuild_view_and_layout();
                             }
                         }
-                        let extra_btn = ui
-                            .add(
-                                egui::Button::new(egui::RichText::new("…").size(pal.fonts.small))
-                                    .min_size(egui::vec2(22.0, 18.0)),
-                            )
-                            .on_hover_text(&t.ribbon.more_levels_tip);
+                        let extra_open = app
+                            .ribbon_popover
+                            .as_ref()
+                            .is_some_and(|p| p.kind == RibbonPopoverKind::ExtraLevels);
+                        let extra_btn = ribbon_icon_btn(
+                            ui,
+                            Icon::MoreDots,
+                            &t.ribbon.more_levels_tip,
+                            pal.group_structure,
+                            pal,
+                            extra_open,
+                            true,
+                        );
                         if extra_btn.clicked() {
                             app.open_ribbon_popover(
                                 RibbonPopoverKind::ExtraLevels,
                                 extra_btn.rect.left_bottom(),
                             );
+                        }
+                        if ribbon_icon_btn(
+                            ui,
+                            Icon::GroupCols,
+                            &t.ribbon.group_cols_tip,
+                            pal.group_structure,
+                            pal,
+                            false,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            app.group_selected_columns();
+                        }
+                        if ribbon_icon_btn(
+                            ui,
+                            Icon::UngroupCols,
+                            &t.ribbon.ungroup_cols_tip,
+                            pal.group_structure,
+                            pal,
+                            false,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            app.ungroup_selected_columns();
                         }
                     });
                 });
@@ -556,18 +967,21 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
 
             group_sep(ui, pal);
 
-            // 7. Grupo Dados e Totais
+            // 7. Grupo Dados e Totais (Âmbar / Laranja)
             group_box(ui, &t.ribbon.group_data_totals, pal, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(3.0, 0.0);
                     let any_agg = !app.view.aggregations.is_empty();
                     let totals_resp = ribbon_tall_btn(
                         ui,
-                        "Σ",
+                        Icon::Sigma,
                         &t.ribbon.totals,
                         &t.ribbon.totals_tip,
+                        true,
+                        pal.group_data,
                         pal,
                         any_agg,
+                        true,
                     );
                     if totals_resp.clicked() {
                         app.open_ribbon_popover(
@@ -577,26 +991,38 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                     }
 
                     let has_filters = app.view.has_active_filters();
-                    if ui
-                        .add_enabled(
-                            has_filters,
-                            tall_button("⧗", &t.ribbon.clear_filters, pal, has_filters),
-                        )
-                        .on_hover_text(&t.ribbon.clear_filters_tip)
-                        .clicked()
+                    if ribbon_tall_btn(
+                        ui,
+                        Icon::FilterClear,
+                        &t.ribbon.clear_filters,
+                        &t.ribbon.clear_filters_tip,
+                        false,
+                        pal.group_data,
+                        pal,
+                        has_filters,
+                        has_filters,
+                    )
+                    .clicked()
                     {
                         app.view.clear_all_filters();
                         app.rebuild_view_and_layout();
                     }
 
-                    let more_resp = ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new("⋯").size(pal.fonts.icon_large).strong(),
-                            )
-                            .min_size(egui::vec2(34.0, 40.0)),
-                        )
-                        .on_hover_text(&t.ribbon.more_options_tip);
+                    let more_open = app
+                        .ribbon_popover
+                        .as_ref()
+                        .is_some_and(|p| p.kind == RibbonPopoverKind::More);
+                    let more_resp = ribbon_tall_btn(
+                        ui,
+                        Icon::MoreDots,
+                        "",
+                        &t.ribbon.more_options_tip,
+                        false,
+                        pal.group_data,
+                        pal,
+                        more_open,
+                        true,
+                    );
                     if more_resp.clicked() {
                         app.open_ribbon_popover(
                             RibbonPopoverKind::More,
@@ -606,42 +1032,72 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                 });
             });
 
-            // 8. Dicas discretas à direita da faixa (quando houver largura)
+            // 8. Dicas discretas à direita da faixa (ocultável)
             if avail_w > 1180.0 {
-                group_sep(ui, pal);
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(0.0, 1.0);
-                    hint_line(
-                        ui,
-                        &t.ribbon.hint_edit_prefix,
-                        &t.ribbon.hint_edit_bold1,
-                        &t.ribbon.hint_edit_mid,
-                        &t.ribbon.hint_edit_bold2,
-                        &t.ribbon.hint_edit_suffix,
-                        pal,
-                    );
-                    hint_line(
-                        ui,
-                        &t.ribbon.hint_nav_prefix,
-                        &t.ribbon.hint_nav_bold1,
-                        &t.ribbon.hint_nav_mid,
-                        "",
-                        "",
-                        pal,
-                    );
-                    hint_line(
-                        ui,
-                        &t.ribbon.hint_ctx_prefix,
-                        &t.ribbon.hint_ctx_bold1,
-                        &t.ribbon.hint_ctx_mid,
-                        "",
-                        "",
-                        pal,
-                    );
-                });
+                if app.show_ribbon_hints {
+                    group_sep(ui, pal);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 2.0);
+                        ui.horizontal(|ui| {
+                            hint_line(
+                                ui,
+                                &t.ribbon.hint_edit_prefix,
+                                &t.ribbon.hint_edit_bold1,
+                                &t.ribbon.hint_edit_mid,
+                                &t.ribbon.hint_edit_bold2,
+                                &t.ribbon.hint_edit_suffix,
+                                pal,
+                            );
+                            if hint_toggle_btn(ui, Icon::EyeOff, &t.ribbon.more_hide_hints_tip, pal)
+                                .clicked()
+                            {
+                                app.show_ribbon_hints = false;
+                                app.save_prefs();
+                            }
+                        });
+                        hint_line(
+                            ui,
+                            &t.ribbon.hint_nav_prefix,
+                            &t.ribbon.hint_nav_bold1,
+                            &t.ribbon.hint_nav_mid,
+                            "",
+                            "",
+                            pal,
+                        );
+                        hint_line(
+                            ui,
+                            &t.ribbon.hint_ctx_prefix,
+                            &t.ribbon.hint_ctx_bold1,
+                            &t.ribbon.hint_ctx_mid,
+                            "",
+                            "",
+                            pal,
+                        );
+                    });
+                } else {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                        if hint_toggle_btn(ui, Icon::Eye, &t.ribbon.more_hide_hints_tip, pal)
+                            .clicked()
+                        {
+                            app.show_ribbon_hints = true;
+                            app.save_prefs();
+                        }
+                    });
+                }
             }
         });
     });
+}
+
+fn hint_toggle_btn(ui: &mut egui::Ui, icon: Icon, tip: &str, pal: &Palette) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(18.0, 16.0), egui::Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(3), pal.btn_hover);
+    }
+    let icon_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(12.0, 12.0));
+    draw_icon(ui.painter(), icon_rect, icon, pal.text_muted);
+    resp.on_hover_text(tip)
 }
 
 fn hint_line(
@@ -653,30 +1109,27 @@ fn hint_line(
     suffix: &str,
     pal: &Palette,
 ) {
+    let hint_pt = (pal.fonts.small - 0.5).max(10.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
         ui.label(
             egui::RichText::new(prefix)
-                .size(pal.fonts.small)
+                .size(hint_pt)
                 .color(pal.text_muted),
         );
         ui.label(
             egui::RichText::new(bold1)
-                .size(pal.fonts.small)
+                .size(hint_pt)
                 .color(pal.text_primary)
                 .strong(),
         );
         if !mid.is_empty() {
-            ui.label(
-                egui::RichText::new(mid)
-                    .size(pal.fonts.small)
-                    .color(pal.text_muted),
-            );
+            ui.label(egui::RichText::new(mid).size(hint_pt).color(pal.text_muted));
         }
         if !bold2.is_empty() {
             ui.label(
                 egui::RichText::new(bold2)
-                    .size(pal.fonts.small)
+                    .size(hint_pt)
                     .color(pal.text_primary)
                     .strong(),
             );
@@ -684,7 +1137,7 @@ fn hint_line(
         if !suffix.is_empty() {
             ui.label(
                 egui::RichText::new(suffix)
-                    .size(pal.fonts.small)
+                    .size(hint_pt)
                     .color(pal.text_muted),
             );
         }
@@ -693,18 +1146,31 @@ fn hint_line(
 
 fn group_box(ui: &mut egui::Ui, title: &str, pal: &Palette, content: impl FnOnce(&mut egui::Ui)) {
     ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
-        ui.horizontal(content);
-        ui.label(
-            egui::RichText::new(title)
-                .size(pal.fonts.small)
-                .color(pal.text_muted),
+        ui.spacing_mut().item_spacing = egui::vec2(2.0, 3.0);
+        let resp = ui.horizontal(content).response;
+        let lbl_galley = ui.fonts(|f| {
+            f.layout_no_wrap(
+                title.to_string(),
+                egui::FontId::proportional((pal.fonts.small - 0.5).max(10.0)),
+                pal.text_muted,
+            )
+        });
+        let w = resp.rect.width().max(lbl_galley.size().x + 4.0);
+        let (lbl_rect, _) =
+            ui.allocate_exact_size(egui::vec2(w, lbl_galley.size().y), egui::Sense::hover());
+        ui.painter().galley(
+            egui::pos2(
+                lbl_rect.center().x - lbl_galley.size().x * 0.5,
+                lbl_rect.top(),
+            ),
+            lbl_galley,
+            pal.text_muted,
         );
     });
 }
 
 fn group_sep(ui: &mut egui::Ui, pal: &Palette) {
-    let sep_h = (pal.fonts.small * 4.5).max(48.0);
+    let sep_h = (pal.fonts.small * 5.2).max(58.0);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(6.0, sep_h), egui::Sense::hover());
     ui.painter().line_segment(
         [
@@ -715,32 +1181,330 @@ fn group_sep(ui: &mut egui::Ui, pal: &Palette) {
     );
 }
 
-fn tall_button<'a>(icon: &str, label: &str, pal: &Palette, highlighted: bool) -> egui::Button<'a> {
-    let text = format!("{icon}\n{label}");
-    if highlighted {
-        egui::Button::new(
-            egui::RichText::new(text)
-                .size(pal.fonts.small)
-                .color(pal.text_accent)
-                .strong(),
-        )
-        .fill(pal.accent_soft)
-        .stroke(egui::Stroke::new(1.0_f32, pal.accent))
-        .min_size(egui::vec2(40.0, 40.0))
-    } else {
-        egui::Button::new(egui::RichText::new(text).size(pal.fonts.small))
-            .min_size(egui::vec2(40.0, 40.0))
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 fn ribbon_tall_btn(
     ui: &mut egui::Ui,
-    icon: &str,
+    icon: Icon,
     label: &str,
     tip: &str,
+    has_dropdown: bool,
+    accent: GroupAccent,
     pal: &Palette,
-    highlighted: bool,
+    active: bool,
+    enabled: bool,
 ) -> egui::Response {
-    ui.add(tall_button(icon, label, pal, highlighted))
-        .on_hover_text(tip)
+    let has_label = !label.is_empty();
+    let label_font = pal.fonts.small_font();
+    let galley = if has_label {
+        Some(ui.fonts(|f| f.layout_no_wrap(label.to_string(), label_font, pal.text_primary)))
+    } else {
+        None
+    };
+    let drop_w = if has_dropdown { 10.0 } else { 0.0 };
+    let text_w = galley.as_ref().map_or(0.0, |g| g.size().x + drop_w);
+    let min_w = if has_label { 46.0 } else { 36.0 };
+    let width = (text_w + 14.0).max(min_w);
+    let height = (pal.fonts.small + 39.0).max(52.0);
+
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), sense);
+
+    let (fill, border, icon_col, text_col) =
+        resolve_btn_colors(&resp, accent, pal, active, enabled);
+    ui.painter().rect(
+        rect,
+        egui::CornerRadius::same(4),
+        fill,
+        egui::Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+
+    if let Some(galley) = galley {
+        let icon_sz = 23.0_f32;
+        let top_area_h = rect.height() - galley.size().y - 8.0;
+        let icon_center_y = rect.top() + 3.0 + top_area_h * 0.5;
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.center().x, icon_center_y),
+            egui::vec2(icon_sz, icon_sz),
+        );
+        draw_icon(ui.painter(), icon_rect, icon, icon_col);
+
+        let total_txt_w = galley.size().x + if has_dropdown { 10.0 } else { 0.0 };
+        let txt_x = rect.center().x - total_txt_w * 0.5;
+        let txt_y = rect.bottom() - galley.size().y - 5.0;
+        let text_w_val = galley.size().x;
+        let text_h_val = galley.size().y;
+        ui.painter()
+            .galley(egui::pos2(txt_x, txt_y), galley, text_col);
+        if has_dropdown {
+            let chev_rect = egui::Rect::from_center_size(
+                egui::pos2(txt_x + text_w_val + 6.0, txt_y + text_h_val * 0.55),
+                egui::vec2(8.0, 8.0),
+            );
+            draw_icon(ui.painter(), chev_rect, Icon::ChevronDown, text_col);
+        }
+    } else {
+        let icon_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(22.0, 22.0));
+        draw_icon(ui.painter(), icon_rect, icon, icon_col);
+    }
+
+    resp.on_hover_text(tip)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ribbon_small_btn(
+    ui: &mut egui::Ui,
+    icon_opt: Option<Icon>,
+    label: &str,
+    tip: &str,
+    has_dropdown: bool,
+    accent_opt: Option<GroupAccent>,
+    pal: &Palette,
+    active: bool,
+    enabled: bool,
+    min_width: f32,
+) -> egui::Response {
+    let accent = accent_opt.unwrap_or(pal.group_file);
+    let galley =
+        ui.fonts(|f| f.layout_no_wrap(label.to_string(), pal.fonts.small_font(), pal.text_primary));
+    let icon_sz = 15.0_f32;
+    let icon_gap = if icon_opt.is_some() {
+        icon_sz + 4.0
+    } else {
+        0.0
+    };
+    let drop_w = if has_dropdown { 12.0 } else { 0.0 };
+    let width = (12.0 + icon_gap + galley.size().x + drop_w).max(min_width);
+    let height = (pal.fonts.small + 11.0).max(23.0);
+
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), sense);
+    let (fill, border, icon_col, text_col) = if accent_opt.is_some() {
+        resolve_btn_colors(&resp, accent, pal, active, enabled)
+    } else {
+        let fill = if !enabled {
+            pal.ribbon_bg
+        } else if resp.is_pointer_button_down_on() {
+            pal.btn_pressed
+        } else if resp.hovered() {
+            pal.btn_hover
+        } else {
+            pal.btn_bg
+        };
+        let fg = if enabled {
+            pal.text_primary
+        } else {
+            pal.btn_disabled_fg
+        };
+        (fill, pal.ribbon_border, pal.text_muted, fg)
+    };
+
+    ui.painter().rect(
+        rect,
+        egui::CornerRadius::same(3),
+        fill,
+        egui::Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+
+    let content_w = icon_gap + galley.size().x + if has_dropdown { 10.0 } else { 0.0 };
+    let mut cursor_x = rect.center().x - content_w * 0.5;
+    if let Some(icon) = icon_opt {
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(cursor_x + icon_sz * 0.5, rect.center().y),
+            egui::vec2(icon_sz, icon_sz),
+        );
+        draw_icon(ui.painter(), icon_rect, icon, icon_col);
+        cursor_x += icon_sz + 4.0;
+    }
+    let gw = galley.size().x;
+    let gh = galley.size().y;
+    ui.painter().galley(
+        egui::pos2(cursor_x, rect.center().y - gh * 0.5),
+        galley,
+        text_col,
+    );
+    if has_dropdown {
+        let chev_rect = egui::Rect::from_center_size(
+            egui::pos2(cursor_x + gw + 6.0, rect.center().y + 0.5),
+            egui::vec2(8.0, 8.0),
+        );
+        draw_icon(ui.painter(), chev_rect, Icon::ChevronDown, text_col);
+    }
+
+    resp.on_hover_text(tip)
+}
+
+fn ribbon_icon_btn(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    tip: &str,
+    accent: GroupAccent,
+    pal: &Palette,
+    active: bool,
+    enabled: bool,
+) -> egui::Response {
+    let size = egui::vec2(26.0, (pal.fonts.small + 11.0).max(23.0));
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let (fill, border, icon_col, _) = resolve_btn_colors(&resp, accent, pal, active, enabled);
+    ui.painter().rect(
+        rect,
+        egui::CornerRadius::same(3),
+        fill,
+        egui::Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    let icon_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(15.0, 15.0));
+    draw_icon(ui.painter(), icon_rect, icon, icon_col);
+    resp.on_hover_text(tip)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ribbon_text_toggle_btn(
+    ui: &mut egui::Ui,
+    symbol: &str,
+    bold: bool,
+    italic: bool,
+    tip: &str,
+    accent: GroupAccent,
+    pal: &Palette,
+    active: bool,
+) -> egui::Response {
+    let size = egui::vec2(25.0, (pal.fonts.small + 11.0).max(22.0));
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let (fill, border, _, text_col) = resolve_btn_colors(&resp, accent, pal, active, true);
+    ui.painter().rect(
+        rect,
+        egui::CornerRadius::same(3),
+        fill,
+        egui::Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        symbol,
+        0.0,
+        egui::TextFormat {
+            font_id: pal.fonts.body_font(),
+            color: text_col,
+            italics: italic,
+            ..Default::default()
+        },
+    );
+    let galley = ui.fonts(|f| f.layout_job(job));
+    let pos = egui::pos2(
+        rect.center().x - galley.size().x * 0.5,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    ui.painter().galley(pos, galley.clone(), text_col);
+    if bold {
+        ui.painter()
+            .galley(pos + egui::vec2(0.65, 0.0), galley, text_col);
+    }
+    resp.on_hover_text(tip)
+}
+
+fn paint_split_main_btn(
+    ui: &mut egui::Ui,
+    size: egui::Vec2,
+    pal: &Palette,
+    tip: &str,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let fill = if resp.is_pointer_button_down_on() {
+        pal.btn_pressed
+    } else if resp.hovered() {
+        pal.btn_hover
+    } else {
+        pal.btn_bg
+    };
+    ui.painter().rect(
+        rect,
+        egui::CornerRadius {
+            nw: 3,
+            sw: 3,
+            ne: 0,
+            se: 0,
+        },
+        fill,
+        egui::Stroke::new(1.0_f32, pal.ribbon_border),
+        egui::StrokeKind::Inside,
+    );
+    resp.on_hover_text(tip)
+}
+
+fn paint_split_drop_btn(
+    ui: &mut egui::Ui,
+    size: egui::Vec2,
+    pal: &Palette,
+    tip: &str,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let fill = if resp.is_pointer_button_down_on() {
+        pal.btn_pressed
+    } else if resp.hovered() {
+        pal.btn_hover
+    } else {
+        pal.btn_bg
+    };
+    ui.painter().rect(
+        rect,
+        egui::CornerRadius {
+            nw: 0,
+            sw: 0,
+            ne: 3,
+            se: 3,
+        },
+        fill,
+        egui::Stroke::new(1.0_f32, pal.ribbon_border),
+        egui::StrokeKind::Inside,
+    );
+    let chev_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(8.0, 8.0));
+    draw_icon(ui.painter(), chev_rect, Icon::ChevronDown, pal.text_muted);
+    resp.on_hover_text(tip)
+}
+
+fn resolve_btn_colors(
+    resp: &egui::Response,
+    accent: GroupAccent,
+    pal: &Palette,
+    active: bool,
+    enabled: bool,
+) -> (egui::Color32, egui::Color32, egui::Color32, egui::Color32) {
+    if !enabled {
+        return (
+            pal.ribbon_bg,
+            pal.ribbon_border,
+            pal.btn_disabled_fg,
+            pal.btn_disabled_fg,
+        );
+    }
+    if active {
+        let fill = if resp.hovered() || resp.is_pointer_button_down_on() {
+            accent.bg_active
+        } else {
+            accent.bg_soft
+        };
+        return (fill, accent.border, accent.fg, accent.fg);
+    }
+    if resp.is_pointer_button_down_on() {
+        return (pal.btn_pressed, accent.border, accent.fg, pal.text_primary);
+    }
+    if resp.hovered() {
+        return (accent.bg_hover, accent.border, accent.fg, pal.text_primary);
+    }
+    (pal.btn_bg, pal.ribbon_border, accent.fg, pal.text_primary)
 }

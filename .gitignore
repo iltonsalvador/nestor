@@ -5,6 +5,7 @@
 # Documentation & obsolete directories (excluded from sync)
 /docs/
 /obsoleto/
+pendencias.md
 
 # Local IDE, editor, and tool directories
 /.idea/

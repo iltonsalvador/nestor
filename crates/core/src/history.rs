@@ -22,7 +22,9 @@ use crate::format_model::Format;
 use crate::ids::{CellAddress, FieldId, RecordId, TypeId};
 use crate::operation::{ChangeInvalidation, DataOp, FormatOp, Operation, SchemaOp};
 use crate::record::RecordSubtree;
-use crate::schema::{FieldDef, FieldKind, SchemaError, TypeDef};
+use crate::schema::{
+    ColumnGroup, CustomFormatDef, FieldDef, FieldKind, ListOption, SchemaError, TypeDef,
+};
 use crate::value::Value;
 use std::collections::HashMap;
 use thiserror::Error;
@@ -73,6 +75,7 @@ enum InverseAction {
     RemoveAddedField {
         type_id: TypeId,
         field_id: FieldId,
+        old_groups: Vec<ColumnGroup>,
     },
     RestoreRemovedField {
         type_id: TypeId,
@@ -82,6 +85,7 @@ enum InverseAction {
         cell_formats: Vec<(CellAddress, Format)>,
         child_subtrees: Vec<(RecordId, Vec<RecordSubtree>)>,
         removed_types: Vec<TypeDef>,
+        old_groups: Vec<ColumnGroup>,
     },
     RestoreFieldName {
         type_id: TypeId,
@@ -114,6 +118,18 @@ enum InverseAction {
         removed_types: Vec<TypeDef>,
         child_subtrees: Vec<(RecordId, Vec<RecordSubtree>)>,
         cell_formats: Vec<(CellAddress, Format)>,
+        old_groups: Vec<ColumnGroup>,
+    },
+    RestoreColumnGroups {
+        old_groups: Vec<ColumnGroup>,
+    },
+    RestoreFieldListOptions {
+        type_id: TypeId,
+        field_id: FieldId,
+        old_options: Vec<ListOption>,
+    },
+    RestoreCustomFormats {
+        old_formats: Vec<CustomFormatDef>,
     },
     RestoreColumnFormat {
         type_id: TypeId,
@@ -461,7 +477,18 @@ fn apply_schema_forward(
             if field.name.trim().is_empty() {
                 return Err(OperationError::Schema(SchemaError::EmptyName));
             }
+            if field.is_scalar()
+                && doc
+                    .schema
+                    .has_duplicate_field_name(*type_id, &field.name, None)
+            {
+                return Err(OperationError::Schema(SchemaError::DuplicateFieldName(
+                    field.name.trim().to_string(),
+                )));
+            }
             let fid = field.id;
+            let is_scalar = field.is_scalar();
+            let old_groups = doc.schema.column_groups.clone();
             let td = doc
                 .schema
                 .type_def_mut(*type_id)
@@ -469,10 +496,14 @@ fn apply_schema_forward(
             let pos = (*index).min(td.fields.len());
             td.fields.insert(pos, field.clone());
             doc.schema.validate_strict_tree()?;
+            if is_scalar {
+                doc.schema.sync_groups_on_field_insert(*type_id, fid);
+            }
             Ok((
                 InverseAction::RemoveAddedField {
                     type_id: *type_id,
                     field_id: fid,
+                    old_groups,
                 },
                 ChangeInvalidation::full(),
             ))
@@ -549,8 +580,13 @@ fn apply_schema_forward(
                 }
             }
 
+            let old_groups = doc.schema.column_groups.clone();
             if let Some(td_mut) = doc.schema.type_def_mut(*type_id) {
                 td_mut.fields.remove(index);
+            }
+            doc.schema.sync_groups_on_field_remove(*type_id, *field_id);
+            for rt in &removed_types {
+                doc.schema.column_groups.retain(|g| g.type_id != rt.id);
             }
 
             Ok((
@@ -562,6 +598,7 @@ fn apply_schema_forward(
                     cell_formats,
                     child_subtrees,
                     removed_types,
+                    old_groups,
                 },
                 ChangeInvalidation::full(),
             ))
@@ -573,6 +610,21 @@ fn apply_schema_forward(
         } => {
             if new_name.trim().is_empty() {
                 return Err(OperationError::Schema(SchemaError::EmptyName));
+            }
+            let is_scalar = doc
+                .schema
+                .type_def(*type_id)
+                .and_then(|td| td.field(*field_id))
+                .map(|f| f.is_scalar())
+                .unwrap_or(false);
+            if is_scalar
+                && doc
+                    .schema
+                    .has_duplicate_field_name(*type_id, new_name, Some(*field_id))
+            {
+                return Err(OperationError::Schema(SchemaError::DuplicateFieldName(
+                    new_name.trim().to_string(),
+                )));
             }
             let td = doc
                 .schema
@@ -775,11 +827,13 @@ fn apply_schema_forward(
                 }
             }
 
+            let old_groups = doc.schema.column_groups.clone();
             let mut removed_types = Vec::new();
             for tid in doc.schema.subtree_types(*type_id) {
                 if let Some(t) = doc.schema.types.remove(&tid) {
                     removed_types.push(t);
                 }
+                doc.schema.column_groups.retain(|g| g.type_id != tid);
             }
             if let Some(ptd) = doc.schema.type_def_mut(parent_tid) {
                 ptd.fields.retain(|f| f.id != coll_fid);
@@ -793,7 +847,83 @@ fn apply_schema_forward(
                     removed_types,
                     child_subtrees,
                     cell_formats,
+                    old_groups,
                 },
+                ChangeInvalidation::full(),
+            ))
+        }
+        SchemaOp::SetColumnGroups { groups } => {
+            let old_groups = doc.schema.column_groups.clone();
+            doc.schema.column_groups = groups.clone();
+            Ok((
+                InverseAction::RestoreColumnGroups { old_groups },
+                ChangeInvalidation::full(),
+            ))
+        }
+        SchemaOp::SetFieldListOptions {
+            type_id,
+            field_id,
+            options,
+        } => {
+            let td = doc
+                .schema
+                .type_def_mut(*type_id)
+                .ok_or(OperationError::Schema(SchemaError::TypeNotFound(*type_id)))?;
+            let f = td.field_mut(*field_id).ok_or(OperationError::Schema(
+                SchemaError::FieldNotFound(*field_id, *type_id),
+            ))?;
+            let old_options = f.list_options.clone();
+            f.list_options = options.clone();
+            Ok((
+                InverseAction::RestoreFieldListOptions {
+                    type_id: *type_id,
+                    field_id: *field_id,
+                    old_options,
+                },
+                ChangeInvalidation {
+                    touched_fields: vec![*field_id],
+                    ..Default::default()
+                },
+            ))
+        }
+        SchemaOp::AddCustomFormat(def) => {
+            if def.name.trim().is_empty() {
+                return Err(OperationError::Schema(SchemaError::EmptyName));
+            }
+            let old_formats = doc.schema.custom_formats.clone();
+            if let Some(existing) = doc
+                .schema
+                .custom_formats
+                .iter_mut()
+                .find(|c| c.id == def.id)
+            {
+                *existing = def.clone();
+            } else {
+                doc.schema.custom_formats.push(def.clone());
+            }
+            Ok((
+                InverseAction::RestoreCustomFormats { old_formats },
+                ChangeInvalidation::full(),
+            ))
+        }
+        SchemaOp::RenameCustomFormat { id, new_name } => {
+            if new_name.trim().is_empty() {
+                return Err(OperationError::Schema(SchemaError::EmptyName));
+            }
+            let old_formats = doc.schema.custom_formats.clone();
+            if let Some(cf) = doc.schema.custom_formats.iter_mut().find(|c| c.id == *id) {
+                cf.name = new_name.trim().to_string();
+            }
+            Ok((
+                InverseAction::RestoreCustomFormats { old_formats },
+                ChangeInvalidation::full(),
+            ))
+        }
+        SchemaOp::RemoveCustomFormat { id } => {
+            let old_formats = doc.schema.custom_formats.clone();
+            doc.schema.custom_formats.retain(|c| c.id != *id);
+            Ok((
+                InverseAction::RestoreCustomFormats { old_formats },
                 ChangeInvalidation::full(),
             ))
         }
@@ -945,10 +1075,15 @@ fn apply_inverse(
                 ..Default::default()
             })
         }
-        InverseAction::RemoveAddedField { type_id, field_id } => {
+        InverseAction::RemoveAddedField {
+            type_id,
+            field_id,
+            old_groups,
+        } => {
             if let Some(td) = doc.schema.type_def_mut(*type_id) {
                 td.fields.retain(|f| f.id != *field_id);
             }
+            doc.schema.column_groups = old_groups.clone();
             Ok(ChangeInvalidation::full())
         }
         InverseAction::RestoreRemovedField {
@@ -959,6 +1094,7 @@ fn apply_inverse(
             cell_formats,
             child_subtrees,
             removed_types,
+            old_groups,
         } => {
             for t in removed_types {
                 doc.schema.types.insert(t.id, t.clone());
@@ -967,6 +1103,7 @@ fn apply_inverse(
                 let pos = (*index).min(td.fields.len());
                 td.fields.insert(pos, field.clone());
             }
+            doc.schema.column_groups = old_groups.clone();
             for (rid, val) in scalar_values {
                 if let Some(rec) = doc.record_mut(*rid) {
                     rec.set_scalar(field.id, val.clone());
@@ -1066,6 +1203,7 @@ fn apply_inverse(
             removed_types,
             child_subtrees,
             cell_formats,
+            old_groups,
         } => {
             for t in removed_types {
                 doc.schema.types.insert(t.id, t.clone());
@@ -1074,6 +1212,7 @@ fn apply_inverse(
                 let pos = (*field_index).min(ptd.fields.len());
                 ptd.fields.insert(pos, collection_field.clone());
             }
+            doc.schema.column_groups = old_groups.clone();
             for (pid, subs) in child_subtrees {
                 for (i, sub) in subs.iter().enumerate() {
                     doc.insert_subtree_at(Some((*pid, collection_field.id)), i, sub.clone());
@@ -1082,6 +1221,31 @@ fn apply_inverse(
             for (addr, fmt) in cell_formats {
                 doc.cell_formats.insert(*addr, fmt.clone());
             }
+            Ok(ChangeInvalidation::full())
+        }
+        InverseAction::RestoreColumnGroups { old_groups } => {
+            doc.schema.column_groups = old_groups.clone();
+            Ok(ChangeInvalidation::full())
+        }
+        InverseAction::RestoreFieldListOptions {
+            type_id,
+            field_id,
+            old_options,
+        } => {
+            if let Some(f) = doc
+                .schema
+                .type_def_mut(*type_id)
+                .and_then(|td| td.field_mut(*field_id))
+            {
+                f.list_options = old_options.clone();
+            }
+            Ok(ChangeInvalidation {
+                touched_fields: vec![*field_id],
+                ..Default::default()
+            })
+        }
+        InverseAction::RestoreCustomFormats { old_formats } => {
+            doc.schema.custom_formats = old_formats.clone();
             Ok(ChangeInvalidation::full())
         }
         InverseAction::RestoreColumnFormat {

@@ -19,8 +19,10 @@
 
 use crate::{Store, StoreError, DOCUMENT_MODE_LOCAL, FORMAT_VERSION, SQLITE_APP_ID};
 use nestor_core::{
-    parse_raw_for_kind, CellAddress, Document, FieldDef, FieldId, FieldKind, Format, RecordId,
-    RecordSubtree, ScalarKind, Schema, TypeDef, TypeId, Value,
+    format_duration_hms, format_time_hms, parse_datetime_value, parse_duration_seconds,
+    parse_raw_for_kind, parse_time_seconds, CellAddress, ColumnGroup, ColumnGroupId,
+    CustomFormatDef, CustomFormatId, Document, FieldDef, FieldId, FieldKind, Format, ListOption,
+    RecordId, RecordSubtree, ScalarKind, Schema, TypeDef, TypeId, Value,
 };
 use nestor_view::ViewState;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -65,7 +67,7 @@ impl SqliteStore {
                  PRAGMA foreign_keys = ON;
                  PRAGMA synchronous = FULL;"
             ))?;
-            create_schema_v1(&conn)?;
+            create_schema_v3(&conn)?;
 
             let tx = conn.transaction()?;
             tx.execute(
@@ -93,9 +95,18 @@ impl SqliteStore {
                         }
                     };
                     let fmt_json = serde_json::to_string(&f.format)?;
+                    let list_opts_json = if f.list_options.is_empty() {
+                        None
+                    } else {
+                        Some(serde_json::to_string(&f.list_options)?)
+                    };
+                    let width_val: Option<f64> = f
+                        .width
+                        .map(f64::from)
+                        .or_else(|| view.column_widths.get(&f.id).map(|w| f64::from(*w)));
                     tx.execute(
-                        "INSERT INTO fields (id, type_id, position, name, kind, scalar_kind, item_type_id, format_json)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                        "INSERT INTO fields (id, type_id, position, name, kind, scalar_kind, item_type_id, format_json, width, list_options_json)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                         params![
                             f.id.to_string(),
                             tid.to_string(),
@@ -105,9 +116,34 @@ impl SqliteStore {
                             scalar_tag,
                             item_type_str,
                             fmt_json,
+                            width_val,
+                            list_opts_json,
                         ],
                     )?;
                 }
+            }
+
+            // Grupos hierárquicos de colunas (R68)
+            for g in &doc.schema.column_groups {
+                let fids: Vec<String> = g.fields.iter().map(ToString::to_string).collect();
+                tx.execute(
+                    "INSERT INTO column_groups (id, type_id, fields_json, summary_on_left)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        g.id.to_string(),
+                        g.type_id.to_string(),
+                        serde_json::to_string(&fids)?,
+                        i64::from(g.summary_on_left),
+                    ],
+                )?;
+            }
+
+            // Meus formatos personalizados (R110)
+            for cf in &doc.schema.custom_formats {
+                tx.execute(
+                    "INSERT INTO custom_formats (id, name, canonical) VALUES (?1, ?2, ?3)",
+                    params![cf.id.to_string(), cf.name, cf.canonical],
+                )?;
             }
 
             // Registros, relações pai-filho e valores escalares
@@ -236,11 +272,20 @@ impl SqliteStore {
             }
         }
 
+        let has_width_col = fields_has_column(&conn, "width")?;
+        let has_list_opts_col = fields_has_column(&conn, "list_options_json")?;
         {
-            let mut stmt = conn.prepare(
-                "SELECT id, type_id, name, kind, scalar_kind, item_type_id, format_json
-                 FROM fields ORDER BY type_id, position ASC",
-            )?;
+            let width_expr = if has_width_col { "width" } else { "NULL" };
+            let opts_expr = if has_list_opts_col {
+                "list_options_json"
+            } else {
+                "NULL"
+            };
+            let sql = format!(
+                "SELECT id, type_id, name, kind, scalar_kind, item_type_id, format_json, {width_expr}, {opts_expr}
+                 FROM fields ORDER BY type_id, position ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -250,16 +295,32 @@ impl SqliteStore {
                     r.get::<_, Option<String>>(4)?,
                     r.get::<_, Option<String>>(5)?,
                     r.get::<_, String>(6)?,
+                    r.get::<_, Option<f64>>(7)?,
+                    r.get::<_, Option<String>>(8)?,
                 ))
             })?;
             for row in rows {
-                let (id_s, tid_s, name, kind_s, sk_s, item_s, fmt_json) = row?;
+                let (
+                    id_s,
+                    tid_s,
+                    name,
+                    kind_s,
+                    sk_s,
+                    item_s,
+                    fmt_json,
+                    width_opt,
+                    list_opts_json_opt,
+                ) = row?;
                 let fid = FieldId::parse_str(&id_s)
                     .map_err(|_| StoreError::CorruptedDocument("field_id inválido".into()))?;
                 let tid = TypeId::parse_str(&tid_s).map_err(|_| {
                     StoreError::CorruptedDocument("type_id em fields inválido".into())
                 })?;
                 let format: Format = serde_json::from_str(&fmt_json)?;
+                let list_options: Vec<ListOption> = match list_opts_json_opt {
+                    Some(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw)?,
+                    _ => Vec::new(),
+                };
                 let kind = match kind_s.as_str() {
                     "scalar" => {
                         let sk = str_to_scalar(sk_s.as_deref().unwrap_or("text"))?;
@@ -278,18 +339,78 @@ impl SqliteStore {
                     }
                     _ => return Err(StoreError::CorruptedDocument("kind inválido".into())),
                 };
+                let width = width_opt
+                    .filter(|w| w.is_finite() && *w > 0.0)
+                    .map(|w| w.round().clamp(48.0, 600.0) as u32);
                 if let Some(td) = types.get_mut(&tid) {
                     td.fields.push(FieldDef {
                         id: fid,
                         name,
                         kind,
                         format,
+                        width,
+                        list_options,
                     });
                 }
             }
         }
 
-        let schema = Schema { root_type, types };
+        let mut schema = Schema::from_types(root_type, types);
+        if table_exists(&conn, "column_groups")? {
+            let mut stmt = conn
+                .prepare("SELECT id, type_id, fields_json, summary_on_left FROM column_groups")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let (id_s, tid_s, fjson, sol) = row?;
+                let gid = ColumnGroupId::parse_str(&id_s).map_err(|_| {
+                    StoreError::CorruptedDocument("column_group_id inválido".into())
+                })?;
+                let tid = TypeId::parse_str(&tid_s).map_err(|_| {
+                    StoreError::CorruptedDocument("type_id em column_groups inválido".into())
+                })?;
+                let raw_fids: Vec<String> = serde_json::from_str(&fjson)?;
+                let mut fids = Vec::with_capacity(raw_fids.len());
+                for s in raw_fids {
+                    if let Ok(fid) = FieldId::parse_str(&s) {
+                        fids.push(fid);
+                    }
+                }
+                schema.column_groups.push(ColumnGroup {
+                    id: gid,
+                    type_id: tid,
+                    fields: fids,
+                    summary_on_left: sol != 0,
+                });
+            }
+        }
+        if table_exists(&conn, "custom_formats")? {
+            let mut stmt = conn.prepare("SELECT id, name, canonical FROM custom_formats")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (id_s, name, canonical) = row?;
+                let cid = CustomFormatId::parse_str(&id_s).map_err(|_| {
+                    StoreError::CorruptedDocument("custom_format_id inválido".into())
+                })?;
+                schema.custom_formats.push(CustomFormatDef {
+                    id: cid,
+                    name,
+                    canonical,
+                });
+            }
+        }
         schema
             .validate_strict_tree()
             .map_err(|e| StoreError::CorruptedDocument(e.to_string()))?;
@@ -431,10 +552,23 @@ impl SqliteStore {
                 |r| r.get(0),
             )
             .optional()?;
-        let view = match view_json {
+        let mut view = match view_json {
             Some(j) => serde_json::from_str(&j)?,
             None => ViewState::new(),
         };
+
+        // Sincroniza larguras entre `fields.width` (v2) e `view.column_widths` (inclusive migração v1).
+        for td in doc.schema.types.values_mut() {
+            for f in &mut td.fields {
+                if let Some(w) = f.width {
+                    view.column_widths.insert(f.id, w as f32);
+                } else if let Some(&vw) = view.column_widths.get(&f.id) {
+                    if vw.is_finite() && vw > 0.0 {
+                        f.width = Some(vw.round().clamp(48.0, 600.0) as u32);
+                    }
+                }
+            }
+        }
 
         Ok((doc, view))
     }
@@ -476,7 +610,29 @@ impl Store for SqliteStore {
     }
 }
 
-fn create_schema_v1(conn: &Connection) -> Result<(), StoreError> {
+fn fields_has_column(conn: &Connection, col: &str) -> Result<bool, StoreError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(fields)")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    for row in rows {
+        if row? == col {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn table_exists(conn: &Connection, table: &str) -> Result<bool, StoreError> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+            params![table],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(exists.is_some())
+}
+
+fn create_schema_v3(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(
         "CREATE TABLE document_meta (
             id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -497,7 +653,20 @@ fn create_schema_v1(conn: &Connection) -> Result<(), StoreError> {
             kind TEXT NOT NULL,
             scalar_kind TEXT,
             item_type_id TEXT,
-            format_json TEXT NOT NULL
+            format_json TEXT NOT NULL,
+            width REAL,
+            list_options_json TEXT
+        );
+        CREATE TABLE column_groups (
+            id TEXT PRIMARY KEY,
+            type_id TEXT NOT NULL REFERENCES record_types(id) ON DELETE CASCADE,
+            fields_json TEXT NOT NULL,
+            summary_on_left INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE custom_formats (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            canonical TEXT NOT NULL
         );
         CREATE TABLE records (
             id TEXT PRIMARY KEY,
@@ -610,6 +779,13 @@ fn encode_value(val: &Value) -> (&'static str, String, Option<&'static str>) {
         Value::Text(s) => ("text", s.clone(), None),
         Value::Number(d) => ("number", d.to_string_canonical(), None),
         Value::Date(d) => ("date", d.format_iso(), None),
+        Value::Time(secs) => ("time", format_time_hms(*secs), None),
+        Value::DateTime { date, seconds } => (
+            "datetime",
+            format!("{}T{}", date.format_iso(), format_time_hms(*seconds)),
+            None,
+        ),
+        Value::Duration(secs) => ("duration", format_duration_hms(*secs), None),
         Value::Boolean(b) => ("boolean", if *b { "1" } else { "0" }.to_string(), None),
         Value::Invalid { raw, target } => ("invalid", raw.clone(), Some(scalar_to_str(*target))),
     }
@@ -621,6 +797,26 @@ fn decode_value(kind: &str, text: &str, inv_target: Option<&str>) -> Result<Valu
         "text" => Ok(Value::Text(text.to_string())),
         "number" => Ok(parse_raw_for_kind(text, ScalarKind::Number, 2026)),
         "date" => Ok(parse_raw_for_kind(text, ScalarKind::Date, 2026)),
+        "time" => Ok(parse_time_seconds(text)
+            .map(Value::Time)
+            .unwrap_or(Value::Invalid {
+                raw: text.to_string(),
+                target: ScalarKind::Date,
+            })),
+        "datetime" => Ok(parse_datetime_value(text, 2026)
+            .map(|(date, seconds)| Value::DateTime { date, seconds })
+            .unwrap_or(Value::Invalid {
+                raw: text.to_string(),
+                target: ScalarKind::Date,
+            })),
+        "duration" => {
+            Ok(parse_duration_seconds(text)
+                .map(Value::Duration)
+                .unwrap_or(Value::Invalid {
+                    raw: text.to_string(),
+                    target: ScalarKind::Date,
+                }))
+        }
         "boolean" => Ok(Value::Boolean(text == "1" || text == "true")),
         "invalid" => Ok(Value::Invalid {
             raw: text.to_string(),
@@ -752,5 +948,129 @@ mod tests {
         assert!(
             is_likely_synced_or_network_path(Path::new("/home/user/Documentos/doc.eda")).is_none()
         );
+    }
+
+    #[test]
+    fn sqlite_v2_persists_field_widths_and_migrates_v1() {
+        let path = temp_file("v2_widths");
+        let (mut doc, ids) = build_demo_document();
+        doc.schema.set_field_width(ids.ped_cliente, Some(245));
+        let view = ViewState::new();
+        let store = SqliteStore::new();
+        store.save(&path, &doc, &view).unwrap();
+
+        let (loaded_doc, loaded_view) = store.load(&path).unwrap();
+        assert_eq!(
+            loaded_doc
+                .schema
+                .find_field(ids.ped_cliente)
+                .and_then(|(_, f)| f.width),
+            Some(245)
+        );
+        assert_eq!(
+            loaded_view.column_widths.get(&ids.ped_cliente).copied(),
+            Some(245.0)
+        );
+
+        // Simula banco v1 sem coluna `width` na tabela `fields`, com largura salva em `saved_views`.
+        let v1_path = temp_file("v1_migrate");
+        {
+            let conn = Connection::open(&v1_path).unwrap();
+            conn.execute_batch(&format!(
+                "PRAGMA application_id = {SQLITE_APP_ID};
+                 CREATE TABLE document_meta (id INTEGER PRIMARY KEY CHECK (id = 1), format_version INTEGER NOT NULL, mode TEXT NOT NULL, title TEXT NOT NULL, root_type_id TEXT NOT NULL);
+                 CREATE TABLE record_types (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+                 CREATE TABLE fields (id TEXT PRIMARY KEY, type_id TEXT NOT NULL, position INTEGER NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, scalar_kind TEXT, item_type_id TEXT, format_json TEXT NOT NULL);
+                 CREATE TABLE records (id TEXT PRIMARY KEY, type_id TEXT NOT NULL, parent_id TEXT, parent_field_id TEXT, position INTEGER NOT NULL);
+                 CREATE TABLE scalar_values (record_id TEXT NOT NULL, field_id TEXT NOT NULL, value_kind TEXT NOT NULL, value_text TEXT NOT NULL, invalid_target TEXT, PRIMARY KEY (record_id, field_id));
+                 CREATE TABLE cell_formats (record_id TEXT NOT NULL, field_id TEXT NOT NULL, format_json TEXT NOT NULL, PRIMARY KEY (record_id, field_id));
+                 CREATE TABLE saved_views (name TEXT PRIMARY KEY, view_json TEXT NOT NULL);"
+            ))
+            .unwrap();
+            conn.execute(
+                "INSERT INTO document_meta (id, format_version, mode, title, root_type_id) VALUES (1, 1, 'local', 'V1', ?1)",
+                params![ids.root_type.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO record_types (id, name) VALUES (?1, 'Pedido')",
+                params![ids.root_type.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO fields (id, type_id, position, name, kind, scalar_kind, item_type_id, format_json) VALUES (?1, ?2, 0, 'Cliente', 'scalar', 'text', NULL, '{}')",
+                params![ids.ped_cliente.to_string(), ids.root_type.to_string()],
+            )
+            .unwrap();
+            let mut v1_view = ViewState::new();
+            v1_view.column_widths.insert(ids.ped_cliente, 198.0);
+            conn.execute(
+                "INSERT INTO saved_views (name, view_json) VALUES ('default', ?1)",
+                params![serde_json::to_string(&v1_view).unwrap()],
+            )
+            .unwrap();
+        }
+
+        let (migrated_doc, migrated_view) = store.load(&v1_path).unwrap();
+        assert_eq!(
+            migrated_doc
+                .schema
+                .find_field(ids.ped_cliente)
+                .and_then(|(_, f)| f.width),
+            Some(198)
+        );
+        assert_eq!(
+            migrated_view.column_widths.get(&ids.ped_cliente).copied(),
+            Some(198.0)
+        );
+
+        let mut bak = v1_path.as_os_str().to_os_string();
+        bak.push(".bak");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&v1_path);
+        let _ = fs::remove_file(PathBuf::from(bak));
+    }
+
+    #[test]
+    fn sqlite_v3_persists_column_groups_custom_formats_and_temporal_values() {
+        let store = SqliteStore;
+        let path = temp_file("v3_groups_formats");
+        let (mut doc, ids) = build_demo_document();
+        let gid = ColumnGroupId::new();
+        doc.schema.column_groups.push(ColumnGroup {
+            id: gid,
+            type_id: ids.item_type,
+            fields: vec![ids.item_prod, ids.item_qtde],
+            summary_on_left: true,
+        });
+        doc.schema.custom_formats.push(CustomFormatDef {
+            id: CustomFormatId::new(),
+            name: "RealBRL".into(),
+            canonical: "\"R$\" #,##0.00;[Red](#,##0.00)".into(),
+        });
+        let first_root = doc.root_records[0];
+        doc.record_mut(first_root)
+            .unwrap()
+            .set_scalar(ids.ped_data, Value::Time(9 * 3600 + 30 * 60));
+
+        let mut view = ViewState::new();
+        view.collapsed_column_groups.insert(gid);
+        store.save(&path, &doc, &view).unwrap();
+
+        let (loaded_doc, loaded_view) = store.load(&path).unwrap();
+        assert_eq!(loaded_doc.schema.column_groups.len(), 1);
+        assert!(loaded_doc.schema.column_groups[0].summary_on_left);
+        assert_eq!(loaded_doc.schema.custom_formats.len(), 1);
+        assert_eq!(loaded_doc.schema.custom_formats[0].name, "RealBRL");
+        assert!(loaded_view.collapsed_column_groups.contains(&gid));
+        assert_eq!(
+            loaded_doc
+                .record(first_root)
+                .unwrap()
+                .get_scalar(ids.ped_data),
+            &Value::Time(9 * 3600 + 30 * 60)
+        );
+
+        let _ = fs::remove_file(&path);
     }
 }

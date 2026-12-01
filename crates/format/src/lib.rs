@@ -15,10 +15,23 @@
 // You should have received a copy of the GNU General Public License
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
-//! Formatação de valores, precedência coluna/célula e parser pt-BR / en.
+//! Formatação de valores, precedência coluna/célula, catálogo completo, formato personalizado e parser pt-BR / en.
 
-pub use nestor_core::format_model::{Alignment, ColorRgba, DateFormat, Format, NumberFormat};
-use nestor_core::{parse_raw_for_kind, Decimal, NaiveDate, ScalarKind, Value};
+pub mod custom;
+
+pub use custom::{
+    apply_custom_format, canonical_to_localized, localized_to_canonical, month_full, month_short,
+    validate_custom_format, weekday_full, weekday_short, CustomFormatError,
+};
+pub use nestor_core::format_model::{
+    Alignment, BoolFormat, ColorRgba, CurrencyPosition, DateFormat, Format, NegativeStyle,
+    NumberFormat, SpecialFormat,
+};
+use nestor_core::{
+    format_duration_hms, format_time_hm, format_time_hms, parse_datetime_value,
+    parse_duration_seconds, parse_raw_for_kind, parse_time_seconds, Decimal, NaiveDate, ScalarKind,
+    Value,
+};
 
 /// Convenções locais de formatação numérica e booleana.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -43,6 +56,48 @@ impl NumberLocale {
         bool_true: "Yes",
         bool_false: "No",
     };
+
+    /// Detecta separadores a partir das variáveis de ambiente do sistema (`LC_NUMERIC`, `LC_ALL`, `LANG`).
+    #[must_use]
+    pub fn from_system() -> Self {
+        let raw = std::env::var("LC_NUMERIC")
+            .or_else(|_| std::env::var("LC_ALL"))
+            .or_else(|_| std::env::var("LANG"))
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if raw.starts_with("pt")
+            || raw.starts_with("es")
+            || raw.starts_with("fr")
+            || raw.starts_with("de")
+            || raw.starts_with("it")
+        {
+            Self::PT_BR
+        } else if raw.starts_with("en") {
+            Self::EN
+        } else {
+            Self::PT_BR
+        }
+    }
+}
+
+/// Resultado visual detalhado da formatação de uma célula.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FormattedValue {
+    pub text: String,
+    pub color_override: Option<ColorRgba>,
+    pub is_checkbox: Option<bool>,
+    pub is_link: bool,
+    pub accounting_prefix: Option<String>,
+}
+
+impl FormattedValue {
+    #[must_use]
+    pub fn plain(text: String) -> Self {
+        Self {
+            text,
+            ..Self::default()
+        }
+    }
 }
 
 /// Formatação efetiva resolvida propriedade a propriedade.
@@ -57,9 +112,13 @@ pub struct ResolvedFormat {
     pub background: Option<ColorRgba>,
     pub wrap: bool,
     pub monospace: bool,
+    pub bool_format: Option<BoolFormat>,
+    pub special_format: Option<SpecialFormat>,
+    pub force_text: bool,
+    pub custom_format: Option<String>,
 }
 
-/// Resolve formato efetivo: `célula ?? coluna ?? padrão do tipo`.
+/// Resolve formato efetivo: `célula ?? coluna ?? padrão do tipo` (R117).
 #[must_use]
 pub fn resolve_format(
     cell: Option<&Format>,
@@ -67,8 +126,8 @@ pub fn resolve_format(
     kind: ScalarKind,
 ) -> ResolvedFormat {
     let default_align = match kind {
-        ScalarKind::Number => Alignment::Right,
-        ScalarKind::Date | ScalarKind::Boolean => Alignment::Center,
+        ScalarKind::Number | ScalarKind::Date => Alignment::Right,
+        ScalarKind::Boolean => Alignment::Center,
         ScalarKind::Text => Alignment::Left,
     };
 
@@ -85,8 +144,8 @@ pub fn resolve_format(
             .or_else(|| col.and_then(|x| x.number_format.clone()))
             .unwrap_or(NumberFormat::General),
         date_format: c
-            .and_then(|x| x.date_format)
-            .or_else(|| col.and_then(|x| x.date_format))
+            .and_then(|x| x.date_format.clone())
+            .or_else(|| col.and_then(|x| x.date_format.clone()))
             .unwrap_or(DateFormat::PtBr),
         bold: c
             .and_then(|x| x.bold)
@@ -110,6 +169,19 @@ pub fn resolve_format(
             .and_then(|x| x.monospace)
             .or_else(|| col.and_then(|x| x.monospace))
             .unwrap_or(false),
+        bool_format: c
+            .and_then(|x| x.bool_format)
+            .or_else(|| col.and_then(|x| x.bool_format)),
+        special_format: c
+            .and_then(|x| x.special_format)
+            .or_else(|| col.and_then(|x| x.special_format)),
+        force_text: c
+            .and_then(|x| x.force_text)
+            .or_else(|| col.and_then(|x| x.force_text))
+            .unwrap_or(false),
+        custom_format: c
+            .and_then(|x| x.custom_format.clone())
+            .or_else(|| col.and_then(|x| x.custom_format.clone())),
     }
 }
 
@@ -119,35 +191,243 @@ pub fn format_value(value: &Value, fmt: &ResolvedFormat) -> String {
     format_value_with_locale(value, fmt, NumberLocale::PT_BR)
 }
 
-/// Formata um valor escalar usando a convenção numérica/booleana informada.
+/// Formata um valor escalar usando a convenção informada (apenas texto).
 #[must_use]
 pub fn format_value_with_locale(
     value: &Value,
     fmt: &ResolvedFormat,
     locale: NumberLocale,
 ) -> String {
+    let styled = format_value_styled(value, fmt, locale);
+    if let Some(prefix) = styled.accounting_prefix {
+        format!("{prefix} {}", styled.text)
+    } else {
+        styled.text
+    }
+}
+
+/// Formata um valor escalar retornando também metadados visuais (cor negativa, checkbox, link, contábil).
+#[must_use]
+pub fn format_value_styled(
+    value: &Value,
+    fmt: &ResolvedFormat,
+    locale: NumberLocale,
+) -> FormattedValue {
+    if matches!(value, Value::Null) {
+        if fmt.bool_format == Some(BoolFormat::Checkbox) {
+            return FormattedValue {
+                text: String::new(),
+                is_checkbox: Some(false),
+                ..FormattedValue::default()
+            };
+        }
+        return FormattedValue::plain(String::new());
+    }
+    if let Value::Invalid { raw, .. } = value {
+        return FormattedValue::plain(raw.clone());
+    }
+
+    if let Some(canon) = &fmt.custom_format {
+        return apply_custom_format(value, canon, locale);
+    }
+    if let NumberFormat::Custom { canonical } = &fmt.number_format {
+        return apply_custom_format(value, canonical, locale);
+    }
+    if let DateFormat::Custom { canonical } = &fmt.date_format {
+        return apply_custom_format(value, canonical, locale);
+    }
+
+    if fmt.force_text {
+        return FormattedValue::plain(value.to_raw_string());
+    }
+
+    if let Some(spec) = fmt.special_format {
+        return format_special(value, spec);
+    }
+
     match value {
-        Value::Null => String::new(),
-        Value::Text(s) => s.clone(),
-        Value::Boolean(b) => {
-            if *b {
-                locale.bool_true.to_string()
+        Value::Null => FormattedValue::plain(String::new()),
+        Value::Text(s) => {
+            if s.starts_with("http://") || s.starts_with("https://") {
+                FormattedValue {
+                    text: s.clone(),
+                    is_link: true,
+                    ..FormattedValue::default()
+                }
             } else {
-                locale.bool_false.to_string()
+                FormattedValue::plain(s.clone())
             }
         }
-        Value::Date(d) => format_date(*d, fmt.date_format),
-        Value::Number(n) => format_number_with_locale(*n, &fmt.number_format, locale),
-        Value::Invalid { raw, .. } => raw.clone(),
+        Value::Boolean(b) => format_boolean(*b, fmt.bool_format, locale),
+        Value::Date(d) => {
+            FormattedValue::plain(format_date_with_locale(*d, &fmt.date_format, locale))
+        }
+        Value::Time(secs) => {
+            let txt = match fmt.date_format {
+                DateFormat::TimeHm => format_time_hm(*secs),
+                DateFormat::TimeHms => format_time_hms(*secs),
+                _ => format_time_hm(*secs),
+            };
+            FormattedValue::plain(txt)
+        }
+        Value::DateTime { date, seconds } => {
+            let d_str = match fmt.date_format {
+                DateFormat::Iso => format!("{}T{}", date.format_iso(), format_time_hms(*seconds)),
+                _ => format!("{} {}", date.format_pt_br(), format_time_hm(*seconds)),
+            };
+            FormattedValue::plain(d_str)
+        }
+        Value::Duration(secs) => FormattedValue::plain(format_duration_hms(*secs)),
+        Value::Number(n) => format_number_styled(*n, &fmt.number_format, locale),
+        Value::Invalid { raw, .. } => FormattedValue::plain(raw.clone()),
+    }
+}
+
+fn format_boolean(b: bool, bf: Option<BoolFormat>, locale: NumberLocale) -> FormattedValue {
+    let is_pt = locale.decimal_sep == ',';
+    match bf.unwrap_or(BoolFormat::YesNo) {
+        BoolFormat::YesNo => FormattedValue::plain(if b {
+            locale.bool_true.to_string()
+        } else {
+            locale.bool_false.to_string()
+        }),
+        BoolFormat::TrueFalse => FormattedValue::plain(if is_pt {
+            if b { "Verdadeiro" } else { "Falso" }.to_string()
+        } else if b {
+            "True".to_string()
+        } else {
+            "False".to_string()
+        }),
+        BoolFormat::Checkbox => FormattedValue {
+            text: if b { "Sim" } else { "Não" }.to_string(),
+            is_checkbox: Some(b),
+            ..FormattedValue::default()
+        },
+    }
+}
+
+fn format_special(value: &Value, spec: SpecialFormat) -> FormattedValue {
+    let raw = match value {
+        Value::Text(s) => s.clone(),
+        other => other.to_raw_string(),
+    };
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    match spec {
+        SpecialFormat::Cpf => {
+            let txt = if digits.len() == 11 {
+                format!(
+                    "{}.{}.{}-{}",
+                    &digits[0..3],
+                    &digits[3..6],
+                    &digits[6..9],
+                    &digits[9..11]
+                )
+            } else {
+                raw
+            };
+            FormattedValue::plain(txt)
+        }
+        SpecialFormat::Cnpj => {
+            let txt = if digits.len() == 14 {
+                format!(
+                    "{}.{}.{}/{}-{}",
+                    &digits[0..2],
+                    &digits[2..5],
+                    &digits[5..8],
+                    &digits[8..12],
+                    &digits[12..14]
+                )
+            } else {
+                raw
+            };
+            FormattedValue::plain(txt)
+        }
+        SpecialFormat::Cep => {
+            let txt = if digits.len() == 8 {
+                format!("{}-{}", &digits[0..5], &digits[5..8])
+            } else {
+                raw
+            };
+            FormattedValue::plain(txt)
+        }
+        SpecialFormat::PhoneBr => {
+            let txt = if digits.len() == 11 {
+                format!("({}) {}-{}", &digits[0..2], &digits[2..7], &digits[7..11])
+            } else if digits.len() == 10 {
+                format!("({}) {}-{}", &digits[0..2], &digits[2..6], &digits[6..10])
+            } else {
+                raw
+            };
+            FormattedValue::plain(txt)
+        }
+        SpecialFormat::Url => FormattedValue {
+            text: raw,
+            is_link: true,
+            ..FormattedValue::default()
+        },
     }
 }
 
 #[must_use]
-pub fn format_date(date: NaiveDate, fmt: DateFormat) -> String {
+pub fn format_date(date: NaiveDate, fmt: &DateFormat) -> String {
+    format_date_with_locale(date, fmt, NumberLocale::PT_BR)
+}
+
+#[must_use]
+pub fn format_date_with_locale(date: NaiveDate, fmt: &DateFormat, locale: NumberLocale) -> String {
+    let pt = locale.decimal_sep == ',';
     match fmt {
         DateFormat::PtBr => date.format_pt_br(),
+        DateFormat::PtBrShortYear => {
+            format!(
+                "{:02}/{:02}/{:02}",
+                date.day,
+                date.month,
+                date.year.rem_euclid(100)
+            )
+        }
+        DateFormat::DayMonthNameYear => format!(
+            "{:02}/{}/{:04}",
+            date.day,
+            month_short(date.month, pt),
+            date.year
+        ),
+        DateFormat::LongPtBr => {
+            if pt {
+                format!(
+                    "{:02} de {} de {:04}",
+                    date.day,
+                    month_full(date.month, true),
+                    date.year
+                )
+            } else {
+                format!(
+                    "{} {:02}, {:04}",
+                    month_full(date.month, false),
+                    date.day,
+                    date.year
+                )
+            }
+        }
+        DateFormat::WeekdayDayMonth => {
+            format!(
+                "{}, {:02}/{:02}",
+                weekday_short(date, pt),
+                date.day,
+                date.month
+            )
+        }
+        DateFormat::MonthShortYear => {
+            format!("{}/{:04}", month_short(date.month, pt), date.year)
+        }
+        DateFormat::YearOnly => format!("{:04}", date.year),
         DateFormat::Iso => date.format_iso(),
         DateFormat::MonthYear => date.format_month_year(),
+        DateFormat::TimeHm | DateFormat::TimeHms | DateFormat::DurationHms => date.format_pt_br(),
+        DateFormat::DateTimePtBr => format!("{} 00:00", date.format_pt_br()),
+        DateFormat::Custom { canonical } => {
+            apply_custom_format(&Value::Date(date), canonical, locale).text
+        }
     }
 }
 
@@ -158,26 +438,168 @@ pub fn format_number(n: Decimal, fmt: &NumberFormat) -> String {
 
 #[must_use]
 pub fn format_number_with_locale(n: Decimal, fmt: &NumberFormat, locale: NumberLocale) -> String {
+    let styled = format_number_styled(n, fmt, locale);
+    if let Some(prefix) = styled.accounting_prefix {
+        format!("{prefix} {}", styled.text)
+    } else {
+        styled.text
+    }
+}
+
+#[must_use]
+pub fn format_number_styled(
+    n: Decimal,
+    fmt: &NumberFormat,
+    locale: NumberLocale,
+) -> FormattedValue {
     match fmt {
-        NumberFormat::General => format_decimal_with_locale(n, None, locale),
-        NumberFormat::Integer => format_decimal_with_locale(n.round_dp(0), Some(0), locale),
-        NumberFormat::Decimal(dp) => format_decimal_with_locale(n.round_dp(*dp), Some(*dp), locale),
-        NumberFormat::Currency { symbol, decimals } => {
+        NumberFormat::General => {
+            FormattedValue::plain(format_decimal_no_thousands(n, None, locale))
+        }
+        NumberFormat::Integer => {
+            FormattedValue::plain(format_decimal_with_locale(n.round_dp(0), Some(0), locale))
+        }
+        NumberFormat::Decimal(dp) => FormattedValue::plain(format_decimal_no_thousands(
+            n.round_dp(*dp),
+            Some(*dp),
+            locale,
+        )),
+        NumberFormat::Thousands { decimals, negative } => {
+            let rounded = n.round_dp(*decimals);
+            apply_negative_style_to_body(
+                rounded,
+                format_decimal_with_locale(abs_decimal(rounded), Some(*decimals), locale),
+                *negative,
+            )
+        }
+        NumberFormat::Percent { decimals } => {
+            let scaled = n.checked_mul(Decimal::from_i64(100)).unwrap_or(n);
+            let rounded = scaled.round_dp(*decimals);
+            let body = format_decimal_no_thousands(rounded, Some(*decimals), locale);
+            FormattedValue::plain(format!("{body}%"))
+        }
+        NumberFormat::Scientific { decimals } => {
+            FormattedValue::plain(custom::format_scientific_number(n, *decimals, locale))
+        }
+        NumberFormat::Currency {
+            symbol,
+            decimals,
+            position,
+            negative,
+        } => {
             let rounded = n.round_dp(*decimals);
             let neg = rounded.is_negative();
-            let abs = if neg {
-                Decimal::from_parts(rounded.mantissa().abs(), rounded.scale())
-                    .unwrap_or(Decimal::ZERO)
-            } else {
-                rounded
+            let abs = abs_decimal(rounded);
+            let num_body = format_decimal_with_locale(abs, Some(*decimals), locale);
+            let combined = match position {
+                CurrencyPosition::Prefix => format!("{symbol} {num_body}"),
+                CurrencyPosition::Suffix => format!("{num_body} {symbol}"),
             };
-            let body = format_decimal_with_locale(abs, Some(*decimals), locale);
-            if neg {
-                format!("-{symbol} {body}")
+            if !neg {
+                FormattedValue::plain(combined)
             } else {
-                format!("{symbol} {body}")
+                format_negative_decorated(&combined, *negative)
             }
         }
+        NumberFormat::Accounting { symbol, decimals } => {
+            let rounded = n.round_dp(*decimals);
+            let neg = rounded.is_negative();
+            let abs = abs_decimal(rounded);
+            let body = format_decimal_with_locale(abs, Some(*decimals), locale);
+            let text = if neg { format!("({body})") } else { body };
+            FormattedValue {
+                text,
+                color_override: if neg {
+                    Some(ColorRgba::new(196, 43, 28, 255))
+                } else {
+                    None
+                },
+                accounting_prefix: Some(symbol.clone()),
+                ..FormattedValue::default()
+            }
+        }
+        NumberFormat::Fraction => FormattedValue::plain(format_fraction(n)),
+        NumberFormat::Custom { canonical } => {
+            apply_custom_format(&Value::Number(n), canonical, locale)
+        }
+    }
+}
+
+fn abs_decimal(n: Decimal) -> Decimal {
+    if n.is_negative() {
+        Decimal::from_parts(n.mantissa().abs(), n.scale()).unwrap_or(Decimal::ZERO)
+    } else {
+        n
+    }
+}
+
+fn apply_negative_style_to_body(
+    n: Decimal,
+    abs_body: String,
+    style: NegativeStyle,
+) -> FormattedValue {
+    if !n.is_negative() || abs_body == "0" {
+        return FormattedValue::plain(abs_body);
+    }
+    format_negative_decorated(&abs_body, style)
+}
+
+fn format_negative_decorated(abs_body: &str, style: NegativeStyle) -> FormattedValue {
+    let red = Some(ColorRgba::new(196, 43, 28, 255));
+    match style {
+        NegativeStyle::Minus => FormattedValue::plain(format!("-{abs_body}")),
+        NegativeStyle::Parens => FormattedValue::plain(format!("({abs_body})")),
+        NegativeStyle::RedMinus => FormattedValue {
+            text: format!("-{abs_body}"),
+            color_override: red,
+            ..FormattedValue::default()
+        },
+        NegativeStyle::RedParens => FormattedValue {
+            text: format!("({abs_body})"),
+            color_override: red,
+            ..FormattedValue::default()
+        },
+    }
+}
+
+fn format_fraction(n: Decimal) -> String {
+    let val = n.to_string_canonical().parse::<f64>().unwrap_or(0.0);
+    if val == 0.0 {
+        return "0".to_string();
+    }
+    let neg = val < 0.0;
+    let abs = val.abs();
+    let whole = abs.floor() as i64;
+    let frac = abs - whole as f64;
+    if frac < 1e-6 {
+        return if neg {
+            format!("-{whole}")
+        } else {
+            whole.to_string()
+        };
+    }
+    let mut best_num = 0_i64;
+    let mut best_den = 1_i64;
+    let mut best_err = f64::MAX;
+    for den in 2_i64..=64 {
+        let num = (frac * den as f64).round() as i64;
+        if num == 0 || num >= den {
+            continue;
+        }
+        let err = (frac - (num as f64 / den as f64)).abs();
+        if err < best_err {
+            best_err = err;
+            best_num = num;
+            best_den = den;
+        }
+    }
+    let sign = if neg { "-" } else { "" };
+    if best_num == 0 {
+        format!("{sign}{whole}")
+    } else if whole == 0 {
+        format!("{sign}{best_num}/{best_den}")
+    } else {
+        format!("{sign}{whole} {best_num}/{best_den}")
     }
 }
 
@@ -185,6 +607,21 @@ pub fn format_number_with_locale(n: Decimal, fmt: &NumberFormat, locale: NumberL
 #[must_use]
 pub fn format_decimal_pt_br(n: Decimal, fixed_decimals: Option<u8>) -> String {
     format_decimal_with_locale(n, fixed_decimals, NumberLocale::PT_BR)
+}
+
+fn format_decimal_no_thousands(
+    n: Decimal,
+    fixed_decimals: Option<u8>,
+    locale: NumberLocale,
+) -> String {
+    format_decimal_with_locale(
+        n,
+        fixed_decimals,
+        NumberLocale {
+            thousands_sep: '\0',
+            ..locale
+        },
+    )
 }
 
 /// Formata um `Decimal` segundo o `NumberLocale`.
@@ -202,7 +639,11 @@ pub fn format_decimal_with_locale(
         None => (unsigned, ""),
     };
 
-    let int_with_sep = insert_thousands_sep(int_part, locale.thousands_sep);
+    let int_with_sep = if locale.thousands_sep == '\0' {
+        int_part.to_string()
+    } else {
+        insert_thousands_sep(int_part, locale.thousands_sep)
+    };
 
     let final_frac = match fixed_decimals {
         Some(0) => String::new(),
@@ -250,6 +691,94 @@ pub fn parse_user_input(raw: &str, kind: ScalarKind, default_year: i32) -> Value
     parse_raw_for_kind(raw, kind, default_year)
 }
 
+/// Interpreta entrada do usuário levando em conta o formato da coluna (ex.: Percentual, Especiais, Hora/Duração).
+#[must_use]
+pub fn parse_user_input_with_format(
+    raw: &str,
+    kind: ScalarKind,
+    column_fmt: Option<&Format>,
+    default_year: i32,
+) -> Value {
+    let trimmed = raw.trim();
+    if let Some(fmt) = column_fmt {
+        if fmt.force_text == Some(true) || kind == ScalarKind::Text {
+            if raw.is_empty() {
+                return Value::Null;
+            }
+            if let Some(spec) = fmt.special_format {
+                match spec {
+                    SpecialFormat::Cpf
+                    | SpecialFormat::Cnpj
+                    | SpecialFormat::Cep
+                    | SpecialFormat::PhoneBr => {
+                        let digits: String =
+                            trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
+                        return if digits.is_empty() {
+                            Value::Text(raw.to_string())
+                        } else {
+                            Value::Text(digits)
+                        };
+                    }
+                    SpecialFormat::Url => return Value::Text(trimmed.to_string()),
+                }
+            }
+            return Value::Text(raw.to_string());
+        }
+
+        if kind == ScalarKind::Number {
+            if trimmed.is_empty() {
+                return Value::Null;
+            }
+            if let Some(NumberFormat::Percent { .. }) = fmt.number_format {
+                let without_pct = trimmed.strip_suffix('%').unwrap_or(trimmed).trim();
+                if let Ok(d) = Decimal::parse_user_input(without_pct) {
+                    let frac = d.div_rounded(Decimal::from_i64(100), 6).unwrap_or(d);
+                    return Value::Number(frac);
+                }
+                return Value::Invalid {
+                    raw: raw.to_string(),
+                    target: ScalarKind::Number,
+                };
+            }
+            // Aceita símbolo '%' mesmo em colunas gerais se digitado explicitamente.
+            if let Some(body) = trimmed.strip_suffix('%') {
+                if let Ok(d) = Decimal::parse_user_input(body.trim()) {
+                    let frac = d.div_rounded(Decimal::from_i64(100), 6).unwrap_or(d);
+                    return Value::Number(frac);
+                }
+            }
+        }
+
+        if kind == ScalarKind::Date {
+            if trimmed.is_empty() {
+                return Value::Null;
+            }
+            if let Some(df) = &fmt.date_format {
+                match df {
+                    DateFormat::TimeHm | DateFormat::TimeHms => {
+                        if let Some(secs) = parse_time_seconds(trimmed) {
+                            return Value::Time(secs);
+                        }
+                    }
+                    DateFormat::DurationHms => {
+                        if let Some(secs) = parse_duration_seconds(trimmed) {
+                            return Value::Duration(secs);
+                        }
+                    }
+                    DateFormat::DateTimePtBr => {
+                        if let Some((date, seconds)) = parse_datetime_value(trimmed, default_year) {
+                            return Value::DateTime { date, seconds };
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    parse_raw_for_kind(raw, kind, default_year)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,10 +788,7 @@ mod tests {
         let col = Format {
             bold: Some(false),
             alignment: Some(Alignment::Left),
-            number_format: Some(NumberFormat::Currency {
-                symbol: "R$".into(),
-                decimals: 2,
-            }),
+            number_format: Some(NumberFormat::currency("R$", 2)),
             ..Format::default()
         };
         let cell = Format {
@@ -290,10 +816,7 @@ mod tests {
 
         let neg = Value::Number(Decimal::parse_canonical("-2500.75").unwrap());
         let cur_fmt = ResolvedFormat {
-            number_format: NumberFormat::Currency {
-                symbol: "R$".into(),
-                decimals: 2,
-            },
+            number_format: NumberFormat::currency("R$", 2),
             ..resolve_format(None, None, ScalarKind::Number)
         };
         assert_eq!(format_value(&neg, &cur_fmt), "-R$ 2.500,75");
@@ -301,10 +824,7 @@ mod tests {
             format_value_with_locale(
                 &neg,
                 &ResolvedFormat {
-                    number_format: NumberFormat::Currency {
-                        symbol: "$".into(),
-                        decimals: 2,
-                    },
+                    number_format: NumberFormat::currency("$", 2),
                     ..cur_fmt
                 },
                 NumberLocale::EN
@@ -315,5 +835,41 @@ mod tests {
             format_value_with_locale(&Value::Boolean(true), &fmt, NumberLocale::EN),
             "Yes"
         );
+    }
+
+    #[test]
+    fn catalog_percent_specials_dates_and_tolerant_input() {
+        // R98: 25% -> 0.25 -> "25,00%"
+        let pct_col = Format {
+            number_format: Some(NumberFormat::Percent { decimals: 2 }),
+            ..Format::default()
+        };
+        let v = parse_user_input_with_format("25", ScalarKind::Number, Some(&pct_col), 2026);
+        assert_eq!(v, Value::Number(Decimal::parse_canonical("0.25").unwrap()));
+        let res = resolve_format(None, Some(&pct_col), ScalarKind::Number);
+        assert_eq!(format_value(&v, &res), "25,00%");
+
+        // R104: CPF com máscara na exibição e dígitos armazenados
+        let cpf_col = Format {
+            special_format: Some(SpecialFormat::Cpf),
+            ..Format::default()
+        };
+        let cpf_val =
+            parse_user_input_with_format("123.456.789-01", ScalarKind::Text, Some(&cpf_col), 2026);
+        assert_eq!(cpf_val, Value::Text("12345678901".into()));
+        let cpf_res = resolve_format(None, Some(&cpf_col), ScalarKind::Text);
+        assert_eq!(format_value(&cpf_val, &cpf_res), "123.456.789-01");
+
+        // R102: datas estendidas e duração
+        let d = NaiveDate::from_ymd(2026, 11, 10).unwrap();
+        assert_eq!(
+            format_date_with_locale(d, &DateFormat::DayMonthNameYear, NumberLocale::PT_BR),
+            "10/nov/2026"
+        );
+        assert_eq!(
+            format_date_with_locale(d, &DateFormat::LongPtBr, NumberLocale::PT_BR),
+            "10 de novembro de 2026"
+        );
+        assert_eq!(format_duration_hms(32 * 3600 + 15 * 60), "32:15:00");
     }
 }

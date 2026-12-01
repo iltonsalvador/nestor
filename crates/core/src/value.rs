@@ -31,6 +31,15 @@ pub enum Value {
     Text(String),
     Number(Decimal),
     Date(NaiveDate),
+    /// Hora do dia em segundos desde 00:00:00 (0..=86399).
+    Time(u32),
+    /// Data e hora do dia em segundos (0..=86399).
+    DateTime {
+        date: NaiveDate,
+        seconds: u32,
+    },
+    /// Duração com sinal em segundos totais (ex.: 32:15:00).
+    Duration(i64),
     Boolean(bool),
     /// Preserva texto original quando uma conversão ou entrada falha validação.
     Invalid {
@@ -66,6 +75,12 @@ impl Value {
             (Self::Text(s), ScalarKind::Text) => Self::Text(s.clone()),
             (Self::Number(d), ScalarKind::Number) => Self::Number(*d),
             (Self::Date(d), ScalarKind::Date) => Self::Date(*d),
+            (Self::Time(s), ScalarKind::Date) => Self::Time(*s),
+            (Self::DateTime { date, seconds }, ScalarKind::Date) => Self::DateTime {
+                date: *date,
+                seconds: *seconds,
+            },
+            (Self::Duration(secs), ScalarKind::Date) => Self::Duration(*secs),
             (Self::Boolean(b), ScalarKind::Boolean) => Self::Boolean(*b),
             (Self::Invalid { raw, .. }, t) => parse_raw_for_kind(raw, t, default_year),
             (_, ScalarKind::Text) => Self::Text(self.to_raw_string()),
@@ -77,6 +92,14 @@ impl Value {
             }
             (Self::Date(d), ScalarKind::Number) => Self::Invalid {
                 raw: d.format_pt_br(),
+                target,
+            },
+            (Self::Time(s), ScalarKind::Number) => Self::Invalid {
+                raw: format_time_hms(*s),
+                target,
+            },
+            (Self::DateTime { .. } | Self::Duration(_), ScalarKind::Number) => Self::Invalid {
+                raw: self.to_raw_string(),
                 target,
             },
             (Self::Text(s), ScalarKind::Date) => {
@@ -105,8 +128,11 @@ impl Value {
                     }
                 }
             }
-            (Self::Date(d), ScalarKind::Boolean) => Self::Invalid {
-                raw: d.format_pt_br(),
+            (
+                Self::Date(_) | Self::Time(_) | Self::DateTime { .. } | Self::Duration(_),
+                ScalarKind::Boolean,
+            ) => Self::Invalid {
+                raw: self.to_raw_string(),
                 target,
             },
         }
@@ -120,6 +146,11 @@ impl Value {
             Self::Text(s) => s.clone(),
             Self::Number(d) => d.to_string_canonical(),
             Self::Date(d) => d.format_pt_br(),
+            Self::Time(s) => format_time_hms(*s),
+            Self::DateTime { date, seconds } => {
+                format!("{} {}", date.format_pt_br(), format_time_hm(*seconds))
+            }
+            Self::Duration(secs) => format_duration_hms(*secs),
             Self::Boolean(b) => {
                 if *b {
                     "Sim".to_string()
@@ -140,6 +171,18 @@ impl Value {
             (_, Self::Null) => Ordering::Less,
             (Self::Number(a), Self::Number(b)) => a.cmp(b),
             (Self::Date(a), Self::Date(b)) => a.cmp(b),
+            (Self::Time(a), Self::Time(b)) => a.cmp(b),
+            (
+                Self::DateTime {
+                    date: da,
+                    seconds: sa,
+                },
+                Self::DateTime {
+                    date: db,
+                    seconds: sb,
+                },
+            ) => da.cmp(db).then_with(|| sa.cmp(sb)),
+            (Self::Duration(a), Self::Duration(b)) => a.cmp(b),
             (Self::Boolean(a), Self::Boolean(b)) => a.cmp(b),
             (Self::Text(a), Self::Text(b)) => a.to_lowercase().cmp(&b.to_lowercase()),
             (a, b) => a
@@ -148,6 +191,98 @@ impl Value {
                 .cmp(&b.to_raw_string().to_lowercase()),
         }
     }
+}
+
+/// Formata segundos do dia em `HH:MM`.
+#[must_use]
+pub fn format_time_hm(seconds: u32) -> String {
+    let clamped = seconds % 86_400;
+    let h = clamped / 3600;
+    let m = (clamped % 3600) / 60;
+    format!("{h:02}:{m:02}")
+}
+
+/// Formata segundos do dia em `HH:MM:SS`.
+#[must_use]
+pub fn format_time_hms(seconds: u32) -> String {
+    let clamped = seconds % 86_400;
+    let h = clamped / 3600;
+    let m = (clamped % 3600) / 60;
+    let s = clamped % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+/// Formata duração em segundos totais como `[H]:MM:SS`.
+#[must_use]
+pub fn format_duration_hms(seconds: i64) -> String {
+    let neg = seconds < 0;
+    let abs = seconds.unsigned_abs();
+    let h = abs / 3600;
+    let m = (abs % 3600) / 60;
+    let s = abs % 60;
+    if neg {
+        format!("-{h}:{m:02}:{s:02}")
+    } else {
+        format!("{h}:{m:02}:{s:02}")
+    }
+}
+
+/// Interpreta texto `HH:MM` ou `HH:MM:SS` em segundos desde meia-noite (`0..=86399`).
+#[must_use]
+pub fn parse_time_seconds(raw: &str) -> Option<u32> {
+    let s = raw.trim();
+    let parts: Vec<&str> = s.split(':').collect();
+    if !(2..=3).contains(&parts.len()) {
+        return None;
+    }
+    let h: u32 = parts[0].trim().parse().ok()?;
+    let m: u32 = parts[1].trim().parse().ok()?;
+    let sec: u32 = if parts.len() == 3 {
+        parts[2].trim().parse().ok()?
+    } else {
+        0
+    };
+    if h >= 24 || m >= 60 || sec >= 60 {
+        return None;
+    }
+    Some(h * 3600 + m * 60 + sec)
+}
+
+/// Interpreta duração `[H]:MM(:SS)` (aceitando horas >= 24 e sinal `-`) em segundos totais.
+#[must_use]
+pub fn parse_duration_seconds(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    let (neg, body) = if let Some(rest) = trimmed.strip_prefix('-') {
+        (true, rest.trim())
+    } else {
+        (false, trimmed)
+    };
+    let parts: Vec<&str> = body.split(':').collect();
+    if !(2..=3).contains(&parts.len()) {
+        return None;
+    }
+    let h: i64 = parts[0].trim().parse().ok()?;
+    let m: i64 = parts[1].trim().parse().ok()?;
+    let sec: i64 = if parts.len() == 3 {
+        parts[2].trim().parse().ok()?
+    } else {
+        0
+    };
+    if h < 0 || !(0..60).contains(&m) || !(0..60).contains(&sec) {
+        return None;
+    }
+    let total = h * 3600 + m * 60 + sec;
+    Some(if neg { -total } else { total })
+}
+
+/// Interpreta data e hora combinados (`dd/mm/aaaa hh:mm(:ss)` ou `YYYY-MM-DD(T| )hh:mm(:ss)`).
+#[must_use]
+pub fn parse_datetime_value(raw: &str, default_year: i32) -> Option<(NaiveDate, u32)> {
+    let s = raw.trim();
+    let (d_str, t_str) = s.split_once('T').or_else(|| s.split_once(' '))?;
+    let date = NaiveDate::parse_user_input(d_str.trim(), default_year).ok()?;
+    let seconds = parse_time_seconds(t_str.trim())?;
+    Some((date, seconds))
 }
 
 /// Interpreta texto bruto para um `ScalarKind`, preservando em `Value::Invalid` se inválido.
@@ -172,13 +307,22 @@ pub fn parse_raw_for_kind(raw: &str, target: ScalarKind, default_year: i32) -> V
                 target,
             },
         },
-        ScalarKind::Date => match NaiveDate::parse_user_input(trimmed, default_year) {
-            Ok(d) => Value::Date(d),
-            Err(_) => Value::Invalid {
-                raw: raw.to_string(),
-                target,
-            },
-        },
+        ScalarKind::Date => {
+            if let Some((date, seconds)) = parse_datetime_value(trimmed, default_year) {
+                Value::DateTime { date, seconds }
+            } else if let Ok(d) = NaiveDate::parse_user_input(trimmed, default_year) {
+                Value::Date(d)
+            } else if let Some(sec) = parse_time_seconds(trimmed) {
+                Value::Time(sec)
+            } else if let Some(dur) = parse_duration_seconds(trimmed) {
+                Value::Duration(dur)
+            } else {
+                Value::Invalid {
+                    raw: raw.to_string(),
+                    target,
+                }
+            }
+        }
         ScalarKind::Boolean => match trimmed.to_lowercase().as_str() {
             "true" | "1" | "sim" | "s" | "verdadeiro" | "v" | "yes" => Value::Boolean(true),
             "false" | "0" | "nao" | "não" | "n" | "falso" | "f" | "no" => Value::Boolean(false),

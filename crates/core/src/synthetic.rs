@@ -78,10 +78,7 @@ pub fn build_order_schema() -> (Schema, OrderSchemaIds) {
     f_item_qtde.format.number_format = Some(NumberFormat::Integer);
     let mut f_item_unit = FieldDef::scalar("Unitário", ScalarKind::Number);
     f_item_unit.id = FieldId::from_u128(203);
-    f_item_unit.format.number_format = Some(NumberFormat::Currency {
-        symbol: "R$".to_string(),
-        decimals: 2,
-    });
+    f_item_unit.format.number_format = Some(NumberFormat::currency("R$", 2));
     let mut f_item_lotes = FieldDef::list("Lotes", lote_type.id);
     f_item_lotes.id = FieldId::from_u128(204);
 
@@ -103,10 +100,7 @@ pub fn build_order_schema() -> (Schema, OrderSchemaIds) {
     f_pag_parc.format.number_format = Some(NumberFormat::Integer);
     let mut f_pag_val = FieldDef::scalar("Valor", ScalarKind::Number);
     f_pag_val.id = FieldId::from_u128(303);
-    f_pag_val.format.number_format = Some(NumberFormat::Currency {
-        symbol: "R$".to_string(),
-        decimals: 2,
-    });
+    f_pag_val.format.number_format = Some(NumberFormat::currency("R$", 2));
 
     let mut pag_type = TypeDef::new(
         "Pagamentos",
@@ -154,10 +148,7 @@ pub fn build_order_schema() -> (Schema, OrderSchemaIds) {
     types.insert(pag_type.id, pag_type.clone());
     types.insert(anexo_type.id, anexo_type.clone());
 
-    let schema = Schema {
-        root_type: root_type.id,
-        types,
-    };
+    let schema = Schema::from_types(root_type.id, types);
     let ids = OrderSchemaIds {
         root_type: root_type.id,
         ped_num: f_ped_num.id,
@@ -392,10 +383,7 @@ pub fn build_order_schema_en() -> (Schema, OrderSchemaIds) {
     f_item_qtde.format.number_format = Some(NumberFormat::Integer);
     let mut f_item_unit = FieldDef::scalar("Unit Price", ScalarKind::Number);
     f_item_unit.id = FieldId::from_u128(203);
-    f_item_unit.format.number_format = Some(NumberFormat::Currency {
-        symbol: "$".to_string(),
-        decimals: 2,
-    });
+    f_item_unit.format.number_format = Some(NumberFormat::currency("$", 2));
     let mut f_item_lotes = FieldDef::list("Batches", lote_type.id);
     f_item_lotes.id = FieldId::from_u128(204);
 
@@ -417,10 +405,7 @@ pub fn build_order_schema_en() -> (Schema, OrderSchemaIds) {
     f_pag_parc.format.number_format = Some(NumberFormat::Integer);
     let mut f_pag_val = FieldDef::scalar("Amount", ScalarKind::Number);
     f_pag_val.id = FieldId::from_u128(303);
-    f_pag_val.format.number_format = Some(NumberFormat::Currency {
-        symbol: "$".to_string(),
-        decimals: 2,
-    });
+    f_pag_val.format.number_format = Some(NumberFormat::currency("$", 2));
 
     let mut pag_type = TypeDef::new(
         "Payments",
@@ -469,10 +454,7 @@ pub fn build_order_schema_en() -> (Schema, OrderSchemaIds) {
     types.insert(pag_type.id, pag_type.clone());
     types.insert(anexo_type.id, anexo_type.clone());
 
-    let schema = Schema {
-        root_type: root_type.id,
-        types,
-    };
+    let schema = Schema::from_types(root_type.id, types);
     let ids = OrderSchemaIds {
         root_type: root_type.id,
         ped_num: f_ped_num.id,

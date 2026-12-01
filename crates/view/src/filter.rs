@@ -153,6 +153,18 @@ fn eval_condition(val: &Value, kind: ScalarKind, cond: &FilterCondition) -> bool
             match (val, &parsed_rhs) {
                 (Value::Number(a), Value::Number(b)) => compare_ord(a.cmp(b), op),
                 (Value::Date(a), Value::Date(b)) => compare_ord(a.cmp(b), op),
+                (Value::Time(a), Value::Time(b)) => compare_ord(a.cmp(b), op),
+                (
+                    Value::DateTime {
+                        date: da,
+                        seconds: sa,
+                    },
+                    Value::DateTime {
+                        date: db,
+                        seconds: sb,
+                    },
+                ) => compare_ord(da.cmp(db).then_with(|| sa.cmp(sb)), op),
+                (Value::Duration(a), Value::Duration(b)) => compare_ord(a.cmp(b), op),
                 (Value::Boolean(a), Value::Boolean(b)) => compare_ord(a.cmp(b), op),
                 (Value::Text(a), Value::Text(b)) => {
                     compare_ord(a.to_lowercase().cmp(&b.to_lowercase()), op)

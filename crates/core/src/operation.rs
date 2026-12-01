@@ -18,9 +18,9 @@
 //! Operações serializáveis sobre dados, schema e formatação.
 
 use crate::format_model::Format;
-use crate::ids::{CellAddress, FieldId, OperationId, RecordId, TypeId};
+use crate::ids::{CellAddress, CustomFormatId, FieldId, OperationId, RecordId, TypeId};
 use crate::record::RecordSubtree;
-use crate::schema::{FieldDef, FieldKind, TypeDef};
+use crate::schema::{ColumnGroup, CustomFormatDef, FieldDef, FieldKind, ListOption, TypeDef};
 use crate::value::Value;
 use serde::{Deserialize, Serialize};
 
@@ -124,6 +124,22 @@ pub enum SchemaOp {
     },
     RemoveRecordType {
         type_id: TypeId,
+    },
+    SetColumnGroups {
+        groups: Vec<ColumnGroup>,
+    },
+    SetFieldListOptions {
+        type_id: TypeId,
+        field_id: FieldId,
+        options: Vec<ListOption>,
+    },
+    AddCustomFormat(CustomFormatDef),
+    RenameCustomFormat {
+        id: CustomFormatId,
+        new_name: String,
+    },
+    RemoveCustomFormat {
+        id: CustomFormatId,
     },
 }
 

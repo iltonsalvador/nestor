@@ -27,11 +27,25 @@ pub use cache::ViewCache;
 pub use filter::{ColumnFilter, FilterCondition, FilterOp};
 pub use sort::{BlockSort, SortDirection};
 
-use nestor_core::{CellAddress, FieldId, RecordId, Schema, TypeId};
+use nestor_core::{CellAddress, ColumnGroupId, FieldId, RecordId, Schema, TypeId};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-/// Seleção ativa na grade.
+/// Intervalo retangular de células (âncora e foco).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CellRange {
+    pub anchor: CellAddress,
+    pub focus: CellAddress,
+}
+
+impl CellRange {
+    #[must_use]
+    pub const fn new(anchor: CellAddress, focus: CellAddress) -> Self {
+        Self { anchor, focus }
+    }
+}
+
+/// Seleção ativa na grade (suporta múltiplos intervalos e colunas entre blocos).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Selection {
     Cell(CellAddress),
@@ -39,11 +53,9 @@ pub enum Selection {
         anchor: CellAddress,
         focus: CellAddress,
     },
+    MultiRanges(Vec<CellRange>),
     Records(Vec<RecordId>),
-    Columns {
-        type_id: TypeId,
-        fields: Vec<FieldId>,
-    },
+    Columns(Vec<(TypeId, FieldId)>),
 }
 
 impl Selection {
@@ -52,7 +64,30 @@ impl Selection {
         match self {
             Self::Cell(c) => Some(*c),
             Self::VisualRange { focus, .. } => Some(*focus),
-            Self::Records(_) | Self::Columns { .. } => None,
+            Self::MultiRanges(ranges) => ranges.last().map(|r| r.focus),
+            Self::Records(_) | Self::Columns(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub fn all_ranges(&self) -> Vec<CellRange> {
+        match self {
+            Self::Cell(c) => vec![CellRange::new(*c, *c)],
+            Self::VisualRange { anchor, focus } => vec![CellRange::new(*anchor, *focus)],
+            Self::MultiRanges(ranges) => ranges.clone(),
+            Self::Records(_) | Self::Columns(_) => Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn is_multi(&self) -> bool {
+        match self {
+            Self::Cell(_) => false,
+            Self::VisualRange { anchor, focus } => anchor != focus,
+            Self::MultiRanges(ranges) => {
+                ranges.len() > 1 || ranges.iter().any(|r| r.anchor != r.focus)
+            }
+            Self::Records(_) | Self::Columns(_) => true,
         }
     }
 }
@@ -61,6 +96,8 @@ impl Selection {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ViewState {
     pub collapsed_blocks: HashSet<FieldId>,
+    #[serde(default)]
+    pub collapsed_column_groups: HashSet<ColumnGroupId>,
     pub filters: HashMap<FieldId, ColumnFilter>,
     pub sorts: HashMap<TypeId, BlockSort>,
     pub aggregations: HashMap<FieldId, Vec<AggKind>>,
@@ -122,5 +159,80 @@ impl ViewState {
 
     pub fn unhide_all_records(&mut self) {
         self.hidden_records.clear();
+    }
+
+    pub fn collapse_other_blocks(&mut self, schema: &Schema, keep_type_id: TypeId) {
+        let ancestor_keep: HashSet<TypeId> = {
+            let mut set = HashSet::new();
+            let mut cur = Some(keep_type_id);
+            let mut guard = 0usize;
+            while let Some(tid) = cur {
+                set.insert(tid);
+                cur = schema.parent_of_type(tid).map(|(p, _)| p);
+                guard += 1;
+                if guard > schema.types.len() {
+                    break;
+                }
+            }
+            set
+        };
+        for (tid, fid) in schema.preorder_types() {
+            if let Some(id) = fid {
+                if ancestor_keep.contains(&tid) {
+                    self.collapsed_blocks.remove(&id);
+                } else {
+                    self.collapsed_blocks.insert(id);
+                }
+            }
+        }
+    }
+
+    pub fn toggle_column_group(&mut self, group_id: ColumnGroupId) {
+        if !self.collapsed_column_groups.remove(&group_id) {
+            self.collapsed_column_groups.insert(group_id);
+        }
+    }
+
+    pub fn collapse_all_column_groups(&mut self, schema: &Schema) {
+        for g in &schema.column_groups {
+            self.collapsed_column_groups.insert(g.id);
+        }
+    }
+
+    pub fn expand_all_column_groups(&mut self) {
+        self.collapsed_column_groups.clear();
+    }
+
+    pub fn set_column_groups_to_level(
+        &mut self,
+        schema: &Schema,
+        type_id_filter: Option<TypeId>,
+        max_level: usize,
+    ) {
+        for g in &schema.column_groups {
+            if let Some(tid) = type_id_filter {
+                if g.type_id != tid {
+                    continue;
+                }
+            }
+            let depth = schema.group_depth_of(g.id);
+            if depth >= max_level {
+                self.collapsed_column_groups.insert(g.id);
+            } else {
+                self.collapsed_column_groups.remove(&g.id);
+            }
+        }
+    }
+
+    /// Retorna o conjunto de `FieldId` ocultos por grupos de colunas recolhidos (R65/R69).
+    #[must_use]
+    pub fn hidden_fields_by_collapsed_groups(&self, schema: &Schema) -> HashSet<FieldId> {
+        let mut hidden = HashSet::new();
+        for g in &schema.column_groups {
+            if self.collapsed_column_groups.contains(&g.id) {
+                hidden.extend(g.fields.iter().copied());
+            }
+        }
+        hidden
     }
 }

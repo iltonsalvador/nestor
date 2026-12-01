@@ -31,7 +31,7 @@ use std::path::Path;
 use thiserror::Error;
 
 pub const DOCUMENT_EXTENSION: &str = "eda";
-pub const FORMAT_VERSION: i64 = 1;
+pub const FORMAT_VERSION: i64 = 3;
 pub const DOCUMENT_MODE_LOCAL: &str = "local";
 /// Número mágico SQLite (`"EDA1"` = 0x45444131).
 pub const SQLITE_APP_ID: i32 = 0x4544_4131;

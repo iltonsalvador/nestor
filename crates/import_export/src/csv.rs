@@ -156,10 +156,7 @@ pub fn import_csv_new_document_with_col_prefix(
     let root_id = root_td.id;
     let mut types = HashMap::new();
     types.insert(root_id, root_td);
-    let schema = Schema {
-        root_type: root_id,
-        types,
-    };
+    let schema = Schema::from_types(root_id, types);
 
     let mut doc = Document::from_parts(title, schema);
     let default_year = NaiveDate::current_system_year();

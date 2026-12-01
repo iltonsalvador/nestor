@@ -32,13 +32,22 @@ pub mod value;
 pub use date::NaiveDate;
 pub use decimal::Decimal;
 pub use document::{Document, RecordKey};
-pub use format_model::{Alignment, ColorRgba, DateFormat, Format, NumberFormat};
+pub use format_model::{
+    Alignment, BoolFormat, ColorRgba, CurrencyPosition, DateFormat, Format, NegativeStyle,
+    NumberFormat, SpecialFormat,
+};
 pub use history::{OperationError, UndoHistory};
-pub use ids::{CellAddress, FieldId, OperationId, RecordId, TypeId};
+pub use ids::{CellAddress, ColumnGroupId, CustomFormatId, FieldId, OperationId, RecordId, TypeId};
 pub use operation::{ChangeInvalidation, DataOp, FormatOp, Operation, OperationEnvelope, SchemaOp};
 pub use record::{Record, RecordSubtree};
-pub use schema::{FieldDef, FieldKind, ScalarKind, Schema, SchemaError, TypeDef};
-pub use value::{parse_raw_for_kind, Value};
+pub use schema::{
+    ColumnGroup, CustomFormatDef, FieldDef, FieldKind, ListOption, ScalarKind, Schema, SchemaError,
+    TypeDef,
+};
+pub use value::{
+    format_duration_hms, format_time_hm, format_time_hms, parse_datetime_value,
+    parse_duration_seconds, parse_raw_for_kind, parse_time_seconds, Value,
+};
 
 #[cfg(test)]
 mod tests {
@@ -181,5 +190,68 @@ mod tests {
         assert_eq!(doc.total_records(), total_before);
         hist.redo(&mut doc).unwrap();
         assert!(doc.total_records() < total_before);
+    }
+
+    #[test]
+    fn column_group_r68_and_duplicate_field_name() {
+        let (mut doc, ids) = build_demo_document();
+        let mut hist = UndoHistory::new();
+        let grp = ColumnGroup {
+            id: ColumnGroupId::new(),
+            type_id: ids.item_type,
+            fields: vec![ids.item_prod, ids.item_qtde],
+            summary_on_left: false,
+        };
+        hist.apply(
+            &mut doc,
+            Operation::Schema(SchemaOp::SetColumnGroups { groups: vec![grp] }),
+            "Agrupar",
+        )
+        .unwrap();
+
+        // Duplicado no mesmo bloco deve falhar.
+        let dup = FieldDef::scalar("Produto", ScalarKind::Text);
+        assert!(matches!(
+            hist.apply(
+                &mut doc,
+                Operation::Schema(SchemaOp::AddField {
+                    type_id: ids.item_type,
+                    field: dup,
+                    index: 0,
+                }),
+                "Dup",
+            ),
+            Err(OperationError::Schema(SchemaError::DuplicateFieldName(_)))
+        ));
+
+        // Coluna inserida estritamente dentro do grupo (index 1 entre item_prod e item_qtde) entra nele (R68).
+        let mid = FieldDef::scalar("SKU", ScalarKind::Text);
+        let mid_id = mid.id;
+        hist.apply(
+            &mut doc,
+            Operation::Schema(SchemaOp::AddField {
+                type_id: ids.item_type,
+                field: mid,
+                index: 1,
+            }),
+            "Add inside",
+        )
+        .unwrap();
+        assert!(doc.schema.column_groups[0].fields.contains(&mid_id));
+
+        // Coluna inserida na borda esquerda (index 0) fica de fora (R68).
+        let edge = FieldDef::scalar("Cod", ScalarKind::Text);
+        let edge_id = edge.id;
+        hist.apply(
+            &mut doc,
+            Operation::Schema(SchemaOp::AddField {
+                type_id: ids.item_type,
+                field: edge,
+                index: 0,
+            }),
+            "Add edge",
+        )
+        .unwrap();
+        assert!(!doc.schema.column_groups[0].fields.contains(&edge_id));
     }
 }
