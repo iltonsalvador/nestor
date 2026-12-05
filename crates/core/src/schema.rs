@@ -105,6 +105,8 @@ pub struct FieldDef {
     pub width: Option<u32>,
     #[serde(default)]
     pub list_options: Vec<ListOption>,
+    #[serde(default)]
+    pub formula: Option<String>,
 }
 
 impl FieldDef {
@@ -117,6 +119,7 @@ impl FieldDef {
             format: Format::default(),
             width: None,
             list_options: Vec::new(),
+            formula: None,
         }
     }
 
@@ -129,12 +132,18 @@ impl FieldDef {
             format: Format::default(),
             width: None,
             list_options: Vec::new(),
+            formula: None,
         }
     }
 
     #[must_use]
     pub fn is_scalar(&self) -> bool {
         matches!(self.kind, FieldKind::Scalar(_))
+    }
+
+    #[must_use]
+    pub fn is_calculated(&self) -> bool {
+        self.is_scalar() && self.formula.is_some()
     }
 
     #[must_use]

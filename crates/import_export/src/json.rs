@@ -226,28 +226,47 @@ pub fn import_json(
 
 /// Exporta o documento (ou apenas os registros visíveis se `cache` for informado) em JSON hierárquico.
 pub fn export_json(doc: &Document, cache: Option<&ViewCache>) -> Result<String, ImportExportError> {
+    let fallback_eval = if cache.is_none() {
+        Some(nestor_formulas::EvalCache::new(doc))
+    } else {
+        None
+    };
     let roots = match cache {
         Some(c) => &c.visible_roots,
         None => &doc.root_records,
     };
     let mut arr = Vec::with_capacity(roots.len());
     for &rid in roots {
-        if let Some(val) = export_record(doc, cache, rid) {
+        if let Some(val) = export_record(doc, cache, fallback_eval.as_ref(), rid) {
             arr.push(val);
         }
     }
     Ok(serde_json::to_string_pretty(&JsonVal::Array(arr))?)
 }
 
-fn export_record(doc: &Document, cache: Option<&ViewCache>, rid: RecordId) -> Option<JsonVal> {
+fn export_record(
+    doc: &Document,
+    cache: Option<&ViewCache>,
+    fallback_eval: Option<&nestor_formulas::EvalCache>,
+    rid: RecordId,
+) -> Option<JsonVal> {
     let rec = doc.record(rid)?;
     let td = doc.schema.type_def(rec.type_id)?;
     let mut map = Map::new();
     for f in &td.fields {
         match f.kind {
             FieldKind::Scalar(_) => {
-                let v = rec.get_scalar(f.id);
-                map.insert(f.name.clone(), value_to_json(v));
+                let addr = nestor_core::CellAddress::new(rid, f.id);
+                let v = match cache {
+                    Some(c) => c.eval_cell_as_value(doc, addr),
+                    None => fallback_eval
+                        .map(|ec| {
+                            ec.eval_cell(doc, &nestor_formulas::AllRecordsScope, addr, false)
+                                .to_core_value()
+                        })
+                        .unwrap_or_else(|| rec.get_scalar(f.id).clone()),
+                };
+                map.insert(f.name.clone(), value_to_json(&v));
             }
             FieldKind::List { .. } => {
                 let children = match cache {
@@ -256,7 +275,7 @@ fn export_record(doc: &Document, cache: Option<&ViewCache>, rid: RecordId) -> Op
                 };
                 let mut child_arr = Vec::with_capacity(children.len());
                 for &cid in children {
-                    if let Some(cv) = export_record(doc, cache, cid) {
+                    if let Some(cv) = export_record(doc, cache, fallback_eval, cid) {
                         child_arr.push(cv);
                     }
                 }

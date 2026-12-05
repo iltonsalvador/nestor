@@ -1,0 +1,224 @@
+// Copyright (C) 2026 Ilton Salvador
+//
+// This file is part of nestor.
+//
+// nestor is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// nestor is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with nestor.  If not, see <https://www.gnu.org/licenses/>.
+
+//! Grafo de dependências por coluna (DAG), detecção de ciclos e metadados de invalidação (F27).
+
+use crate::ast::{CompiledExpr, FieldRef, FormulaLocale};
+use crate::catalog::func_meta;
+use crate::parser::parse_formula;
+use crate::translate::compile_parsed_expr;
+use nestor_core::{FieldId, Schema, TypeId};
+use std::collections::{HashMap, HashSet, VecDeque};
+
+#[derive(Clone, Debug, Default)]
+pub struct ColumnMeta {
+    pub deps: HashSet<FieldId>,
+    pub uses_visible_scope: bool,
+    pub uses_sibling_position: bool,
+    pub is_volatile: bool,
+    pub all_blocks: HashSet<TypeId>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DependencyGraph {
+    /// `field_id -> colunas das quais `field_id` depende`.
+    pub dependencies: HashMap<FieldId, HashSet<FieldId>>,
+    /// `source_field_id -> colunas calculadas que dependem de `source_field_id``.
+    pub dependents: HashMap<FieldId, HashSet<FieldId>>,
+    /// Metadados estáticos por coluna calculada.
+    pub meta: HashMap<FieldId, ColumnMeta>,
+}
+
+impl DependencyGraph {
+    #[must_use]
+    pub fn from_schema(schema: &Schema) -> Self {
+        let mut graph = Self::default();
+        for (tid, td) in &schema.types {
+            for f in td.scalar_fields() {
+                if let Some(canon) = &f.formula {
+                    if let Ok(parsed) = parse_formula(canon, FormulaLocale::Canonical) {
+                        if let Ok(expr) = compile_parsed_expr(&parsed, *tid, schema) {
+                            let m = analyze_expr(&expr, *tid, schema);
+                            for &dep in &m.deps {
+                                graph.dependencies.entry(f.id).or_default().insert(dep);
+                                graph.dependents.entry(dep).or_default().insert(f.id);
+                            }
+                            graph.meta.insert(f.id, m);
+                        }
+                    }
+                }
+            }
+        }
+        graph
+    }
+
+    /// Verifica se atribuir `new_deps` à coluna `target_field` criaria ciclo direto ou transitivo.
+    #[must_use]
+    pub fn would_cycle(&self, target_field: FieldId, new_deps: &HashSet<FieldId>) -> bool {
+        if new_deps.contains(&target_field) {
+            return true;
+        }
+        // BFS partindo de cada nova dependência `d` seguindo `self.dependencies`: se alcançar `target_field`, há ciclo.
+        let mut visited = HashSet::new();
+        let mut queue: VecDeque<FieldId> = new_deps.iter().copied().collect();
+        while let Some(cur) = queue.pop_front() {
+            if cur == target_field {
+                return true;
+            }
+            if !visited.insert(cur) {
+                continue;
+            }
+            if let Some(next_deps) = self.dependencies.get(&cur) {
+                for &d in next_deps {
+                    if !visited.contains(&d) {
+                        queue.push_back(d);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Retorna todas as colunas calculadas dependentes transitivas de `changed_fields` (em ordem topológica aproximada BFS).
+    #[must_use]
+    pub fn transitive_dependents(&self, changed_fields: &[FieldId]) -> Vec<FieldId> {
+        let mut visited = HashSet::new();
+        let mut queue: VecDeque<FieldId> = VecDeque::new();
+        for &fid in changed_fields {
+            if let Some(deps) = self.dependents.get(&fid) {
+                for &d in deps {
+                    if visited.insert(d) {
+                        queue.push_back(d);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        while let Some(cur) = queue.pop_front() {
+            out.push(cur);
+            if let Some(deps) = self.dependents.get(&cur) {
+                for &d in deps {
+                    if visited.insert(d) {
+                        queue.push_back(d);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn visible_scope_columns(&self) -> Vec<FieldId> {
+        self.meta
+            .iter()
+            .filter(|(_, m)| m.uses_visible_scope)
+            .map(|(fid, _)| *fid)
+            .collect()
+    }
+
+    #[must_use]
+    pub fn volatile_columns(&self) -> Vec<FieldId> {
+        self.meta
+            .iter()
+            .filter(|(_, m)| m.is_volatile)
+            .map(|(fid, _)| *fid)
+            .collect()
+    }
+
+    #[must_use]
+    pub fn sibling_position_columns_for_type(
+        &self,
+        schema: &Schema,
+        type_id: TypeId,
+    ) -> Vec<FieldId> {
+        let Some(td) = schema.type_def(type_id) else {
+            return Vec::new();
+        };
+        td.scalar_fields()
+            .filter(|f| {
+                self.meta
+                    .get(&f.id)
+                    .is_some_and(|m| m.uses_sibling_position)
+            })
+            .map(|f| f.id)
+            .collect()
+    }
+}
+
+#[must_use]
+pub fn analyze_expr(expr: &CompiledExpr, context_type: TypeId, schema: &Schema) -> ColumnMeta {
+    let mut meta = ColumnMeta::default();
+    walk_expr(expr, context_type, schema, &mut meta);
+    meta
+}
+
+fn walk_expr(expr: &CompiledExpr, context_type: TypeId, schema: &Schema, meta: &mut ColumnMeta) {
+    match expr {
+        CompiledExpr::Number(_)
+        | CompiledExpr::Text(_)
+        | CompiledExpr::Boolean(_)
+        | CompiledExpr::Error(_)
+        | CompiledExpr::AllUnresolved => {}
+        CompiledExpr::Ref(r) => match r {
+            FieldRef::SameRow(fid) => {
+                meta.deps.insert(*fid);
+            }
+            FieldRef::Scoped {
+                target_type: _,
+                field_id,
+            } => {
+                meta.deps.insert(*field_id);
+            }
+            FieldRef::Collection(coll_fid) => {
+                meta.deps.insert(*coll_fid);
+            }
+            FieldRef::UnresolvedRef => {}
+        },
+        CompiledExpr::All {
+            target_type,
+            field_id,
+        } => {
+            meta.deps.insert(*field_id);
+            meta.all_blocks.insert(*target_type);
+        }
+        CompiledExpr::Unary { expr, .. } | CompiledExpr::Percent(expr) => {
+            walk_expr(expr, context_type, schema, meta);
+        }
+        CompiledExpr::Binary { left, right, .. } => {
+            walk_expr(left, context_type, schema, meta);
+            walk_expr(right, context_type, schema, meta);
+        }
+        CompiledExpr::Call { func, args } => {
+            let fm = func_meta(*func);
+            meta.uses_visible_scope |= fm.uses_visible_scope;
+            meta.uses_sibling_position |= fm.uses_sibling_position;
+            meta.is_volatile |= fm.is_volatile;
+            if *func == crate::catalog::FuncId::RunningSum {
+                meta.uses_sibling_position = true;
+                // Depende da ordem física dos irmãos do mesmo tipo.
+                if let Some(td) = schema.type_def(context_type) {
+                    for f in td.scalar_fields() {
+                        let _ = f;
+                    }
+                }
+            }
+            for a in args {
+                walk_expr(a, context_type, schema, meta);
+            }
+        }
+    }
+}

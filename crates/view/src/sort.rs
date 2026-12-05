@@ -18,6 +18,7 @@
 //! Ordenação não destrutiva por bloco.
 
 use nestor_core::{Document, FieldId, RecordId};
+use nestor_formulas::EvalValue;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
@@ -35,26 +36,48 @@ pub struct BlockSort {
 
 /// Ordena um slice de `RecordId` usando um campo escalar, mantendo valores vazios sempre por último.
 pub fn sort_record_ids(doc: &Document, ids: &mut [RecordId], sort: BlockSort) {
-    ids.sort_by(|&a_id, &b_id| {
-        let va = doc.record(a_id).map(|r| r.get_scalar(sort.field_id));
-        let vb = doc.record(b_id).map(|r| r.get_scalar(sort.field_id));
-        match (va, vb) {
-            (Some(a), Some(b)) => {
-                if a.is_null() && b.is_null() {
-                    Ordering::Equal
-                } else if a.is_null() {
-                    Ordering::Greater
-                } else if b.is_null() {
-                    Ordering::Less
-                } else {
-                    let ord = a.cmp_for_sort(b);
-                    match sort.direction {
-                        SortDirection::Asc => ord,
-                        SortDirection::Desc => ord.reverse(),
-                    }
-                }
+    sort_record_ids_with(ids, sort.direction, |rid| {
+        doc.record(rid)
+            .map(|r| EvalValue::from_core_value(r.get_scalar(sort.field_id)))
+            .unwrap_or(EvalValue::Null)
+    });
+}
+
+/// Ordena um slice de `RecordId` usando um avaliador arbitrário (`EvalValue`), mantendo erros ao fim e vazios por último (F37).
+pub fn sort_record_ids_with<F>(ids: &mut [RecordId], direction: SortDirection, mut eval_fn: F)
+where
+    F: FnMut(RecordId) -> EvalValue,
+{
+    let mut keyed: Vec<(RecordId, EvalValue)> = ids
+        .iter()
+        .copied()
+        .map(|rid| {
+            let v = eval_fn(rid);
+            (rid, v)
+        })
+        .collect();
+    keyed.sort_by(|(_, a), (_, b)| {
+        if a.is_null() && b.is_null() {
+            Ordering::Equal
+        } else if a.is_null() {
+            Ordering::Greater
+        } else if b.is_null() {
+            Ordering::Less
+        } else if a.is_error() && !b.is_error() {
+            Ordering::Greater
+        } else if !a.is_error() && b.is_error() {
+            Ordering::Less
+        } else if a.is_error() && b.is_error() {
+            a.cmp_for_sort(b)
+        } else {
+            let ord = a.cmp_for_sort(b);
+            match direction {
+                SortDirection::Asc => ord,
+                SortDirection::Desc => ord.reverse(),
             }
-            _ => Ordering::Equal,
         }
     });
+    for (slot, (rid, _)) in ids.iter_mut().zip(keyed) {
+        *slot = rid;
+    }
 }

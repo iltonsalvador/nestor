@@ -1,0 +1,2166 @@
+// Copyright (C) 2026 Ilton Salvador
+//
+// This file is part of nestor.
+//
+// nestor is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// nestor is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with nestor.  If not, see <https://www.gnu.org/licenses/>.
+
+//! Avaliador incremental, `EvalCache`, índice hash O(1) para `BUSCAR`/`TUDO` e execução das funções (F11–F19, F27–F33).
+#![allow(clippy::too_many_arguments)]
+
+use crate::ast::{BinaryOp, CompiledExpr, FieldRef, FormulaLocale, UnaryOp};
+use crate::catalog::FuncId;
+use crate::dag::DependencyGraph;
+use crate::error::FormulaError;
+use crate::parser::parse_formula;
+use crate::translate::compile_parsed_expr;
+use crate::value::{EvalValue, LookupKey};
+use nestor_core::{
+    CellAddress, CellOverride, ChangeInvalidation, Decimal, Document, FieldId, NaiveDate, RecordId,
+    TypeId,
+};
+use nestor_format::{apply_custom_format, localized_to_canonical, NumberLocale};
+use std::collections::{HashMap, HashSet};
+use std::sync::RwLock;
+
+/// Abstração de visibilidade (desacopla `nestor-formulas` de `nestor-view`).
+pub trait VisibilityScope {
+    fn visible_roots<'a>(&'a self, doc: &'a Document) -> &'a [RecordId];
+    fn visible_children<'a>(
+        &'a self,
+        doc: &'a Document,
+        parent_id: RecordId,
+        collection_field: FieldId,
+    ) -> &'a [RecordId];
+}
+
+#[derive(Copy, Clone, Debug, Default)]
+pub struct AllRecordsScope;
+
+impl VisibilityScope for AllRecordsScope {
+    fn visible_roots<'a>(&'a self, doc: &'a Document) -> &'a [RecordId] {
+        &doc.root_records
+    }
+
+    fn visible_children<'a>(
+        &'a self,
+        doc: &'a Document,
+        parent_id: RecordId,
+        collection_field: FieldId,
+    ) -> &'a [RecordId] {
+        doc.record(parent_id)
+            .map(|r| r.children(collection_field))
+            .unwrap_or(&[])
+    }
+}
+
+#[derive(Clone, Debug)]
+struct EvalCacheState {
+    dag: DependencyGraph,
+    schema_built: bool,
+    column_exprs: HashMap<FieldId, (TypeId, String, CompiledExpr)>,
+    override_exprs: HashMap<CellAddress, (TypeId, String, CompiledExpr)>,
+    values: HashMap<CellAddress, EvalValue>,
+    records_by_type: HashMap<TypeId, Vec<RecordId>>,
+    lookup_indexes: HashMap<(TypeId, FieldId), HashMap<LookupKey, Vec<usize>>>,
+    volatile_date: NaiveDate,
+    volatile_time_secs: u32,
+}
+
+impl Default for EvalCacheState {
+    fn default() -> Self {
+        let (d, s) = NaiveDate::now_utc();
+        Self {
+            dag: DependencyGraph::default(),
+            schema_built: false,
+            column_exprs: HashMap::new(),
+            override_exprs: HashMap::new(),
+            values: HashMap::new(),
+            records_by_type: HashMap::new(),
+            lookup_indexes: HashMap::new(),
+            volatile_date: d,
+            volatile_time_secs: s,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct EvalCache {
+    inner: RwLock<EvalCacheState>,
+}
+
+impl Clone for EvalCache {
+    fn clone(&self) -> Self {
+        let st = self.inner.read().unwrap().clone();
+        Self {
+            inner: RwLock::new(st),
+        }
+    }
+}
+
+impl EvalCache {
+    #[must_use]
+    pub fn new(doc: &Document) -> Self {
+        let cache = Self::default();
+        cache.rebuild_schema(doc);
+        cache
+    }
+
+    pub fn rebuild_schema(&self, doc: &Document) {
+        let mut st = self.inner.write().unwrap();
+        st.dag = DependencyGraph::from_schema(&doc.schema);
+        st.column_exprs.clear();
+        for (tid, td) in &doc.schema.types {
+            for f in td.scalar_fields() {
+                if let Some(canon) = &f.formula {
+                    let expr = parse_formula(canon, FormulaLocale::Canonical)
+                        .ok()
+                        .and_then(|p| compile_parsed_expr(&p, *tid, &doc.schema).ok())
+                        .unwrap_or(CompiledExpr::Error(FormulaError::Value));
+                    st.column_exprs.insert(f.id, (*tid, canon.clone(), expr));
+                }
+            }
+        }
+        st.override_exprs.clear();
+        st.values.clear();
+        st.records_by_type.clear();
+        st.lookup_indexes.clear();
+        st.schema_built = true;
+    }
+
+    pub fn refresh_volatiles(&self) {
+        let mut st = self.inner.write().unwrap();
+        let (d, s) = NaiveDate::now_utc();
+        st.volatile_date = d;
+        st.volatile_time_secs = s;
+        let volatile_cols: HashSet<FieldId> = st.dag.volatile_columns().into_iter().collect();
+        if !volatile_cols.is_empty() {
+            let trans: HashSet<FieldId> = st
+                .dag
+                .transitive_dependents(&volatile_cols.iter().copied().collect::<Vec<_>>())
+                .into_iter()
+                .collect();
+            st.values.retain(|addr, _| {
+                !volatile_cols.contains(&addr.field_id) && !trans.contains(&addr.field_id)
+            });
+        }
+    }
+
+    #[must_use]
+    pub fn dag(&self) -> DependencyGraph {
+        self.inner.read().unwrap().dag.clone()
+    }
+
+    /// Invalida caches seletivamente conforme a operação aplicada e retorna campos calculados afetados.
+    pub fn invalidate_on_change(&self, doc: &Document, inv: &ChangeInvalidation) -> Vec<FieldId> {
+        if inv.full_rebuild || inv.schema_changed {
+            self.rebuild_schema(doc);
+            let st = self.inner.read().unwrap();
+            return st.column_exprs.keys().copied().collect();
+        }
+
+        let mut st = self.inner.write().unwrap();
+        if !st.schema_built {
+            drop(st);
+            self.rebuild_schema(doc);
+            return self
+                .inner
+                .read()
+                .unwrap()
+                .column_exprs
+                .keys()
+                .copied()
+                .collect();
+        }
+
+        if !inv.touched_collections.is_empty() {
+            st.records_by_type.clear();
+            st.lookup_indexes.clear();
+        } else {
+            for &fid in &inv.touched_fields {
+                st.lookup_indexes.retain(|(_, kfid), _| *kfid != fid);
+            }
+        }
+
+        let mut all_affected_fields: Vec<FieldId> = inv.touched_fields.clone();
+        let trans = st.dag.transitive_dependents(&inv.touched_fields);
+        for fid in trans {
+            if !all_affected_fields.contains(&fid) {
+                all_affected_fields.push(fid);
+            }
+        }
+
+        // Campos de coleção tocados também invalidam quem depende da coleção.
+        if !inv.touched_collections.is_empty() {
+            let coll_fids: Vec<FieldId> = inv.touched_collections.iter().map(|(_, f)| *f).collect();
+            let coll_trans = st.dag.transitive_dependents(&coll_fids);
+            for fid in coll_trans {
+                if !all_affected_fields.contains(&fid) {
+                    all_affected_fields.push(fid);
+                }
+            }
+            for &(_, cfid) in &inv.touched_collections {
+                if let Some((_, f)) = doc.schema.find_field(cfid) {
+                    if let Some(child_tid) = f.list_item_type() {
+                        for pfid in st
+                            .dag
+                            .sibling_position_columns_for_type(&doc.schema, child_tid)
+                        {
+                            if !all_affected_fields.contains(&pfid) {
+                                all_affected_fields.push(pfid);
+                            }
+                            for d in st.dag.transitive_dependents(&[pfid]) {
+                                if !all_affected_fields.contains(&d) {
+                                    all_affected_fields.push(d);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for &fid in &all_affected_fields {
+            st.lookup_indexes.retain(|(_, kfid), _| *kfid != fid);
+        }
+
+        // Remove overrides alterados para recompilação preguiçosa e invalida cache de valores afetados.
+        let affected_set: HashSet<FieldId> = all_affected_fields.iter().copied().collect();
+        for &rid in &inv.touched_records {
+            for &fid in &inv.touched_fields {
+                st.override_exprs.remove(&CellAddress::new(rid, fid));
+            }
+        }
+
+        // Invalida registros tocados + cadeia de ancestrais + colunas que dependem via `TUDO(...)`.
+        let mut touched_ancestors: HashSet<RecordId> = HashSet::new();
+        for &rid in &inv.touched_records {
+            let mut cur = Some(rid);
+            let mut guard = 0usize;
+            while let Some(id) = cur {
+                touched_ancestors.insert(id);
+                cur = doc.record(id).and_then(|r| r.parent.map(|(p, _)| p));
+                guard += 1;
+                if guard > 64 {
+                    break;
+                }
+            }
+        }
+        for (pid_opt, _) in &inv.touched_collections {
+            let mut cur = *pid_opt;
+            let mut guard = 0usize;
+            while let Some(id) = cur {
+                touched_ancestors.insert(id);
+                cur = doc.record(id).and_then(|r| r.parent.map(|(p, _)| p));
+                guard += 1;
+                if guard > 64 {
+                    break;
+                }
+            }
+        }
+
+        let sibling_pos_fids: HashSet<FieldId> = st
+            .dag
+            .meta
+            .iter()
+            .filter(|(_, m)| m.uses_sibling_position || !m.all_blocks.is_empty())
+            .map(|(fid, _)| *fid)
+            .collect();
+
+        // Se algum registro pai tocado possui descendentes usando ancestral[campo], invalidamos também descendentes afetados por tipo.
+        let touched_types: HashSet<TypeId> = touched_ancestors
+            .iter()
+            .filter_map(|rid| doc.record(*rid).map(|r| r.type_id))
+            .collect();
+        let has_descendant_dependent = affected_set.iter().any(|fid| {
+            st.column_exprs
+                .get(fid)
+                .is_some_and(|(tid, _, _)| !touched_types.contains(tid))
+        });
+
+        st.values.retain(|addr, _| {
+            if !affected_set.contains(&addr.field_id) {
+                return true;
+            }
+            if sibling_pos_fids.contains(&addr.field_id) || has_descendant_dependent {
+                return false;
+            }
+            !touched_ancestors.contains(&addr.record_id)
+        });
+
+        all_affected_fields
+            .into_iter()
+            .filter(|fid| st.column_exprs.contains_key(fid))
+            .collect()
+    }
+
+    pub fn invalidate_visible_dependents(&self) {
+        let mut st = self.inner.write().unwrap();
+        let vis_cols = st.dag.visible_scope_columns();
+        if vis_cols.is_empty() {
+            return;
+        }
+        let mut all: HashSet<FieldId> = vis_cols.iter().copied().collect();
+        for fid in st.dag.transitive_dependents(&vis_cols) {
+            all.insert(fid);
+        }
+        st.values.retain(|addr, _| !all.contains(&addr.field_id));
+    }
+
+    /// Avalia uma célula usando cache de leitura compartilhada primeiro.
+    #[must_use]
+    pub fn eval_cell(
+        &self,
+        doc: &Document,
+        scope: &dyn VisibilityScope,
+        addr: CellAddress,
+        is_en: bool,
+    ) -> EvalValue {
+        // Fast path com read lock para células simples ou já cacheadas.
+        {
+            let st = self.inner.read().unwrap();
+            if st.schema_built {
+                if let Some(cached) = st.values.get(&addr) {
+                    return cached.clone();
+                }
+                let has_override = doc.cell_overrides.contains_key(&addr);
+                let is_calc = st.column_exprs.contains_key(&addr.field_id);
+                if !has_override && !is_calc {
+                    return EvalValue::from_core_value(doc.cell_value(addr));
+                }
+            }
+        }
+
+        let mut st = self.inner.write().unwrap();
+        if !st.schema_built {
+            drop(st);
+            self.rebuild_schema(doc);
+            st = self.inner.write().unwrap();
+        }
+        let mut stack = Vec::with_capacity(8);
+        eval_cell_inner(&mut st, doc, scope, addr, is_en, &mut stack)
+    }
+}
+
+fn eval_cell_inner(
+    st: &mut EvalCacheState,
+    doc: &Document,
+    scope: &dyn VisibilityScope,
+    addr: CellAddress,
+    is_en: bool,
+    stack: &mut Vec<CellAddress>,
+) -> EvalValue {
+    if let Some(ovr) = doc.cell_overrides.get(&addr) {
+        match ovr {
+            CellOverride::Literal(v) => return EvalValue::from_core_value(v),
+            CellOverride::Formula(canon) => {
+                if stack.contains(&addr) {
+                    return EvalValue::Error(FormulaError::Cycle);
+                }
+                let rec_tid = doc
+                    .record(addr.record_id)
+                    .map(|r| r.type_id)
+                    .unwrap_or(doc.schema.root_type);
+                let expr = if let Some((_, cached_canon, ex)) = st.override_exprs.get(&addr) {
+                    if cached_canon == canon {
+                        ex.clone()
+                    } else {
+                        let compiled = parse_formula(canon, FormulaLocale::Canonical)
+                            .ok()
+                            .and_then(|p| compile_parsed_expr(&p, rec_tid, &doc.schema).ok())
+                            .unwrap_or(CompiledExpr::Error(FormulaError::Value));
+                        st.override_exprs
+                            .insert(addr, (rec_tid, canon.clone(), compiled.clone()));
+                        compiled
+                    }
+                } else {
+                    let compiled = parse_formula(canon, FormulaLocale::Canonical)
+                        .ok()
+                        .and_then(|p| compile_parsed_expr(&p, rec_tid, &doc.schema).ok())
+                        .unwrap_or(CompiledExpr::Error(FormulaError::Value));
+                    st.override_exprs
+                        .insert(addr, (rec_tid, canon.clone(), compiled.clone()));
+                    compiled
+                };
+                stack.push(addr);
+                let val = eval_expr(st, doc, scope, addr.record_id, &expr, is_en, stack);
+                stack.pop();
+                return val;
+            }
+        }
+    }
+
+    if let Some(cached) = st.values.get(&addr) {
+        return cached.clone();
+    }
+
+    let Some(expr) = st
+        .column_exprs
+        .get(&addr.field_id)
+        .map(|(_, _, e)| e.clone())
+    else {
+        return EvalValue::from_core_value(doc.cell_value(addr));
+    };
+
+    if stack.contains(&addr) {
+        return EvalValue::Error(FormulaError::Cycle);
+    }
+    stack.push(addr);
+    let val = eval_expr(st, doc, scope, addr.record_id, &expr, is_en, stack);
+    stack.pop();
+    st.values.insert(addr, val.clone());
+    val
+}
+
+fn eval_expr(
+    st: &mut EvalCacheState,
+    doc: &Document,
+    scope: &dyn VisibilityScope,
+    record_id: RecordId,
+    expr: &CompiledExpr,
+    is_en: bool,
+    stack: &mut Vec<CellAddress>,
+) -> EvalValue {
+    match expr {
+        CompiledExpr::Number(d) => EvalValue::Number(*d),
+        CompiledExpr::Text(s) => EvalValue::Text(s.clone()),
+        CompiledExpr::Boolean(b) => EvalValue::Boolean(*b),
+        CompiledExpr::Error(e) => EvalValue::Error(*e),
+        CompiledExpr::AllUnresolved => EvalValue::Error(FormulaError::Ref),
+        CompiledExpr::Ref(r) => eval_field_ref(st, doc, scope, record_id, r, is_en, false, stack),
+        CompiledExpr::All {
+            target_type,
+            field_id,
+        } => {
+            let rids = ensure_records_by_type(st, doc, *target_type);
+            let mut out = Vec::with_capacity(rids.len());
+            for rid in rids {
+                out.push(eval_cell_inner(
+                    st,
+                    doc,
+                    scope,
+                    CellAddress::new(rid, *field_id),
+                    is_en,
+                    stack,
+                ));
+            }
+            EvalValue::List(out)
+        }
+        CompiledExpr::Unary { op, expr } => {
+            let v = eval_expr(st, doc, scope, record_id, expr, is_en, stack);
+            match v {
+                EvalValue::Error(e) => EvalValue::Error(e),
+                EvalValue::Null => EvalValue::Number(Decimal::ZERO),
+                EvalValue::Number(d) => match op {
+                    UnaryOp::Plus => EvalValue::Number(d),
+                    UnaryOp::Minus => Decimal::ZERO
+                        .checked_sub(d)
+                        .map(EvalValue::Number)
+                        .unwrap_or(EvalValue::Error(FormulaError::Num)),
+                },
+                EvalValue::Duration(secs) => match op {
+                    UnaryOp::Plus => EvalValue::Duration(secs),
+                    UnaryOp::Minus => secs
+                        .checked_neg()
+                        .map(EvalValue::Duration)
+                        .unwrap_or(EvalValue::Error(FormulaError::Num)),
+                },
+                _ => EvalValue::Error(FormulaError::Type),
+            }
+        }
+        CompiledExpr::Percent(inner) => {
+            let v = eval_expr(st, doc, scope, record_id, inner, is_en, stack);
+            match v {
+                EvalValue::Error(e) => EvalValue::Error(e),
+                EvalValue::Null => EvalValue::Number(Decimal::ZERO),
+                EvalValue::Number(d) => d
+                    .div_rounded(Decimal::from_i64(100), 18)
+                    .map(EvalValue::Number)
+                    .unwrap_or(EvalValue::Error(FormulaError::Num)),
+                _ => EvalValue::Error(FormulaError::Type),
+            }
+        }
+        CompiledExpr::Binary { op, left, right } => {
+            let lv = eval_expr(st, doc, scope, record_id, left, is_en, stack);
+            if let EvalValue::Error(e) = lv {
+                return EvalValue::Error(e);
+            }
+            let rv = eval_expr(st, doc, scope, record_id, right, is_en, stack);
+            if let EvalValue::Error(e) = rv {
+                return EvalValue::Error(e);
+            }
+            eval_binary(*op, lv, rv, is_en)
+        }
+        CompiledExpr::Call { func, args } => {
+            eval_call(st, doc, scope, record_id, *func, args, is_en, stack)
+        }
+    }
+}
+
+fn eval_field_ref(
+    st: &mut EvalCacheState,
+    doc: &Document,
+    scope: &dyn VisibilityScope,
+    record_id: RecordId,
+    r: &FieldRef,
+    is_en: bool,
+    visible_only: bool,
+    stack: &mut Vec<CellAddress>,
+) -> EvalValue {
+    match r {
+        FieldRef::UnresolvedRef => EvalValue::Error(FormulaError::Ref),
+        FieldRef::SameRow(fid) => eval_cell_inner(
+            st,
+            doc,
+            scope,
+            CellAddress::new(record_id, *fid),
+            is_en,
+            stack,
+        ),
+        FieldRef::Collection(coll_fid) => {
+            let child_ids = if visible_only {
+                scope.visible_children(doc, record_id, *coll_fid).to_vec()
+            } else {
+                doc.record(record_id)
+                    .map(|rec| rec.children(*coll_fid).to_vec())
+                    .unwrap_or_default()
+            };
+            let list = child_ids
+                .into_iter()
+                .map(|_| EvalValue::Boolean(true))
+                .collect();
+            EvalValue::List(list)
+        }
+        FieldRef::Scoped {
+            target_type,
+            field_id,
+        } => {
+            let Some(rec) = doc.record(record_id) else {
+                return EvalValue::Error(FormulaError::Ref);
+            };
+            if rec.type_id == *target_type {
+                return eval_cell_inner(
+                    st,
+                    doc,
+                    scope,
+                    CellAddress::new(record_id, *field_id),
+                    is_en,
+                    stack,
+                );
+            }
+            // Tenta subir para ancestral do tipo `target_type`.
+            let mut cur = rec.parent.map(|(p, _)| p);
+            let mut guard = 0usize;
+            while let Some(pid) = cur {
+                if let Some(prec) = doc.record(pid) {
+                    if prec.type_id == *target_type {
+                        return eval_cell_inner(
+                            st,
+                            doc,
+                            scope,
+                            CellAddress::new(pid, *field_id),
+                            is_en,
+                            stack,
+                        );
+                    }
+                    cur = prec.parent.map(|(p, _)| p);
+                } else {
+                    break;
+                }
+                guard += 1;
+                if guard > 64 {
+                    break;
+                }
+            }
+            // Caso contrário, coleta descendentes de `record_id` que possuem `type_id == target_type`.
+            let mut desc_ids = Vec::new();
+            collect_descendants_of_type(
+                doc,
+                scope,
+                record_id,
+                *target_type,
+                visible_only,
+                &mut desc_ids,
+            );
+            let mut out = Vec::with_capacity(desc_ids.len());
+            for did in desc_ids {
+                out.push(eval_cell_inner(
+                    st,
+                    doc,
+                    scope,
+                    CellAddress::new(did, *field_id),
+                    is_en,
+                    stack,
+                ));
+            }
+            EvalValue::List(out)
+        }
+    }
+}
+
+fn collect_descendants_of_type(
+    doc: &Document,
+    scope: &dyn VisibilityScope,
+    record_id: RecordId,
+    target_type: TypeId,
+    visible_only: bool,
+    out: &mut Vec<RecordId>,
+) {
+    let Some(rec) = doc.record(record_id) else {
+        return;
+    };
+    let Some(td) = doc.schema.type_def(rec.type_id) else {
+        return;
+    };
+    for f in td.list_fields() {
+        let child_ids = if visible_only {
+            scope.visible_children(doc, record_id, f.id)
+        } else {
+            rec.children(f.id)
+        };
+        for &cid in child_ids {
+            if let Some(crec) = doc.record(cid) {
+                if crec.type_id == target_type {
+                    out.push(cid);
+                } else {
+                    collect_descendants_of_type(doc, scope, cid, target_type, visible_only, out);
+                }
+            }
+        }
+    }
+}
+
+fn ensure_records_by_type(
+    st: &mut EvalCacheState,
+    doc: &Document,
+    target_type: TypeId,
+) -> Vec<RecordId> {
+    if let Some(cached) = st.records_by_type.get(&target_type) {
+        return cached.clone();
+    }
+    let mut rids = Vec::new();
+    for &root_id in &doc.root_records {
+        collect_all_records_of_type_phys(doc, root_id, target_type, &mut rids);
+    }
+    st.records_by_type.insert(target_type, rids.clone());
+    rids
+}
+
+fn collect_all_records_of_type_phys(
+    doc: &Document,
+    rid: RecordId,
+    target_type: TypeId,
+    out: &mut Vec<RecordId>,
+) {
+    let Some(rec) = doc.record(rid) else {
+        return;
+    };
+    if rec.type_id == target_type {
+        out.push(rid);
+        return;
+    }
+    let Some(td) = doc.schema.type_def(rec.type_id) else {
+        return;
+    };
+    for f in td.list_fields() {
+        for &cid in rec.children(f.id) {
+            collect_all_records_of_type_phys(doc, cid, target_type, out);
+        }
+    }
+}
+
+fn ensure_lookup_index(
+    st: &mut EvalCacheState,
+    doc: &Document,
+    scope: &dyn VisibilityScope,
+    target_type: TypeId,
+    key_field: FieldId,
+    is_en: bool,
+    stack: &mut Vec<CellAddress>,
+) -> HashMap<LookupKey, Vec<usize>> {
+    if let Some(idx) = st.lookup_indexes.get(&(target_type, key_field)) {
+        return idx.clone();
+    }
+    let rids = ensure_records_by_type(st, doc, target_type);
+    let mut index: HashMap<LookupKey, Vec<usize>> = HashMap::with_capacity(rids.len());
+    for (pos, rid) in rids.into_iter().enumerate() {
+        let val = eval_cell_inner(
+            st,
+            doc,
+            scope,
+            CellAddress::new(rid, key_field),
+            is_en,
+            stack,
+        );
+        if let Some(key) = val.to_lookup_key() {
+            index.entry(key).or_default().push(pos);
+        }
+    }
+    st.lookup_indexes
+        .insert((target_type, key_field), index.clone());
+    index
+}
+
+fn eval_binary(op: BinaryOp, left: EvalValue, right: EvalValue, is_en: bool) -> EvalValue {
+    match op {
+        BinaryOp::Concat => EvalValue::Text(format!(
+            "{}{}",
+            left.to_concat_string(is_en),
+            right.to_concat_string(is_en)
+        )),
+        BinaryOp::Add => match (left, right) {
+            (EvalValue::Null, EvalValue::Null) => EvalValue::Number(Decimal::ZERO),
+            (EvalValue::Null, EvalValue::Number(b)) | (EvalValue::Number(b), EvalValue::Null) => {
+                EvalValue::Number(b)
+            }
+            (EvalValue::Number(a), EvalValue::Number(b)) => a
+                .checked_add(b)
+                .map(EvalValue::Number)
+                .unwrap_or(EvalValue::Error(FormulaError::Num)),
+            (EvalValue::Date(d), EvalValue::Number(n))
+            | (EvalValue::Number(n), EvalValue::Date(d)) => {
+                let delta = n.to_f64().round() as i64;
+                d.to_epoch_days()
+                    .checked_add(delta)
+                    .and_then(|days| NaiveDate::from_epoch_days(days).ok())
+                    .map(EvalValue::Date)
+                    .unwrap_or(EvalValue::Error(FormulaError::Num))
+            }
+            (EvalValue::Duration(a), EvalValue::Duration(b)) => a
+                .checked_add(b)
+                .map(EvalValue::Duration)
+                .unwrap_or(EvalValue::Error(FormulaError::Num)),
+            _ => EvalValue::Error(FormulaError::Type),
+        },
+        BinaryOp::Sub => match (left, right) {
+            (EvalValue::Null, EvalValue::Null) => EvalValue::Number(Decimal::ZERO),
+            (EvalValue::Null, EvalValue::Number(b)) => Decimal::ZERO
+                .checked_sub(b)
+                .map(EvalValue::Number)
+                .unwrap_or(EvalValue::Error(FormulaError::Num)),
+            (EvalValue::Number(a), EvalValue::Null) => EvalValue::Number(a),
+            (EvalValue::Number(a), EvalValue::Number(b)) => a
+                .checked_sub(b)
+                .map(EvalValue::Number)
+                .unwrap_or(EvalValue::Error(FormulaError::Num)),
+            (EvalValue::Date(a), EvalValue::Date(b)) => {
+                EvalValue::Number(Decimal::from_i64(a.to_epoch_days() - b.to_epoch_days()))
+            }
+            (EvalValue::Date(d), EvalValue::Number(n)) => {
+                let delta = n.to_f64().round() as i64;
+                d.to_epoch_days()
+                    .checked_sub(delta)
+                    .and_then(|days| NaiveDate::from_epoch_days(days).ok())
+                    .map(EvalValue::Date)
+                    .unwrap_or(EvalValue::Error(FormulaError::Num))
+            }
+            (
+                EvalValue::DateTime {
+                    date: da,
+                    seconds: sa,
+                },
+                EvalValue::DateTime {
+                    date: db,
+                    seconds: sb,
+                },
+            ) => {
+                let diff = (da.to_epoch_days() - db.to_epoch_days()) * 86_400
+                    + (i64::from(sa) - i64::from(sb));
+                EvalValue::Duration(diff)
+            }
+            (EvalValue::Duration(a), EvalValue::Duration(b)) => a
+                .checked_sub(b)
+                .map(EvalValue::Duration)
+                .unwrap_or(EvalValue::Error(FormulaError::Num)),
+            _ => EvalValue::Error(FormulaError::Type),
+        },
+        BinaryOp::Mul => match (left, right) {
+            (EvalValue::Null, EvalValue::Number(_))
+            | (EvalValue::Number(_), EvalValue::Null)
+            | (EvalValue::Null, EvalValue::Null) => EvalValue::Number(Decimal::ZERO),
+            (EvalValue::Number(a), EvalValue::Number(b)) => a
+                .checked_mul(b)
+                .map(EvalValue::Number)
+                .unwrap_or(EvalValue::Error(FormulaError::Num)),
+            _ => EvalValue::Error(FormulaError::Type),
+        },
+        BinaryOp::Div => match (left, right) {
+            (EvalValue::Null, EvalValue::Number(b)) => {
+                if b.is_zero() {
+                    EvalValue::Error(FormulaError::DivZero)
+                } else {
+                    EvalValue::Number(Decimal::ZERO)
+                }
+            }
+            (EvalValue::Number(_), EvalValue::Null) | (EvalValue::Null, EvalValue::Null) => {
+                EvalValue::Error(FormulaError::DivZero)
+            }
+            (EvalValue::Number(a), EvalValue::Number(b)) => {
+                if b.is_zero() {
+                    EvalValue::Error(FormulaError::DivZero)
+                } else {
+                    a.div_rounded(b, 12)
+                        .map(EvalValue::Number)
+                        .unwrap_or(EvalValue::Error(FormulaError::Num))
+                }
+            }
+            _ => EvalValue::Error(FormulaError::Type),
+        },
+        BinaryOp::Pow => {
+            let a = match left {
+                EvalValue::Null => Decimal::ZERO,
+                EvalValue::Number(d) => d,
+                _ => return EvalValue::Error(FormulaError::Type),
+            };
+            let b = match right {
+                EvalValue::Null => Decimal::ZERO,
+                EvalValue::Number(d) => d,
+                _ => return EvalValue::Error(FormulaError::Type),
+            };
+            if a.is_zero() && b.mantissa() < 0 {
+                return EvalValue::Error(FormulaError::DivZero);
+            }
+            let res = a.to_f64().powf(b.to_f64());
+            Decimal::from_f64_checked(res)
+                .map(EvalValue::Number)
+                .unwrap_or(EvalValue::Error(FormulaError::Num))
+        }
+        BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+            eval_compare(op, &left, &right)
+        }
+    }
+}
+
+fn eval_compare(op: BinaryOp, left: &EvalValue, right: &EvalValue) -> EvalValue {
+    match (left, right) {
+        (EvalValue::Null, EvalValue::Null) => {
+            EvalValue::Boolean(matches!(op, BinaryOp::Eq | BinaryOp::Le | BinaryOp::Ge))
+        }
+        (EvalValue::Null, _) | (_, EvalValue::Null) => match op {
+            BinaryOp::Eq => EvalValue::Boolean(false),
+            BinaryOp::Ne => EvalValue::Boolean(true),
+            _ => EvalValue::Boolean(false),
+        },
+        (EvalValue::Number(a), EvalValue::Number(b)) => cmp_res(a.cmp(b), op),
+        (EvalValue::Date(a), EvalValue::Date(b)) => cmp_res(a.cmp(b), op),
+        (EvalValue::Time(a), EvalValue::Time(b)) => cmp_res(a.cmp(b), op),
+        (
+            EvalValue::DateTime {
+                date: da,
+                seconds: sa,
+            },
+            EvalValue::DateTime {
+                date: db,
+                seconds: sb,
+            },
+        ) => cmp_res(da.cmp(db).then_with(|| sa.cmp(sb)), op),
+        (EvalValue::Duration(a), EvalValue::Duration(b)) => cmp_res(a.cmp(b), op),
+        (EvalValue::Boolean(a), EvalValue::Boolean(b)) => cmp_res(a.cmp(b), op),
+        (EvalValue::Text(a), EvalValue::Text(b)) => {
+            cmp_res(a.to_lowercase().cmp(&b.to_lowercase()), op)
+        }
+        _ => match op {
+            BinaryOp::Eq => EvalValue::Boolean(false),
+            BinaryOp::Ne => EvalValue::Boolean(true),
+            _ => EvalValue::Error(FormulaError::Type),
+        },
+    }
+}
+
+fn cmp_res(ord: std::cmp::Ordering, op: BinaryOp) -> EvalValue {
+    use std::cmp::Ordering;
+    let b = match op {
+        BinaryOp::Eq => ord == Ordering::Equal,
+        BinaryOp::Ne => ord != Ordering::Equal,
+        BinaryOp::Lt => ord == Ordering::Less,
+        BinaryOp::Le => ord != Ordering::Greater,
+        BinaryOp::Gt => ord == Ordering::Greater,
+        BinaryOp::Ge => ord != Ordering::Less,
+        _ => false,
+    };
+    EvalValue::Boolean(b)
+}
+
+fn eval_call(
+    st: &mut EvalCacheState,
+    doc: &Document,
+    scope: &dyn VisibilityScope,
+    record_id: RecordId,
+    func: FuncId,
+    args: &[CompiledExpr],
+    is_en: bool,
+    stack: &mut Vec<CellAddress>,
+) -> EvalValue {
+    match func {
+        FuncId::If => {
+            let cond = eval_expr(st, doc, scope, record_id, &args[0], is_en, stack);
+            let b = match to_bool(&cond) {
+                Ok(v) => v,
+                Err(e) => return EvalValue::Error(e),
+            };
+            if b {
+                eval_expr(st, doc, scope, record_id, &args[1], is_en, stack)
+            } else if let Some(f_expr) = args.get(2) {
+                eval_expr(st, doc, scope, record_id, f_expr, is_en, stack)
+            } else {
+                EvalValue::Null
+            }
+        }
+        FuncId::And => {
+            let mut all_true = true;
+            for a in args {
+                let v = eval_expr(st, doc, scope, record_id, a, is_en, stack);
+                if let EvalValue::List(items) = v {
+                    for it in items {
+                        match to_bool(&it) {
+                            Ok(true) => {}
+                            Ok(false) => all_true = false,
+                            Err(e) => return EvalValue::Error(e),
+                        }
+                    }
+                } else {
+                    match to_bool(&v) {
+                        Ok(true) => {}
+                        Ok(false) => all_true = false,
+                        Err(e) => return EvalValue::Error(e),
+                    }
+                }
+                if !all_true {
+                    return EvalValue::Boolean(false);
+                }
+            }
+            EvalValue::Boolean(all_true)
+        }
+        FuncId::Or => {
+            for a in args {
+                let v = eval_expr(st, doc, scope, record_id, a, is_en, stack);
+                if let EvalValue::List(items) = v {
+                    for it in items {
+                        match to_bool(&it) {
+                            Ok(true) => return EvalValue::Boolean(true),
+                            Ok(false) => {}
+                            Err(e) => return EvalValue::Error(e),
+                        }
+                    }
+                } else {
+                    match to_bool(&v) {
+                        Ok(true) => return EvalValue::Boolean(true),
+                        Ok(false) => {}
+                        Err(e) => return EvalValue::Error(e),
+                    }
+                }
+            }
+            EvalValue::Boolean(false)
+        }
+        FuncId::Not => {
+            let v = eval_expr(st, doc, scope, record_id, &args[0], is_en, stack);
+            match to_bool(&v) {
+                Ok(b) => EvalValue::Boolean(!b),
+                Err(e) => EvalValue::Error(e),
+            }
+        }
+        FuncId::IfError => {
+            let v = eval_expr(st, doc, scope, record_id, &args[0], is_en, stack);
+            if v.is_error() {
+                eval_expr(st, doc, scope, record_id, &args[1], is_en, stack)
+            } else {
+                v
+            }
+        }
+        FuncId::IsBlank => {
+            let v = eval_expr(st, doc, scope, record_id, &args[0], is_en, stack);
+            if let EvalValue::Error(e) = v {
+                EvalValue::Error(e)
+            } else {
+                EvalValue::Boolean(v.is_null())
+            }
+        }
+
+        // Agregações (todos os registros vs. apenas visíveis)
+        FuncId::Sum
+        | FuncId::SumVisible
+        | FuncId::Average
+        | FuncId::AverageVisible
+        | FuncId::Min
+        | FuncId::MinVisible
+        | FuncId::Max
+        | FuncId::MaxVisible
+        | FuncId::Count
+        | FuncId::CountVisible
+        | FuncId::CountNum
+        | FuncId::CountNumVisible
+        | FuncId::Distinct
+        | FuncId::DistinctVisible => {
+            let visible_only = matches!(
+                func,
+                FuncId::SumVisible
+                    | FuncId::AverageVisible
+                    | FuncId::MinVisible
+                    | FuncId::MaxVisible
+                    | FuncId::CountVisible
+                    | FuncId::CountNumVisible
+                    | FuncId::DistinctVisible
+            );
+            let mut items = Vec::new();
+            for a in args {
+                let v =
+                    eval_arg_with_scope(st, doc, scope, record_id, a, is_en, visible_only, stack);
+                match v {
+                    EvalValue::Error(e) => return EvalValue::Error(e),
+                    EvalValue::List(l) => items.extend(l),
+                    other => items.push(other),
+                }
+            }
+            eval_agg(func, &items)
+        }
+
+        // Condicionais (F12)
+        FuncId::SumIf | FuncId::AverageIf => {
+            eval_single_cond_agg(st, doc, scope, record_id, func, args, is_en, stack)
+        }
+        FuncId::CountIf => {
+            let list = eval_as_list(st, doc, scope, record_id, &args[0], is_en, stack);
+            let crit = eval_expr(st, doc, scope, record_id, &args[1], is_en, stack);
+            if let EvalValue::Error(e) = crit {
+                return EvalValue::Error(e);
+            }
+            if let Some((tid, fid)) = all_expr_ids(&args[0]) {
+                if let Some(key) = exact_eq_key(&crit) {
+                    let index = ensure_lookup_index(st, doc, scope, tid, fid, is_en, stack);
+                    let cnt = index.get(&key).map(|v| v.len()).unwrap_or(0) as i64;
+                    return EvalValue::Number(Decimal::from_i64(cnt));
+                }
+            }
+            let matcher = CriteriaMatcher::from_eval(&crit, is_en);
+            let cnt = list.iter().filter(|v| matcher.matches(v)).count() as i64;
+            EvalValue::Number(Decimal::from_i64(cnt))
+        }
+        FuncId::SumIfs
+        | FuncId::CountIfs
+        | FuncId::AverageIfs
+        | FuncId::MaxIfs
+        | FuncId::MinIfs => {
+            eval_multi_cond_agg(st, doc, scope, record_id, func, args, is_en, stack)
+        }
+
+        // Relacionar (F14)
+        FuncId::Lookup => eval_lookup(st, doc, scope, record_id, args, is_en, stack),
+        FuncId::Filter => eval_filter_fn(st, doc, scope, record_id, args, is_en, stack),
+
+        // Texto (F15)
+        FuncId::Concat => {
+            let mut buf = String::new();
+            for a in args {
+                let v = eval_expr(st, doc, scope, record_id, a, is_en, stack);
+                if let EvalValue::Error(e) = v {
+                    return EvalValue::Error(e);
+                }
+                if let EvalValue::List(items) = v {
+                    for it in items {
+                        if let EvalValue::Error(e) = it {
+                            return EvalValue::Error(e);
+                        }
+                        buf.push_str(&it.to_concat_string(is_en));
+                    }
+                } else {
+                    buf.push_str(&v.to_concat_string(is_en));
+                }
+            }
+            EvalValue::Text(buf)
+        }
+        FuncId::Left
+        | FuncId::Right
+        | FuncId::Mid
+        | FuncId::Upper
+        | FuncId::Lower
+        | FuncId::Trim
+        | FuncId::Len
+        | FuncId::Text => eval_text_fn(st, doc, scope, record_id, func, args, is_en, stack),
+
+        // Data e Hora (F16)
+        FuncId::Today => EvalValue::Date(st.volatile_date),
+        FuncId::Now => EvalValue::DateTime {
+            date: st.volatile_date,
+            seconds: st.volatile_time_secs,
+        },
+        FuncId::Date
+        | FuncId::Year
+        | FuncId::Month
+        | FuncId::Day
+        | FuncId::Hour
+        | FuncId::Minute
+        | FuncId::Second
+        | FuncId::Days
+        | FuncId::Edate => eval_date_fn(st, doc, scope, record_id, func, args, is_en, stack),
+
+        // Matemáticas (F17)
+        FuncId::Round
+        | FuncId::RoundUp
+        | FuncId::RoundDown
+        | FuncId::Abs
+        | FuncId::Mod
+        | FuncId::Power
+        | FuncId::Sqrt => eval_math_fn(st, doc, scope, record_id, func, args, is_en, stack),
+
+        // Estatísticas (F18)
+        FuncId::Median | FuncId::Mode | FuncId::Stdev | FuncId::Percentile => {
+            eval_stats_fn(st, doc, scope, record_id, func, args, is_en, stack)
+        }
+
+        // Posicionais (F19)
+        FuncId::RowNum | FuncId::Siblings | FuncId::RunningSum => {
+            eval_positional_fn(st, doc, scope, record_id, func, args, is_en, stack)
+        }
+
+        FuncId::All => EvalValue::Error(FormulaError::Value),
+    }
+}
+
+fn eval_arg_with_scope(
+    st: &mut EvalCacheState,
+    doc: &Document,
+    scope: &dyn VisibilityScope,
+    record_id: RecordId,
+    expr: &CompiledExpr,
+    is_en: bool,
+    visible_only: bool,
+    stack: &mut Vec<CellAddress>,
+) -> EvalValue {
+    match expr {
+        CompiledExpr::Ref(r) => {
+            eval_field_ref(st, doc, scope, record_id, r, is_en, visible_only, stack)
+        }
+        other => eval_expr(st, doc, scope, record_id, other, is_en, stack),
+    }
+}
+
+fn to_bool(v: &EvalValue) -> Result<bool, FormulaError> {
+    match v {
+        EvalValue::Error(e) => Err(*e),
+        EvalValue::Boolean(b) => Ok(*b),
+        EvalValue::Null => Ok(false),
+        EvalValue::Number(d) => Ok(!d.is_zero()),
+        _ => Err(FormulaError::Type),
+    }
+}
+
+fn to_number_strict(v: &EvalValue) -> Result<Decimal, FormulaError> {
+    match v {
+        EvalValue::Error(e) => Err(*e),
+        EvalValue::Number(d) => Ok(*d),
+        EvalValue::Null => Ok(Decimal::ZERO),
+        _ => Err(FormulaError::Type),
+    }
+}
+
+fn eval_agg(func: FuncId, items: &[EvalValue]) -> EvalValue {
+    for v in items {
+        if let EvalValue::Error(e) = v {
+            return EvalValue::Error(*e);
+        }
+    }
+    match func {
+        FuncId::Sum | FuncId::SumVisible => {
+            let mut sum = Decimal::ZERO;
+            for v in items {
+                match v {
+                    EvalValue::Null => {}
+                    EvalValue::Number(d) => {
+                        let Ok(next) = sum.checked_add(*d) else {
+                            return EvalValue::Error(FormulaError::Num);
+                        };
+                        sum = next;
+                    }
+                    _ => return EvalValue::Error(FormulaError::Type),
+                }
+            }
+            EvalValue::Number(sum)
+        }
+        FuncId::Average | FuncId::AverageVisible => {
+            let mut sum = Decimal::ZERO;
+            let mut count = 0i64;
+            for v in items {
+                match v {
+                    EvalValue::Null => {}
+                    EvalValue::Number(d) => {
+                        let Ok(next) = sum.checked_add(*d) else {
+                            return EvalValue::Error(FormulaError::Num);
+                        };
+                        sum = next;
+                        count += 1;
+                    }
+                    _ => return EvalValue::Error(FormulaError::Type),
+                }
+            }
+            if count == 0 {
+                EvalValue::Error(FormulaError::DivZero)
+            } else {
+                sum.div_rounded(Decimal::from_i64(count), 12)
+                    .map(EvalValue::Number)
+                    .unwrap_or(EvalValue::Error(FormulaError::Num))
+            }
+        }
+        FuncId::Min | FuncId::MinVisible => {
+            let mut best: Option<&EvalValue> = None;
+            for v in items {
+                if v.is_null() {
+                    continue;
+                }
+                best = Some(match best {
+                    None => v,
+                    Some(cur) => {
+                        if v.cmp_for_sort(cur).is_lt() {
+                            v
+                        } else {
+                            cur
+                        }
+                    }
+                });
+            }
+            best.cloned().unwrap_or(EvalValue::Null)
+        }
+        FuncId::Max | FuncId::MaxVisible => {
+            let mut best: Option<&EvalValue> = None;
+            for v in items {
+                if v.is_null() {
+                    continue;
+                }
+                best = Some(match best {
+                    None => v,
+                    Some(cur) => {
+                        if v.cmp_for_sort(cur).is_gt() {
+                            v
+                        } else {
+                            cur
+                        }
+                    }
+                });
+            }
+            best.cloned().unwrap_or(EvalValue::Null)
+        }
+        FuncId::Count | FuncId::CountVisible => {
+            let c = items.iter().filter(|v| !v.is_null()).count() as i64;
+            EvalValue::Number(Decimal::from_i64(c))
+        }
+        FuncId::CountNum | FuncId::CountNumVisible => {
+            let c = items
+                .iter()
+                .filter(|v| matches!(v, EvalValue::Number(_)))
+                .count() as i64;
+            EvalValue::Number(Decimal::from_i64(c))
+        }
+        FuncId::Distinct | FuncId::DistinctVisible => {
+            let mut keys = HashSet::new();
+            for v in items {
+                if v.is_null() {
+                    continue;
+                }
+                if let Some(k) = v.to_lookup_key() {
+                    keys.insert(k);
+                }
+            }
+            EvalValue::Number(Decimal::from_i64(keys.len() as i64))
+        }
+        _ => EvalValue::Error(FormulaError::Value),
+    }
+}
+
+fn eval_as_list(
+    st: &mut EvalCacheState,
+    doc: &Document,
+    scope: &dyn VisibilityScope,
+    record_id: RecordId,
+    expr: &CompiledExpr,
+    is_en: bool,
+    stack: &mut Vec<CellAddress>,
+) -> Vec<EvalValue> {
+    match eval_expr(st, doc, scope, record_id, expr, is_en, stack) {
+        EvalValue::List(l) => l,
+        other => vec![other],
+    }
+}
+
+fn all_expr_ids(expr: &CompiledExpr) -> Option<(TypeId, FieldId)> {
+    match expr {
+        CompiledExpr::All {
+            target_type,
+            field_id,
+        } => Some((*target_type, *field_id)),
+        _ => None,
+    }
+}
+
+fn exact_eq_key(crit: &EvalValue) -> Option<LookupKey> {
+    match crit {
+        EvalValue::Text(s) => {
+            let t = s.trim();
+            if t.starts_with("<>")
+                || t.starts_with(">=")
+                || t.starts_with("<=")
+                || t.starts_with('>')
+                || t.starts_with('<')
+                || t.starts_with('=')
+                || t.contains('*')
+                || t.contains('?')
+            {
+                return None;
+            }
+            if t.is_empty() {
+                Some(LookupKey::Null)
+            } else {
+                Some(LookupKey::Text(t.to_lowercase()))
+            }
+        }
+        other => other.to_lookup_key(),
+    }
+}
+
+fn eval_single_cond_agg(
+    st: &mut EvalCacheState,
+    doc: &Document,
+    scope: &dyn VisibilityScope,
+    record_id: RecordId,
+    func: FuncId,
+    args: &[CompiledExpr],
+    is_en: bool,
+    stack: &mut Vec<CellAddress>,
+) -> EvalValue {
+    // Suporta 2 args: SOMASE(lista; critério)
+    // e 3 args em ambas ordens: SOMASE(lista_soma; lista_critério; critério) ou SOMASE(lista_critério; critério; lista_soma).
+    let (sum_list, crit_list, crit_val) = if args.len() == 2 {
+        let list = eval_as_list(st, doc, scope, record_id, &args[0], is_en, stack);
+        let crit = eval_expr(st, doc, scope, record_id, &args[1], is_en, stack);
+        (list.clone(), list, crit)
+    } else {
+        let a0 = eval_expr(st, doc, scope, record_id, &args[0], is_en, stack);
+        let a1 = eval_expr(st, doc, scope, record_id, &args[1], is_en, stack);
+        let a2 = eval_expr(st, doc, scope, record_id, &args[2], is_en, stack);
+        if let EvalValue::Error(e) = a0 {
+            return EvalValue::Error(e);
+        }
+        if matches!(a1, EvalValue::List(_)) {
+            let sum_l = match a0 {
+                EvalValue::List(l) => l,
+                x => vec![x],
+            };
+            let crit_l = match a1 {
+                EvalValue::List(l) => l,
+                _ => unreachable!(),
+            };
+            (sum_l, crit_l, a2)
+        } else {
+            // Ordem Excel clássica: (crit_range; crit; sum_range)
+            let crit_l = match a0 {
+                EvalValue::List(l) => l,
+                x => vec![x],
+            };
+            let sum_l = match a2 {
+                EvalValue::List(l) => l,
+                x => vec![x],
+            };
+            (sum_l, crit_l, a1)
+        }
+    };
+
+    if let EvalValue::Error(e) = crit_val {
+        return EvalValue::Error(e);
+    }
+    let matcher = CriteriaMatcher::from_eval(&crit_val, is_en);
+    let len = sum_list.len().min(crit_list.len());
+    let mut selected = Vec::new();
+    for i in 0..len {
+        if let EvalValue::Error(e) = sum_list[i] {
+            return EvalValue::Error(e);
+        }
+        if matcher.matches(&crit_list[i]) {
+            selected.push(sum_list[i].clone());
+        }
+    }
+    match func {
+        FuncId::SumIf => eval_agg(FuncId::Sum, &selected),
+        FuncId::AverageIf => eval_agg(FuncId::Average, &selected),
+        _ => EvalValue::Error(FormulaError::Value),
+    }
+}
+
+fn eval_multi_cond_agg(
+    st: &mut EvalCacheState,
+    doc: &Document,
+    scope: &dyn VisibilityScope,
+    record_id: RecordId,
+    func: FuncId,
+    args: &[CompiledExpr],
+    is_en: bool,
+    stack: &mut Vec<CellAddress>,
+) -> EvalValue {
+    let (target_list, pair_start) = if func == FuncId::CountIfs {
+        (Vec::new(), 0usize)
+    } else {
+        (
+            eval_as_list(st, doc, scope, record_id, &args[0], is_en, stack),
+            1usize,
+        )
+    };
+    let rem = &args[pair_start..];
+    if rem.is_empty() || !rem.len().is_multiple_of(2) {
+        return EvalValue::Error(FormulaError::Value);
+    }
+    let mut pairs: Vec<(Vec<EvalValue>, CriteriaMatcher)> = Vec::with_capacity(rem.len() / 2);
+    for chunk in rem.as_chunks::<2>().0 {
+        let clist = eval_as_list(st, doc, scope, record_id, &chunk[0], is_en, stack);
+        let cval = eval_expr(st, doc, scope, record_id, &chunk[1], is_en, stack);
+        if let EvalValue::Error(e) = cval {
+            return EvalValue::Error(e);
+        }
+        pairs.push((clist, CriteriaMatcher::from_eval(&cval, is_en)));
+    }
+    let len = if func == FuncId::CountIfs {
+        pairs.iter().map(|(l, _)| l.len()).min().unwrap_or(0)
+    } else {
+        pairs
+            .iter()
+            .map(|(l, _)| l.len())
+            .fold(target_list.len(), usize::min)
+    };
+
+    if func == FuncId::CountIfs {
+        let mut count = 0i64;
+        for i in 0..len {
+            if pairs.iter().all(|(l, m)| m.matches(&l[i])) {
+                count += 1;
+            }
+        }
+        return EvalValue::Number(Decimal::from_i64(count));
+    }
+
+    let mut selected = Vec::new();
+    for i in 0..len {
+        if let EvalValue::Error(e) = target_list[i] {
+            return EvalValue::Error(e);
+        }
+        if pairs.iter().all(|(l, m)| m.matches(&l[i])) {
+            selected.push(target_list[i].clone());
+        }
+    }
+    match func {
+        FuncId::SumIfs => eval_agg(FuncId::Sum, &selected),
+        FuncId::AverageIfs => eval_agg(FuncId::Average, &selected),
+        FuncId::MaxIfs => eval_agg(FuncId::Max, &selected),
+        FuncId::MinIfs => eval_agg(FuncId::Min, &selected),
+        _ => EvalValue::Error(FormulaError::Value),
+    }
+}
+
+fn eval_lookup(
+    st: &mut EvalCacheState,
+    doc: &Document,
+    scope: &dyn VisibilityScope,
+    record_id: RecordId,
+    args: &[CompiledExpr],
+    is_en: bool,
+    stack: &mut Vec<CellAddress>,
+) -> EvalValue {
+    let needle = eval_expr(st, doc, scope, record_id, &args[0], is_en, stack);
+    if let EvalValue::Error(e) = needle {
+        return EvalValue::Error(e);
+    }
+    let Some(key) = needle.to_lookup_key() else {
+        return EvalValue::Error(FormulaError::NotFound);
+    };
+
+    // Fast path O(1) quando ambas as colunas usam `TUDO(...)` (F28).
+    if let (Some((key_tid, key_fid)), Some((res_tid, res_fid))) =
+        (all_expr_ids(&args[1]), all_expr_ids(&args[2]))
+    {
+        if key_tid == res_tid {
+            let index = ensure_lookup_index(st, doc, scope, key_tid, key_fid, is_en, stack);
+            if let Some(pos_list) = index.get(&key) {
+                if let Some(&first_pos) = pos_list.first() {
+                    let rids = ensure_records_by_type(st, doc, res_tid);
+                    if let Some(&target_rid) = rids.get(first_pos) {
+                        return eval_cell_inner(
+                            st,
+                            doc,
+                            scope,
+                            CellAddress::new(target_rid, res_fid),
+                            is_en,
+                            stack,
+                        );
+                    }
+                }
+            }
+            return EvalValue::Error(FormulaError::NotFound);
+        }
+    }
+
+    let keys = eval_as_list(st, doc, scope, record_id, &args[1], is_en, stack);
+    let results = eval_as_list(st, doc, scope, record_id, &args[2], is_en, stack);
+    let len = keys.len().min(results.len());
+    for i in 0..len {
+        if keys[i].to_lookup_key().as_ref() == Some(&key) {
+            return results[i].clone();
+        }
+    }
+    EvalValue::Error(FormulaError::NotFound)
+}
+
+fn eval_filter_fn(
+    st: &mut EvalCacheState,
+    doc: &Document,
+    scope: &dyn VisibilityScope,
+    record_id: RecordId,
+    args: &[CompiledExpr],
+    is_en: bool,
+    stack: &mut Vec<CellAddress>,
+) -> EvalValue {
+    // Suporta `FILTRAR(lista; listaBool)` ou `FILTRAR(Bloco[Col]; Bloco[Outra] > 10)` avaliando no contexto de cada registro correspondente quando possível.
+    if let (
+        CompiledExpr::Ref(FieldRef::Scoped {
+            target_type: t_vals,
+            field_id: f_vals,
+        }),
+        cond_expr,
+    ) = (&args[0], &args[1])
+    {
+        if let Some(rec) = doc.record(record_id) {
+            if rec.type_id != *t_vals {
+                let mut desc = Vec::new();
+                collect_descendants_of_type(doc, scope, record_id, *t_vals, false, &mut desc);
+                let mut out = Vec::new();
+                for did in desc {
+                    let cval = eval_expr(st, doc, scope, did, cond_expr, is_en, stack);
+                    if let EvalValue::Error(e) = cval {
+                        return EvalValue::Error(e);
+                    }
+                    if matches!(cval, EvalValue::Boolean(true)) {
+                        out.push(eval_cell_inner(
+                            st,
+                            doc,
+                            scope,
+                            CellAddress::new(did, *f_vals),
+                            is_en,
+                            stack,
+                        ));
+                    }
+                }
+                return EvalValue::List(out);
+            }
+        }
+    }
+
+    let vals = eval_as_list(st, doc, scope, record_id, &args[0], is_en, stack);
+    let cond_arg = eval_expr(st, doc, scope, record_id, &args[1], is_en, stack);
+    match cond_arg {
+        EvalValue::Error(e) => EvalValue::Error(e),
+        EvalValue::List(flags) => {
+            let mut out = Vec::new();
+            for (v, f) in vals.into_iter().zip(flags) {
+                if matches!(f, EvalValue::Boolean(true)) {
+                    out.push(v);
+                }
+            }
+            EvalValue::List(out)
+        }
+        other => {
+            let matcher = CriteriaMatcher::from_eval(&other, is_en);
+            EvalValue::List(vals.into_iter().filter(|v| matcher.matches(v)).collect())
+        }
+    }
+}
+
+fn eval_text_fn(
+    st: &mut EvalCacheState,
+    doc: &Document,
+    scope: &dyn VisibilityScope,
+    record_id: RecordId,
+    func: FuncId,
+    args: &[CompiledExpr],
+    is_en: bool,
+    stack: &mut Vec<CellAddress>,
+) -> EvalValue {
+    let v0 = eval_expr(st, doc, scope, record_id, &args[0], is_en, stack);
+    if let EvalValue::Error(e) = v0 {
+        return EvalValue::Error(e);
+    }
+    if func == FuncId::Text {
+        let fmt_v = eval_expr(st, doc, scope, record_id, &args[1], is_en, stack);
+        if let EvalValue::Error(e) = fmt_v {
+            return EvalValue::Error(e);
+        }
+        let fmt_raw = fmt_v.to_concat_string(is_en);
+        let canonical = if is_en {
+            fmt_raw
+        } else {
+            localized_to_canonical(&fmt_raw, NumberLocale::PT_BR)
+        };
+        let nloc = if is_en {
+            NumberLocale::EN
+        } else {
+            NumberLocale::PT_BR
+        };
+        let styled = apply_custom_format(&v0.to_core_value_locale(is_en), &canonical, nloc);
+        return EvalValue::Text(styled.text);
+    }
+
+    let s = v0.to_concat_string(is_en);
+    match func {
+        FuncId::Upper => EvalValue::Text(s.to_uppercase()),
+        FuncId::Lower => EvalValue::Text(s.to_lowercase()),
+        FuncId::Trim => {
+            let collapsed: Vec<&str> = s.split_whitespace().collect();
+            EvalValue::Text(collapsed.join(" "))
+        }
+        FuncId::Len => EvalValue::Number(Decimal::from_i64(s.chars().count() as i64)),
+        FuncId::Left => {
+            let n = if let Some(a1) = args.get(1) {
+                let nv = eval_expr(st, doc, scope, record_id, a1, is_en, stack);
+                let Ok(d) = to_number_strict(&nv) else {
+                    return EvalValue::Error(nv.as_error().unwrap_or(FormulaError::Type));
+                };
+                let k = d.to_f64().trunc() as i64;
+                if k < 0 {
+                    return EvalValue::Error(FormulaError::Value);
+                }
+                k as usize
+            } else {
+                1
+            };
+            EvalValue::Text(s.chars().take(n).collect())
+        }
+        FuncId::Right => {
+            let n = if let Some(a1) = args.get(1) {
+                let nv = eval_expr(st, doc, scope, record_id, a1, is_en, stack);
+                let Ok(d) = to_number_strict(&nv) else {
+                    return EvalValue::Error(nv.as_error().unwrap_or(FormulaError::Type));
+                };
+                let k = d.to_f64().trunc() as i64;
+                if k < 0 {
+                    return EvalValue::Error(FormulaError::Value);
+                }
+                k as usize
+            } else {
+                1
+            };
+            let chars: Vec<char> = s.chars().collect();
+            let start = chars.len().saturating_sub(n);
+            EvalValue::Text(chars[start..].iter().collect())
+        }
+        FuncId::Mid => {
+            let p_v = eval_expr(st, doc, scope, record_id, &args[1], is_en, stack);
+            let n_v = eval_expr(st, doc, scope, record_id, &args[2], is_en, stack);
+            let Ok(pd) = to_number_strict(&p_v) else {
+                return EvalValue::Error(p_v.as_error().unwrap_or(FormulaError::Type));
+            };
+            let Ok(nd) = to_number_strict(&n_v) else {
+                return EvalValue::Error(n_v.as_error().unwrap_or(FormulaError::Type));
+            };
+            let start_1 = pd.to_f64().trunc() as i64;
+            let count = nd.to_f64().trunc() as i64;
+            if start_1 < 1 || count < 0 {
+                return EvalValue::Error(FormulaError::Value);
+            }
+            EvalValue::Text(
+                s.chars()
+                    .skip((start_1 - 1) as usize)
+                    .take(count as usize)
+                    .collect(),
+            )
+        }
+        _ => EvalValue::Error(FormulaError::Value),
+    }
+}
+
+fn eval_date_fn(
+    st: &mut EvalCacheState,
+    doc: &Document,
+    scope: &dyn VisibilityScope,
+    record_id: RecordId,
+    func: FuncId,
+    args: &[CompiledExpr],
+    is_en: bool,
+    stack: &mut Vec<CellAddress>,
+) -> EvalValue {
+    match func {
+        FuncId::Date => {
+            let yv = eval_expr(st, doc, scope, record_id, &args[0], is_en, stack);
+            let mv = eval_expr(st, doc, scope, record_id, &args[1], is_en, stack);
+            let dv = eval_expr(st, doc, scope, record_id, &args[2], is_en, stack);
+            let (Ok(y), Ok(m), Ok(d)) = (
+                to_number_strict(&yv),
+                to_number_strict(&mv),
+                to_number_strict(&dv),
+            ) else {
+                return EvalValue::Error(
+                    yv.as_error()
+                        .or(mv.as_error())
+                        .or(dv.as_error())
+                        .unwrap_or(FormulaError::Type),
+                );
+            };
+            let yi = y.to_f64().trunc() as i32;
+            let mi = m.to_f64().trunc() as i64;
+            let di = d.to_f64().trunc() as i64;
+            if !(1..=12).contains(&mi) || !(1..=31).contains(&di) {
+                return EvalValue::Error(FormulaError::Num);
+            }
+            NaiveDate::from_ymd(yi, mi as u8, di as u8)
+                .map(EvalValue::Date)
+                .unwrap_or(EvalValue::Error(FormulaError::Num))
+        }
+        FuncId::Year | FuncId::Month | FuncId::Day => {
+            let v = eval_expr(st, doc, scope, record_id, &args[0], is_en, stack);
+            let d = match v {
+                EvalValue::Error(e) => return EvalValue::Error(e),
+                EvalValue::Date(d) | EvalValue::DateTime { date: d, .. } => d,
+                EvalValue::Null => return EvalValue::Null,
+                _ => return EvalValue::Error(FormulaError::Type),
+            };
+            let n = match func {
+                FuncId::Year => i64::from(d.year),
+                FuncId::Month => i64::from(d.month),
+                FuncId::Day => i64::from(d.day),
+                _ => 0,
+            };
+            EvalValue::Number(Decimal::from_i64(n))
+        }
+        FuncId::Hour | FuncId::Minute | FuncId::Second => {
+            let v = eval_expr(st, doc, scope, record_id, &args[0], is_en, stack);
+            let secs = match v {
+                EvalValue::Error(e) => return EvalValue::Error(e),
+                EvalValue::Time(s) | EvalValue::DateTime { seconds: s, .. } => i64::from(s),
+                EvalValue::Duration(d) => d.abs(),
+                EvalValue::Null => return EvalValue::Null,
+                _ => return EvalValue::Error(FormulaError::Type),
+            };
+            let val = match func {
+                FuncId::Hour => secs / 3600,
+                FuncId::Minute => (secs % 3600) / 60,
+                FuncId::Second => secs % 60,
+                _ => 0,
+            };
+            EvalValue::Number(Decimal::from_i64(val))
+        }
+        FuncId::Days => {
+            let v1 = eval_expr(st, doc, scope, record_id, &args[0], is_en, stack);
+            let v2 = eval_expr(st, doc, scope, record_id, &args[1], is_en, stack);
+            let d1 = match v1 {
+                EvalValue::Error(e) => return EvalValue::Error(e),
+                EvalValue::Date(d) | EvalValue::DateTime { date: d, .. } => d,
+                _ => return EvalValue::Error(FormulaError::Type),
+            };
+            let d2 = match v2 {
+                EvalValue::Error(e) => return EvalValue::Error(e),
+                EvalValue::Date(d) | EvalValue::DateTime { date: d, .. } => d,
+                _ => return EvalValue::Error(FormulaError::Type),
+            };
+            EvalValue::Number(Decimal::from_i64(d1.to_epoch_days() - d2.to_epoch_days()))
+        }
+        FuncId::Edate => {
+            let v1 = eval_expr(st, doc, scope, record_id, &args[0], is_en, stack);
+            let v2 = eval_expr(st, doc, scope, record_id, &args[1], is_en, stack);
+            let d1 = match v1 {
+                EvalValue::Error(e) => return EvalValue::Error(e),
+                EvalValue::Date(d) | EvalValue::DateTime { date: d, .. } => d,
+                _ => return EvalValue::Error(FormulaError::Type),
+            };
+            let Ok(m) = to_number_strict(&v2) else {
+                return EvalValue::Error(v2.as_error().unwrap_or(FormulaError::Type));
+            };
+            d1.add_months_clamped(m.to_f64().trunc() as i32)
+                .map(EvalValue::Date)
+                .unwrap_or(EvalValue::Error(FormulaError::Num))
+        }
+        _ => EvalValue::Error(FormulaError::Value),
+    }
+}
+
+fn eval_math_fn(
+    st: &mut EvalCacheState,
+    doc: &Document,
+    scope: &dyn VisibilityScope,
+    record_id: RecordId,
+    func: FuncId,
+    args: &[CompiledExpr],
+    is_en: bool,
+    stack: &mut Vec<CellAddress>,
+) -> EvalValue {
+    let v0 = eval_expr(st, doc, scope, record_id, &args[0], is_en, stack);
+    let Ok(d0) = to_number_strict(&v0) else {
+        return EvalValue::Error(v0.as_error().unwrap_or(FormulaError::Type));
+    };
+    match func {
+        FuncId::Abs => Decimal::from_parts(d0.mantissa().abs(), d0.scale())
+            .map(EvalValue::Number)
+            .unwrap_or(EvalValue::Error(FormulaError::Num)),
+        FuncId::Sqrt => {
+            if d0.mantissa() < 0 {
+                return EvalValue::Error(FormulaError::Num);
+            }
+            Decimal::from_f64_checked(d0.to_f64().sqrt())
+                .map(EvalValue::Number)
+                .unwrap_or(EvalValue::Error(FormulaError::Num))
+        }
+        FuncId::Power => {
+            let v1 = eval_expr(st, doc, scope, record_id, &args[1], is_en, stack);
+            let Ok(d1) = to_number_strict(&v1) else {
+                return EvalValue::Error(v1.as_error().unwrap_or(FormulaError::Type));
+            };
+            if d0.is_zero() && d1.mantissa() < 0 {
+                return EvalValue::Error(FormulaError::DivZero);
+            }
+            Decimal::from_f64_checked(d0.to_f64().powf(d1.to_f64()))
+                .map(EvalValue::Number)
+                .unwrap_or(EvalValue::Error(FormulaError::Num))
+        }
+        FuncId::Mod => {
+            let v1 = eval_expr(st, doc, scope, record_id, &args[1], is_en, stack);
+            let Ok(d1) = to_number_strict(&v1) else {
+                return EvalValue::Error(v1.as_error().unwrap_or(FormulaError::Type));
+            };
+            if d1.is_zero() {
+                return EvalValue::Error(FormulaError::DivZero);
+            }
+            let a = d0.to_f64();
+            let b = d1.to_f64();
+            let r = a - b * (a / b).floor();
+            Decimal::from_f64_checked(r)
+                .map(EvalValue::Number)
+                .unwrap_or(EvalValue::Error(FormulaError::Num))
+        }
+        FuncId::Round | FuncId::RoundUp | FuncId::RoundDown => {
+            let v1 = eval_expr(st, doc, scope, record_id, &args[1], is_en, stack);
+            let Ok(d1) = to_number_strict(&v1) else {
+                return EvalValue::Error(v1.as_error().unwrap_or(FormulaError::Type));
+            };
+            let digits = d1.to_f64().trunc() as i32;
+            if digits >= 0 && func == FuncId::Round {
+                return EvalValue::Number(d0.round_dp(digits.min(18) as u8));
+            }
+            let factor = 10_f64.powi(digits);
+            let x = d0.to_f64() * factor;
+            let rounded = match func {
+                FuncId::Round => x.round(),
+                FuncId::RoundUp => {
+                    if x >= 0.0 {
+                        x.ceil()
+                    } else {
+                        x.floor()
+                    }
+                }
+                FuncId::RoundDown => x.trunc(),
+                _ => x,
+            };
+            Decimal::from_f64_checked(rounded / factor)
+                .map(EvalValue::Number)
+                .unwrap_or(EvalValue::Error(FormulaError::Num))
+        }
+        _ => EvalValue::Error(FormulaError::Value),
+    }
+}
+
+fn eval_stats_fn(
+    st: &mut EvalCacheState,
+    doc: &Document,
+    scope: &dyn VisibilityScope,
+    record_id: RecordId,
+    func: FuncId,
+    args: &[CompiledExpr],
+    is_en: bool,
+    stack: &mut Vec<CellAddress>,
+) -> EvalValue {
+    let extract_nums = |items: Vec<EvalValue>| -> Result<Vec<Decimal>, FormulaError> {
+        let mut nums = Vec::new();
+        for it in items {
+            match it {
+                EvalValue::Error(e) => return Err(e),
+                EvalValue::Null => {}
+                EvalValue::Number(d) => nums.push(d),
+                _ => return Err(FormulaError::Type),
+            }
+        }
+        Ok(nums)
+    };
+
+    if func == FuncId::Percentile {
+        let list = eval_as_list(st, doc, scope, record_id, &args[0], is_en, stack);
+        let kv = eval_expr(st, doc, scope, record_id, &args[1], is_en, stack);
+        let Ok(kd) = to_number_strict(&kv) else {
+            return EvalValue::Error(kv.as_error().unwrap_or(FormulaError::Type));
+        };
+        let k = kd.to_f64();
+        if !(0.0..=1.0).contains(&k) {
+            return EvalValue::Error(FormulaError::Num);
+        }
+        let mut nums = match extract_nums(list) {
+            Ok(v) => v,
+            Err(e) => return EvalValue::Error(e),
+        };
+        if nums.is_empty() {
+            return EvalValue::Error(FormulaError::Num);
+        }
+        nums.sort();
+        let pos = k * ((nums.len() - 1) as f64);
+        let lo = pos.floor() as usize;
+        let hi = pos.ceil() as usize;
+        let frac = pos - (lo as f64);
+        let v = nums[lo].to_f64() + frac * (nums[hi].to_f64() - nums[lo].to_f64());
+        return Decimal::from_f64_checked(v)
+            .map(EvalValue::Number)
+            .unwrap_or(EvalValue::Error(FormulaError::Num));
+    }
+
+    let mut items = Vec::new();
+    for a in args {
+        match eval_expr(st, doc, scope, record_id, a, is_en, stack) {
+            EvalValue::Error(e) => return EvalValue::Error(e),
+            EvalValue::List(l) => items.extend(l),
+            other => items.push(other),
+        }
+    }
+    let mut nums = match extract_nums(items) {
+        Ok(v) => v,
+        Err(e) => return EvalValue::Error(e),
+    };
+    if nums.is_empty() {
+        return EvalValue::Error(FormulaError::Num);
+    }
+    match func {
+        FuncId::Median => {
+            nums.sort();
+            let n = nums.len();
+            if n % 2 == 1 {
+                EvalValue::Number(nums[n / 2])
+            } else {
+                nums[n / 2 - 1]
+                    .checked_add(nums[n / 2])
+                    .and_then(|s| s.div_rounded(Decimal::from_i64(2), 12))
+                    .map(EvalValue::Number)
+                    .unwrap_or(EvalValue::Error(FormulaError::Num))
+            }
+        }
+        FuncId::Mode => {
+            let mut counts: HashMap<Decimal, usize> = HashMap::new();
+            for n in &nums {
+                *counts.entry(*n).or_insert(0) += 1;
+            }
+            let max_c = counts.values().copied().max().unwrap_or(0);
+            if max_c <= 1 {
+                return EvalValue::Error(FormulaError::NotFound);
+            }
+            let winner = nums
+                .into_iter()
+                .find(|n| counts.get(n).copied().unwrap_or(0) == max_c)
+                .unwrap();
+            EvalValue::Number(winner)
+        }
+        FuncId::Stdev => {
+            if nums.len() < 2 {
+                return EvalValue::Error(FormulaError::DivZero);
+            }
+            let n = nums.len() as f64;
+            let mean = nums.iter().map(|d| d.to_f64()).sum::<f64>() / n;
+            let var = nums
+                .iter()
+                .map(|d| {
+                    let diff = d.to_f64() - mean;
+                    diff * diff
+                })
+                .sum::<f64>()
+                / (n - 1.0);
+            Decimal::from_f64_checked(var.sqrt())
+                .map(EvalValue::Number)
+                .unwrap_or(EvalValue::Error(FormulaError::Num))
+        }
+        _ => EvalValue::Error(FormulaError::Value),
+    }
+}
+
+fn eval_positional_fn(
+    st: &mut EvalCacheState,
+    doc: &Document,
+    scope: &dyn VisibilityScope,
+    record_id: RecordId,
+    func: FuncId,
+    args: &[CompiledExpr],
+    is_en: bool,
+    stack: &mut Vec<CellAddress>,
+) -> EvalValue {
+    let Some((parent_opt, idx)) = doc.record_position_in_parent(record_id) else {
+        return EvalValue::Error(FormulaError::Ref);
+    };
+    let siblings: &[RecordId] = match parent_opt {
+        Some((pid, fid)) => doc.record(pid).map(|p| p.children(fid)).unwrap_or(&[]),
+        None => &doc.root_records,
+    };
+    match func {
+        FuncId::RowNum => EvalValue::Number(Decimal::from_i64((idx + 1) as i64)),
+        FuncId::Siblings => EvalValue::Number(Decimal::from_i64(siblings.len() as i64)),
+        FuncId::RunningSum => {
+            let Some(CompiledExpr::Ref(FieldRef::SameRow(fid))) = args.first() else {
+                return EvalValue::Error(FormulaError::Value);
+            };
+            let target_fid = *fid;
+            let sib_ids: Vec<RecordId> = siblings[..=idx].to_vec();
+            let mut sum = Decimal::ZERO;
+            for sid in sib_ids {
+                let v = eval_cell_inner(
+                    st,
+                    doc,
+                    scope,
+                    CellAddress::new(sid, target_fid),
+                    is_en,
+                    stack,
+                );
+                match v {
+                    EvalValue::Error(e) => return EvalValue::Error(e),
+                    EvalValue::Null => {}
+                    EvalValue::Number(d) => {
+                        let Ok(next) = sum.checked_add(d) else {
+                            return EvalValue::Error(FormulaError::Num);
+                        };
+                        sum = next;
+                    }
+                    _ => return EvalValue::Error(FormulaError::Type),
+                }
+            }
+            EvalValue::Number(sum)
+        }
+        _ => EvalValue::Error(FormulaError::Value),
+    }
+}
+
+#[derive(Clone, Debug)]
+enum CriteriaMatcher {
+    IsBlank,
+    NotBlank,
+    Exact(EvalValue),
+    Cmp(BinaryOp, EvalValue),
+    Wildcard(String),
+}
+
+impl CriteriaMatcher {
+    fn from_eval(crit: &EvalValue, _is_en: bool) -> Self {
+        let EvalValue::Text(raw) = crit else {
+            return if crit.is_null() {
+                Self::IsBlank
+            } else {
+                Self::Exact(crit.clone())
+            };
+        };
+        let s = raw.trim();
+        if s.is_empty() {
+            return Self::IsBlank;
+        }
+        if let Some(rest) = s.strip_prefix("<>") {
+            let r = rest.trim();
+            if r.is_empty() {
+                return Self::NotBlank;
+            }
+            return Self::Cmp(BinaryOp::Ne, parse_criteria_operand(r));
+        }
+        for (prefix, op) in [
+            (">=", BinaryOp::Ge),
+            ("<=", BinaryOp::Le),
+            (">", BinaryOp::Gt),
+            ("<", BinaryOp::Lt),
+            ("=", BinaryOp::Eq),
+        ] {
+            if let Some(rest) = s.strip_prefix(prefix) {
+                let r = rest.trim();
+                if r.is_empty() && op == BinaryOp::Eq {
+                    return Self::IsBlank;
+                }
+                return Self::Cmp(op, parse_criteria_operand(r));
+            }
+        }
+        if s.contains('*') || s.contains('?') {
+            Self::Wildcard(s.to_lowercase())
+        } else {
+            Self::Exact(EvalValue::Text(s.to_string()))
+        }
+    }
+
+    fn matches(&self, val: &EvalValue) -> bool {
+        if val.is_error() {
+            return false;
+        }
+        match self {
+            Self::IsBlank => val.is_null() || matches!(val, EvalValue::Text(t) if t.is_empty()),
+            Self::NotBlank => !val.is_null() && !matches!(val, EvalValue::Text(t) if t.is_empty()),
+            Self::Exact(target) => match (val, target) {
+                (EvalValue::Text(a), EvalValue::Text(b)) => a.to_lowercase() == b.to_lowercase(),
+                _ => matches!(
+                    eval_compare(BinaryOp::Eq, val, target),
+                    EvalValue::Boolean(true)
+                ),
+            },
+            Self::Cmp(op, rhs) => {
+                if *op == BinaryOp::Eq {
+                    if let (EvalValue::Text(a), EvalValue::Text(b)) = (val, rhs) {
+                        if b.contains('*') || b.contains('?') {
+                            return wildcard_match(&b.to_lowercase(), &a.to_lowercase());
+                        }
+                        return a.to_lowercase() == b.to_lowercase();
+                    }
+                }
+                matches!(eval_compare(*op, val, rhs), EvalValue::Boolean(true))
+            }
+            Self::Wildcard(pat) => match val {
+                EvalValue::Null => false,
+                other => wildcard_match(pat, &other.to_concat_string(false).to_lowercase()),
+            },
+        }
+    }
+}
+
+fn parse_criteria_operand(raw: &str) -> EvalValue {
+    if let Ok(d) = Decimal::parse_user_input(raw) {
+        return EvalValue::Number(d);
+    }
+    if let Ok(dt) = NaiveDate::parse_user_input(raw, NaiveDate::current_system_year()) {
+        return EvalValue::Date(dt);
+    }
+    match raw.to_uppercase().as_str() {
+        "VERDADEIRO" | "TRUE" | "SIM" | "YES" => EvalValue::Boolean(true),
+        "FALSO" | "FALSE" | "NÃO" | "NAO" | "NO" => EvalValue::Boolean(false),
+        _ => EvalValue::Text(raw.to_string()),
+    }
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_idx, mut match_idx) = (None, 0usize);
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}

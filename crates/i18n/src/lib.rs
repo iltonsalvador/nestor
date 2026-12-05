@@ -188,6 +188,7 @@ pub struct Translations {
     pub messages: MessageStrings,
     pub errors: ErrorStrings,
     pub schema_defaults: SchemaDefaultStrings,
+    pub formulas: FormulaStrings,
 }
 
 impl Translations {
@@ -385,6 +386,10 @@ pub struct RibbonStrings {
     pub more_zoom_label: String,
     pub more_language: String,
     pub more_about: String,
+    pub sec_recent_files: String,
+    pub recent_empty: String,
+    pub clear_recent_files: String,
+    pub more_collapsed_width: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -416,8 +421,6 @@ pub struct GridStrings {
     pub empty_schema_hint: String,
     pub no_records_yet: String,
     pub add_first_record: String,
-    pub hover_insert_child_tip: String,
-    pub hover_delete_record_tip: String,
     pub block_collapsed_badge: String,
     pub add_column_placeholder: String,
     pub grand_total_with_hidden: String,
@@ -427,6 +430,8 @@ pub struct GridStrings {
     pub default_col_prefix: String,
     pub collapse_block_tip: String,
     pub expand_block_tip: String,
+    pub collapsed_label_tip: String,
+    pub collapsed_pill_tip: String,
     pub drag_block_tip: String,
     pub drag_block_invalid_tip: String,
     pub insert_col_here_tip: String,
@@ -780,6 +785,48 @@ pub struct SchemaDefaultStrings {
     pub fallback_field: String,
     pub fallback_column_prefix: String,
     pub imported_title: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FormulaStrings {
+    pub fx_tooltip: String,
+    pub scope_cell_only: String,
+    pub scope_whole_column: String,
+    pub keep_data_as_overrides: String,
+    pub confirm: String,
+    pub cancel: String,
+    pub remove_prompt: String,
+    pub freeze_values: String,
+    pub clear_values: String,
+    pub browser_title: String,
+    pub browser_search_hint: String,
+    pub browser_all_categories: String,
+    pub browser_insert: String,
+    pub help_title: String,
+    pub help_example_label: String,
+    pub f1_hint: String,
+    pub ctx_duplicate_column: String,
+    pub ctx_edit_formula: String,
+    pub ctx_remove_formula: String,
+    pub ctx_edit_cell_formula: String,
+    pub ctx_set_cell_literal: String,
+    pub ctx_restore_column_formula: String,
+    pub readonly_tooltip: String,
+    pub override_literal_tooltip: String,
+    pub override_formula_tooltip: String,
+    pub header_formula_tooltip: String,
+    pub op_set_formula: String,
+    pub op_remove_formula: String,
+    pub op_set_override: String,
+    pub op_clear_override: String,
+    pub op_duplicate_col: String,
+    pub paste_skipped_readonly: String,
+    pub warn_broken_refs: String,
+    pub error_count_one: String,
+    pub error_count_many: String,
+    pub error_jump_tooltip: String,
+    pub copy_suffix: String,
 }
 
 #[cfg(test)]

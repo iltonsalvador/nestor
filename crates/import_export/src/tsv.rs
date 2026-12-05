@@ -58,15 +58,16 @@ pub fn selection_to_tsv_with_locale(
         return String::new();
     };
     match sel {
-        Selection::Cell(addr) => format_cell_for_clipboard(doc, *addr, locale),
+        Selection::Cell(addr) => format_cell_for_clipboard(doc, cache, *addr, locale),
         Selection::VisualRange { anchor, focus } => {
-            range_to_tsv_lines(doc, cells_snapshot, *anchor, *focus, locale).join("\n")
+            range_to_tsv_lines(doc, cache, cells_snapshot, *anchor, *focus, locale).join("\n")
         }
         Selection::MultiRanges(ranges) => {
             let mut lines = Vec::new();
             for range in ranges {
                 lines.extend(range_to_tsv_lines(
                     doc,
+                    cache,
                     cells_snapshot,
                     range.anchor,
                     range.focus,
@@ -77,7 +78,6 @@ pub fn selection_to_tsv_with_locale(
         }
         Selection::Records(ids) => {
             let mut lines = Vec::new();
-            let _ = cache;
             let hidden = view.hidden_fields_by_collapsed_groups(&doc.schema);
             for &rid in ids {
                 if let Some(rec) = doc.record(rid) {
@@ -86,7 +86,12 @@ pub fn selection_to_tsv_with_locale(
                             .scalar_fields()
                             .filter(|f| !hidden.contains(&f.id))
                             .map(|f| {
-                                format_cell_for_clipboard(doc, CellAddress::new(rid, f.id), locale)
+                                format_cell_for_clipboard(
+                                    doc,
+                                    cache,
+                                    CellAddress::new(rid, f.id),
+                                    locale,
+                                )
                             })
                             .collect();
                         lines.push(cols.join("\t"));
@@ -136,6 +141,7 @@ pub fn selection_to_tsv_with_locale(
                         for &fid in fields {
                             row_cells.push(format_cell_for_clipboard(
                                 doc,
+                                cache,
                                 CellAddress::new(rid, fid),
                                 locale,
                             ));
@@ -155,6 +161,7 @@ pub fn selection_to_tsv_with_locale(
 
 fn range_to_tsv_lines(
     doc: &Document,
+    cache: &ViewCache,
     cells_snapshot: &[(CellAddress, f32, i64)],
     anchor: CellAddress,
     focus: CellAddress,
@@ -179,13 +186,13 @@ fn range_to_tsv_lines(
             row.sort_by(|a, b| a.0.total_cmp(&b.0));
             let cols: Vec<String> = row
                 .into_iter()
-                .map(|(_, addr)| format_cell_for_clipboard(doc, addr, locale))
+                .map(|(_, addr)| format_cell_for_clipboard(doc, cache, addr, locale))
                 .collect();
             lines.push(cols.join("\t"));
         }
         lines
     } else {
-        vec![format_cell_for_clipboard(doc, focus, locale)]
+        vec![format_cell_for_clipboard(doc, cache, focus, locale)]
     }
 }
 
@@ -213,7 +220,12 @@ fn collect_visible_records_of_type(
     }
 }
 
-fn format_cell_for_clipboard(doc: &Document, addr: CellAddress, locale: NumberLocale) -> String {
+fn format_cell_for_clipboard(
+    doc: &Document,
+    cache: &ViewCache,
+    addr: CellAddress,
+    locale: NumberLocale,
+) -> String {
     let kind = doc
         .schema
         .find_field(addr.field_id)
@@ -221,7 +233,8 @@ fn format_cell_for_clipboard(doc: &Document, addr: CellAddress, locale: NumberLo
         .unwrap_or(ScalarKind::Text);
     let col_fmt = doc.schema.find_field(addr.field_id).map(|(_, f)| &f.format);
     let resolved = resolve_format(doc.cell_formats.get(&addr), col_fmt, kind);
-    format_value_with_locale(doc.cell_value(addr), &resolved, locale)
+    let val = cache.eval_cell_as_value(doc, addr);
+    format_value_with_locale(&val, &resolved, locale)
 }
 
 #[must_use]
@@ -251,13 +264,19 @@ pub fn build_paste_batch(
     }
     let start_rec = doc.record(start_cell.record_id)?;
     let td = doc.schema.type_def(start_rec.type_id)?;
-    let scalar_fields: Vec<(FieldId, ScalarKind)> = td
+    let scalar_fields: Vec<(FieldId, ScalarKind, bool)> = td
         .scalar_fields()
-        .map(|f| (f.id, f.scalar_kind().unwrap_or(ScalarKind::Text)))
+        .map(|f| {
+            (
+                f.id,
+                f.scalar_kind().unwrap_or(ScalarKind::Text),
+                f.is_calculated(),
+            )
+        })
         .collect();
     let start_col_idx = scalar_fields
         .iter()
-        .position(|(fid, _)| *fid == start_cell.field_id)?;
+        .position(|(fid, _, _)| *fid == start_cell.field_id)?;
 
     let siblings: Vec<RecordId> = match start_rec.parent {
         Some((pid, cfid)) => cache.children_for(doc, pid, cfid).to_vec(),
@@ -270,14 +289,17 @@ pub fn build_paste_batch(
     let default_year = NaiveDate::current_system_year();
     let mut ops = Vec::new();
 
-    // Preenche linhas existentes.
+    // Preenche linhas existentes (colando apenas em colunas editáveis, F38).
     let existing_count = matrix.len().min(available_rows);
     for (r_off, row_vals) in matrix.iter().take(existing_count).enumerate() {
         let target_rid = siblings[start_row_idx + r_off];
         for (c_off, raw) in row_vals.iter().enumerate() {
-            let Some(&(fid, sk)) = scalar_fields.get(start_col_idx + c_off) else {
+            let Some(&(fid, sk, is_calc)) = scalar_fields.get(start_col_idx + c_off) else {
                 break;
             };
+            if is_calc {
+                continue;
+            }
             let val = parse_raw_for_kind(raw, sk, default_year);
             ops.push(Operation::Data(DataOp::SetCellValue {
                 address: CellAddress::new(target_rid, fid),
@@ -296,9 +318,12 @@ pub fn build_paste_batch(
             let new_rid = RecordId::new();
             let mut scalar_values = HashMap::new();
             for (c_off, raw) in row_vals.iter().enumerate() {
-                let Some(&(fid, sk)) = scalar_fields.get(start_col_idx + c_off) else {
+                let Some(&(fid, sk, is_calc)) = scalar_fields.get(start_col_idx + c_off) else {
                     break;
                 };
+                if is_calc {
+                    continue;
+                }
                 let val = parse_raw_for_kind(raw, sk, default_year);
                 if !val.is_null() {
                     scalar_values.insert(fid, val);
@@ -485,5 +510,63 @@ mod tests {
         ]));
         let tsv_visible_only = selection_to_tsv(&doc_grp, &view_grp, &cache, &[]);
         assert_eq!(tsv_visible_only, "501\n502\n503\n504");
+    }
+
+    #[test]
+    fn calculated_column_exports_values_and_skips_paste() {
+        use nestor_core::FieldDef;
+        use nestor_formulas::{compile_user_formula, DependencyGraph, FormulaLocale};
+
+        let (mut doc, ids) = build_demo_document();
+        let mut total_f = FieldDef::scalar("Total", ScalarKind::Number);
+        let total_fid = total_f.id;
+        let comp = compile_user_formula(
+            "=[Qtde] * [Unitário]",
+            ids.item_type,
+            Some(total_fid),
+            &doc.schema,
+            &DependencyGraph::from_schema(&doc.schema),
+            FormulaLocale::PtBr,
+        )
+        .unwrap();
+        total_f.formula = Some(comp.canonical);
+        doc.schema
+            .type_def_mut(ids.item_type)
+            .unwrap()
+            .fields
+            .push(total_f);
+
+        let cache = ViewCache::build(&doc, &ViewState::new());
+        let p1 = doc.root_records[0];
+        let item0 = cache.children_for(&doc, p1, ids.ped_itens)[0];
+
+        // Copiar TSV retorna valor calculado (720 = 3 * 240).
+        let mut view_cell = ViewState::new();
+        view_cell.selection = Some(Selection::Cell(CellAddress::new(item0, total_fid)));
+        assert_eq!(selection_to_tsv(&doc, &view_cell, &cache, &[]), "720");
+
+        // Exportar CSV e JSON inclui o valor calculado 720.
+        let csv_res = export_csv_block(&doc, Some(&cache), ids.item_type, ';').unwrap();
+        assert!(
+            csv_res
+                .csv_text
+                .contains("Teclado Mecânico;3;R$ 240,00;720"),
+            "unexpected csv: {}",
+            csv_res.csv_text
+        );
+        let json_res = export_json(&doc, Some(&cache)).unwrap();
+        assert!(json_res.contains("\"Total\": 720"));
+
+        // Colar sobre coluna calculada ignora a coluna calculada (F38).
+        let matrix = parse_tsv_matrix("999\n");
+        let plan = build_paste_batch(
+            &doc,
+            &cache,
+            CellAddress::new(item0, total_fid),
+            &matrix,
+            false,
+        )
+        .unwrap();
+        assert!(plan.operations.is_empty());
     }
 }

@@ -221,21 +221,32 @@ pub fn export_csv_block(
         }
     }
 
+    let fallback_eval;
+    let eval_ref = if cache.is_none() {
+        fallback_eval = Some(nestor_formulas::EvalCache::new(doc));
+        fallback_eval.as_ref()
+    } else {
+        None
+    };
+
     let rows_exported = records_to_export.len();
     for rid in records_to_export {
-        let Some(rec) = doc.record(rid) else {
+        let Some(_rec) = doc.record(rid) else {
             continue;
         };
         let mut cells = Vec::with_capacity(scalar_fields.len());
         for f in &scalar_fields {
             let sk = f.scalar_kind().unwrap_or(ScalarKind::Text);
-            let resolved = resolve_format(
-                doc.cell_formats
-                    .get(&nestor_core::CellAddress::new(rid, f.id)),
-                Some(&f.format),
-                sk,
-            );
-            let txt = format_value(rec.get_scalar(f.id), &resolved);
+            let addr = nestor_core::CellAddress::new(rid, f.id);
+            let resolved = resolve_format(doc.cell_formats.get(&addr), Some(&f.format), sk);
+            let val = match cache {
+                Some(c) => c.eval_cell_as_value(doc, addr),
+                None => eval_ref
+                    .expect("eval_ref")
+                    .eval_cell(doc, &nestor_formulas::AllRecordsScope, addr, false)
+                    .to_core_value(),
+            };
+            let txt = format_value(&val, &resolved);
             cells.push(escape_csv_cell(&txt, delimiter));
         }
         lines.push(cells.join(&delimiter.to_string()));

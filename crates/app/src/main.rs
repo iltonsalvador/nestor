@@ -20,8 +20,10 @@
 
 mod about;
 mod address_bar;
+mod app_icon;
 mod bench;
 mod fonts;
+mod formula_ui;
 mod gallery;
 mod grid_widget;
 mod icons;
@@ -33,13 +35,20 @@ mod state;
 mod status_bar;
 mod theme;
 
-use crate::prefs::UserPrefs;
+use crate::prefs::{AppSessionState, UserSettings, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH};
 use crate::state::EditorApp;
 use crate::theme::ThemeMode;
 use nestor_i18n::Locale;
 
+#[must_use]
+pub const fn resolve_initial_decorations(cli_flag: bool, saved_pref: bool) -> bool {
+    cli_flag || saved_pref
+}
+
 struct NestorApplication {
     app: EditorApp,
+    decorations_synced: bool,
+    pending_state_save_at: Option<std::time::Instant>,
 }
 
 impl eframe::App for NestorApplication {
@@ -48,6 +57,82 @@ impl eframe::App for NestorApplication {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.decorations_synced {
+            self.decorations_synced = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(
+                self.app.native_decorations,
+            ));
+        }
+
+        let (inner_rect, outer_rect, maximized, minimized, close_requested) = ctx.input(|i| {
+            let vp = i.viewport();
+            (
+                vp.inner_rect,
+                vp.outer_rect,
+                vp.maximized,
+                vp.minimized,
+                vp.close_requested(),
+            )
+        });
+        if minimized != Some(true) {
+            let mut geom_changed = false;
+            let is_max = maximized.unwrap_or(self.app.session_state.window.maximized);
+            if let Some(m) = maximized {
+                if m != self.app.session_state.window.maximized {
+                    self.app.session_state.window.maximized = m;
+                    geom_changed = true;
+                }
+            }
+            if !is_max {
+                if let Some(ir) = inner_rect {
+                    let w = ir.width();
+                    let h = ir.height();
+                    if w >= 400.0
+                        && h >= 300.0
+                        && ((w - self.app.session_state.window.width).abs() >= 1.0
+                            || (h - self.app.session_state.window.height).abs() >= 1.0)
+                    {
+                        self.app.session_state.window.width = w;
+                        self.app.session_state.window.height = h;
+                        geom_changed = true;
+                    }
+                }
+                if let Some(or) = outer_rect {
+                    let px = or.min.x;
+                    let py = or.min.y;
+                    if px.is_finite()
+                        && py.is_finite()
+                        && (self
+                            .app
+                            .session_state
+                            .window
+                            .pos_x
+                            .is_none_or(|old| (px - old).abs() >= 1.0)
+                            || self
+                                .app
+                                .session_state
+                                .window
+                                .pos_y
+                                .is_none_or(|old| (py - old).abs() >= 1.0))
+                    {
+                        self.app.session_state.window.pos_x = Some(px);
+                        self.app.session_state.window.pos_y = Some(py);
+                        geom_changed = true;
+                    }
+                }
+            }
+            if geom_changed {
+                self.pending_state_save_at = Some(std::time::Instant::now());
+            }
+        }
+        if close_requested
+            || self
+                .pending_state_save_at
+                .is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(500))
+        {
+            self.app.save_session_state();
+            self.pending_state_save_at = None;
+        }
         ctx.input(|i| {
             if let Some(file) = i.raw.dropped_files.first() {
                 if let Some(path) = &file.path {
@@ -78,8 +163,11 @@ impl eframe::App for NestorApplication {
                     next_zoom = Some(self.app.ui_zoom - 0.1);
                 }
             }
-            if i.key_pressed(egui::Key::F1) {
-                self.app.toggle_about();
+            if i.key_pressed(egui::Key::F1) && self.app.formula_edit.is_none() {
+                let addr_focused = ctx.memory(|m| m.has_focus(egui::Id::new("address_bar_input")));
+                if !addr_focused {
+                    self.app.toggle_about();
+                }
             }
         });
         if let Some(z) = next_zoom {
@@ -215,7 +303,8 @@ fn main() -> eframe::Result<()> {
         bench::run_benchmarks();
         return Ok(());
     }
-    let prefs = UserPrefs::load();
+    let prefs = UserSettings::load();
+    let session_state = AppSessionState::load();
     let start_with_demo = args.iter().any(|a| a == "--demo");
     let show_dev_gallery = args.iter().any(|a| a == "--dev-gallery");
     let has_cli_lang = args
@@ -229,21 +318,33 @@ fn main() -> eframe::Result<()> {
             .unwrap_or_else(|| Locale::detect(&args))
     };
     let native_decorations_cli = args.iter().any(|a| a == "--native-decorations");
-    let use_native_decorations = native_decorations_cli || prefs.native_decorations;
+    let use_native_decorations =
+        resolve_initial_decorations(native_decorations_cli, prefs.native_decorations);
     let initial_file = args
         .iter()
         .skip(1)
         .find(|a| !a.starts_with('-'))
         .map(std::path::PathBuf::from);
 
+    let mut viewport_builder = egui::ViewportBuilder::default()
+        .with_title("nestor")
+        .with_app_id("nestor")
+        .with_icon(std::sync::Arc::new(egui::IconData {
+            rgba: app_icon::render_rgba(64),
+            width: 64,
+            height: 64,
+        }))
+        .with_decorations(use_native_decorations)
+        .with_inner_size([session_state.window.width, session_state.window.height])
+        .with_min_inner_size([MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT])
+        .with_maximized(session_state.window.maximized);
+    if let (Some(px), Some(py)) = (session_state.window.pos_x, session_state.window.pos_y) {
+        viewport_builder = viewport_builder.with_position([px, py]);
+    }
+
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
-        viewport: egui::ViewportBuilder::default()
-            .with_title("nestor")
-            .with_app_id("nestor")
-            .with_decorations(!use_native_decorations)
-            .with_inner_size([1360.0, 820.0])
-            .with_min_inner_size([860.0, 520.0]),
+        viewport: viewport_builder,
         ..Default::default()
     };
 
@@ -257,8 +358,13 @@ fn main() -> eframe::Result<()> {
         "nestor",
         options,
         Box::new(move |cc| {
-            let mut app =
-                EditorApp::new_with_prefs(start_with_demo, locale, prefs, native_override);
+            let mut app = EditorApp::new_with_prefs(
+                start_with_demo,
+                locale,
+                prefs,
+                session_state,
+                native_override,
+            );
             app.show_dev_gallery = show_dev_gallery;
             if let Some(rs) = &cc.wgpu_render_state {
                 let info = rs.adapter.get_info();
@@ -269,10 +375,29 @@ fn main() -> eframe::Result<()> {
                 o.zoom_with_keyboard = false;
             });
             cc.egui_ctx.set_zoom_factor(app.ui_zoom);
+            cc.egui_ctx
+                .send_viewport_cmd(egui::ViewportCommand::Decorations(app.native_decorations));
             if let Some(path) = initial_file {
                 app.open_path(path);
             }
-            Ok(Box::new(NestorApplication { app }))
+            Ok(Box::new(NestorApplication {
+                app,
+                decorations_synced: false,
+                pending_state_save_at: None,
+            }))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_decorations_matches_saved_setting_and_cli_override() {
+        assert!(!resolve_initial_decorations(false, false));
+        assert!(resolve_initial_decorations(false, true));
+        assert!(resolve_initial_decorations(true, false));
+        assert!(resolve_initial_decorations(true, true));
+    }
 }

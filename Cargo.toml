@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/core",
+    "crates/formulas",
     "crates/i18n",
     "crates/store",
     "crates/layout",
@@ -12,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Nested Data Editor"
@@ -21,6 +22,7 @@ homepage = "https://github.com/iltonsalvador/nestor"
 
 [workspace.dependencies]
 nestor-core = { path = "crates/core" }
+nestor-formulas = { path = "crates/formulas" }
 nestor-i18n = { path = "crates/i18n" }
 nestor-store = { path = "crates/store" }
 nestor-layout = { path = "crates/layout" }

@@ -186,6 +186,31 @@ pub fn draw_status_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                     app.unhide_all_records();
                 }
 
+                let formula_errs = app
+                    .view_cache
+                    .collect_formula_error_cells(&app.document, 5_000);
+                if !formula_errs.is_empty() {
+                    let err_txt = if formula_errs.len() == 1 {
+                        t.formulas.error_count_one.clone()
+                    } else {
+                        fmt1(&t.formulas.error_count_many, formula_errs.len())
+                    };
+                    let err_btn = egui::Button::new(
+                        egui::RichText::new(err_txt)
+                            .size(pal.fonts.small)
+                            .color(pal.invalid_fg),
+                    )
+                    .fill(pal.invalid_bg)
+                    .stroke(egui::Stroke::new(1.0_f32, pal.invalid_fg));
+                    if ui
+                        .add(err_btn)
+                        .on_hover_text(&t.formulas.error_jump_tooltip)
+                        .clicked()
+                    {
+                        app.jump_to_next_formula_error();
+                    }
+                }
+
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // Zoom controls on the far right (RTL places first item rightmost).
                     let zoom_pct = (app.ui_zoom * 100.0).round() as i32;

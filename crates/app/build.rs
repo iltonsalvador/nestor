@@ -23,6 +23,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[allow(dead_code)]
+mod app_icon {
+    include!("src/app_icon.rs");
+}
+
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
     let workspace_root = manifest_dir
@@ -32,6 +37,8 @@ fn main() {
         .to_path_buf();
     let lock_path = workspace_root.join("Cargo.lock");
     println!("cargo:rerun-if-changed={}", lock_path.display());
+    let app_icon_path = manifest_dir.join("src").join("app_icon.rs");
+    println!("cargo:rerun-if-changed={}", app_icon_path.display());
 
     let commit = git_short_commit(&workspace_root);
     let build_date = resolve_build_date();
@@ -91,6 +98,16 @@ fn main() {
     ));
 
     fs::write(dest, code).expect("falha ao gravar about_generated.rs");
+
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR não definido"));
+        let res_path = out_dir.join("nestor.res");
+        let res_bytes = app_icon::encode_win32_icon_res(&[16, 24, 32, 48, 64, 256]);
+        fs::write(&res_path, res_bytes).expect("falha ao gravar nestor.res");
+        println!("cargo:rustc-link-arg-bin=nestor={}", res_path.display());
+    }
 }
 
 fn rust_str(s: &str) -> String {

@@ -5,7 +5,10 @@
 # Documentation & obsolete directories (excluded from sync)
 /docs/
 /obsoleto/
-pendencias.md
+
+# Markdown files in the project root (except README)
+/*.md
+!/README.md
 
 # Local IDE, editor, and tool directories
 /.idea/

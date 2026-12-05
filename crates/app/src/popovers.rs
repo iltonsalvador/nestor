@@ -17,13 +17,14 @@
 
 //! Popovers e menus unificados (Filtro Excel, Totais Σ, Catálogo de Formatos, Personalizado, Menu de Contexto).
 
+use crate::formula_ui::{draw_formula_help_popover, draw_fx_browser_popover, FormulaTarget};
 use crate::icons::{draw_icon, Icon};
 use crate::menu::{
     clamp_menu_pos, menu_footer_ok_cancel, menu_item, menu_item_nav, menu_section_label,
     menu_separator, menu_surface_frame, primary_green_button, secondary_button, MenuItem,
 };
 use crate::prefs::{MAX_GRID_FONT_SIZE, MIN_GRID_FONT_SIZE};
-use crate::state::{ActiveDialog, ContextTarget, EditorApp, RibbonPopoverKind};
+use crate::state::{ActiveDialog, ContextTarget, EditMode, EditorApp, RibbonPopoverKind};
 use crate::theme::Palette;
 use nestor_core::{
     Alignment, BoolFormat, ColorRgba, CurrencyPosition, DataOp, DateFormat, Decimal, FieldKind,
@@ -36,7 +37,10 @@ use nestor_format::{
 };
 use nestor_i18n::{fmt1, fmt2, fmt3, Locale};
 use nestor_import_export::{build_paste_batch, MAX_IMPORT_BYTES};
-use nestor_layout::{GridTarget, LayoutMetrics, MAX_ROW_HEIGHT, MIN_ROW_HEIGHT, ROW_HEIGHT};
+use nestor_layout::{
+    GridTarget, LayoutMetrics, COLLAPSED_BLOCK_MAX_WIDTH, COLLAPSED_BLOCK_MIN_WIDTH,
+    COLLAPSED_BLOCK_WIDTH, MAX_ROW_HEIGHT, MIN_ROW_HEIGHT, ROW_HEIGHT,
+};
 use nestor_store::Store;
 use nestor_view::{
     AggKind, BlockSort, ColumnFilter, FilterCondition, FilterOp, Selection, SortDirection,
@@ -49,6 +53,8 @@ pub fn draw_popovers_and_dialogs(ctx: &egui::Context, app: &mut EditorApp, pal: 
     draw_context_menu(ctx, app, pal);
     draw_column_config_popover(ctx, app, pal);
     draw_custom_format_popover(ctx, app, pal);
+    draw_fx_browser_popover(ctx, app, pal);
+    draw_formula_help_popover(ctx, app, pal);
     draw_active_dialog(ctx, app, pal);
 }
 
@@ -734,6 +740,58 @@ fn draw_context_menu(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
                             }
                             keep_open = false;
                         }
+                        menu_separator(ui, pal);
+                        if menu_item(
+                            ui,
+                            MenuItem::new(&t.formulas.ctx_edit_cell_formula).icon(Icon::Fx),
+                            pal,
+                        )
+                        .1
+                        {
+                            if let Some(rec) = app.document.record(address.record_id) {
+                                app.start_formula_edit(
+                                    FormulaTarget::Cell {
+                                        address: *address,
+                                        type_id: rec.type_id,
+                                    },
+                                    None,
+                                );
+                            }
+                            keep_open = false;
+                        }
+                        let is_calc_cell = app
+                            .document
+                            .schema
+                            .find_field(address.field_id)
+                            .is_some_and(|(_, f)| f.is_calculated());
+                        if is_calc_cell
+                            && menu_item(
+                                ui,
+                                MenuItem::new(&t.formulas.ctx_set_cell_literal).icon(Icon::Pencil),
+                                pal,
+                            )
+                            .1
+                        {
+                            app.edit_literal_override = true;
+                            app.start_cell_edit(*address, EditMode::Editing, None);
+                            keep_open = false;
+                        }
+                        if app.is_cell_overridden(*address)
+                            && menu_item(
+                                ui,
+                                MenuItem::new(&t.formulas.ctx_restore_column_formula)
+                                    .icon(Icon::Eraser),
+                                pal,
+                            )
+                            .1
+                        {
+                            let lbl = t.formulas.op_clear_override.clone();
+                            app.apply_op(
+                                Operation::Data(DataOp::ClearCellOverride { address: *address }),
+                                &lbl,
+                            );
+                            keep_open = false;
+                        }
                     }
                     ContextTarget::RecordBar { record_id, type_id } => {
                         let block_name = app
@@ -1002,6 +1060,49 @@ fn draw_context_menu(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
 
                             menu_separator(ui, pal);
                             menu_section_label(ui, &t.context_menu.sec_structure, pal);
+                            if menu_item(
+                                ui,
+                                MenuItem::new(&t.formulas.ctx_edit_formula).icon(Icon::Fx),
+                                pal,
+                            )
+                            .1
+                            {
+                                app.start_formula_edit(
+                                    FormulaTarget::Column {
+                                        type_id: *type_id,
+                                        field_id: *field_id,
+                                    },
+                                    None,
+                                );
+                                keep_open = false;
+                            }
+                            let col_has_formula = app
+                                .document
+                                .schema
+                                .find_field(*field_id)
+                                .is_some_and(|(_, f)| f.is_calculated());
+                            if col_has_formula
+                                && menu_item(
+                                    ui,
+                                    MenuItem::new(&t.formulas.ctx_remove_formula)
+                                        .icon(Icon::Eraser),
+                                    pal,
+                                )
+                                .1
+                            {
+                                app.request_remove_column_formula(*type_id, *field_id);
+                                keep_open = false;
+                            }
+                            if menu_item(
+                                ui,
+                                MenuItem::new(&t.formulas.ctx_duplicate_column).icon(Icon::Copy),
+                                pal,
+                            )
+                            .1
+                            {
+                                app.duplicate_column(*type_id, *field_id);
+                                keep_open = false;
+                            }
                             if menu_item(
                                 ui,
                                 MenuItem::new(&t.context_menu.rename_column)
@@ -1369,7 +1470,44 @@ fn draw_ribbon_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) 
         .show(ctx, |ui| {
             menu_surface_frame(pal).show(ui, |ui| match st.kind {
                 RibbonPopoverKind::ImportExport => {
-                    ui.set_width(230.0);
+                    ui.set_width(270.0);
+                    menu_section_label(ui, &t.ribbon.sec_recent_files, pal);
+                    let recents = app.session_state.recent_files.clone();
+                    if recents.is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.add_space(10.0);
+                            ui.label(
+                                egui::RichText::new(&t.ribbon.recent_empty)
+                                    .size(pal.fonts.small)
+                                    .color(pal.text_muted),
+                            );
+                        });
+                    } else {
+                        for p in recents {
+                            let label = p
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| p.display().to_string());
+                            let (resp, clicked) =
+                                menu_item(ui, MenuItem::new(&label).icon(Icon::Clock), pal);
+                            resp.on_hover_text(p.display().to_string());
+                            if clicked {
+                                app.open_path(p);
+                                keep_open = false;
+                            }
+                        }
+                        if menu_item(
+                            ui,
+                            MenuItem::new(&t.ribbon.clear_recent_files).icon(Icon::Eraser),
+                            pal,
+                        )
+                        .1
+                        {
+                            app.clear_recent_files();
+                        }
+                    }
+                    menu_separator(ui, pal);
                     if menu_item(
                         ui,
                         MenuItem::new(&t.ribbon.imp_open_demo).icon(Icon::BlocksPlus),
@@ -1551,10 +1689,10 @@ fn draw_ribbon_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) 
                     }
                     if let Some(col) = picked {
                         if is_fill {
-                            app.last_fill_color = col;
+                            app.set_quick_fill_color(col);
                             app.apply_format_to_selection(|f| f.background = Some(col));
                         } else {
-                            app.last_text_color = col;
+                            app.set_quick_text_color(col);
                             app.apply_format_to_selection(|f| f.foreground = Some(col));
                         }
                         keep_open = false;
@@ -1702,11 +1840,7 @@ fn draw_ribbon_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) 
                     )
                     .1
                     {
-                        app.native_decorations = !app.native_decorations;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(
-                            app.native_decorations,
-                        ));
-                        app.save_prefs();
+                        app.set_native_decorations(ctx, !app.native_decorations);
                     }
                     if menu_item(
                         ui,
@@ -1772,6 +1906,40 @@ fn draw_ribbon_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) 
                         app.set_grid_font_override(ctx, app.grid_font_size, !app.grid_monospace);
                     }
                     menu_separator(ui, pal);
+                    menu_section_label(ui, &t.ribbon.more_collapsed_width, pal);
+                    let cw = app.collapsed_block_width;
+                    ui.horizontal(|ui| {
+                        ui.add_space(24.0);
+                        if ui
+                            .add_enabled(
+                                cw > COLLAPSED_BLOCK_MIN_WIDTH + 0.1,
+                                egui::Button::new("−").min_size(egui::vec2(24.0, 20.0)),
+                            )
+                            .clicked()
+                        {
+                            app.set_collapsed_block_width(cw - 2.0, true);
+                        }
+                        ui.label(format!("{cw:.0} px"));
+                        if ui
+                            .add_enabled(
+                                cw + 0.1 < COLLAPSED_BLOCK_MAX_WIDTH,
+                                egui::Button::new("+").min_size(egui::vec2(24.0, 20.0)),
+                            )
+                            .clicked()
+                        {
+                            app.set_collapsed_block_width(cw + 2.0, true);
+                        }
+                        if ui
+                            .add_enabled(
+                                (cw - COLLAPSED_BLOCK_WIDTH).abs() > 0.5,
+                                egui::Button::new(&t.ribbon.more_grid_font_reset),
+                            )
+                            .clicked()
+                        {
+                            app.set_collapsed_block_width(COLLAPSED_BLOCK_WIDTH, true);
+                        }
+                    });
+                    menu_separator(ui, pal);
                     if menu_item(
                         ui,
                         MenuItem::new(&t.ribbon.more_about)
@@ -1834,17 +2002,21 @@ fn draw_format_catalog_menu(
     let loc = app.number_locale();
     let active_res = app.active_resolved_format();
     let sample_num = match app.active_target {
-        Some(GridTarget::Cell(addr)) => match app.document.cell_value(addr) {
-            v @ Value::Number(_) => v.clone(),
-            _ => Value::Number(Decimal::parse_canonical("1234.56").unwrap()),
-        },
+        Some(GridTarget::Cell(addr)) => {
+            match app.view_cache.eval_cell_as_value(&app.document, addr) {
+                v @ Value::Number(_) => v,
+                _ => Value::Number(Decimal::parse_canonical("1234.56").unwrap()),
+            }
+        }
         _ => Value::Number(Decimal::parse_canonical("1234.56").unwrap()),
     };
     let sample_date = match app.active_target {
-        Some(GridTarget::Cell(addr)) => match app.document.cell_value(addr) {
-            v @ Value::Date(_) => v.clone(),
-            _ => Value::Date(NaiveDate::from_ymd(2026, 11, 10).unwrap()),
-        },
+        Some(GridTarget::Cell(addr)) => {
+            match app.view_cache.eval_cell_as_value(&app.document, addr) {
+                v @ Value::Date(_) => v,
+                _ => Value::Date(NaiveDate::from_ymd(2026, 11, 10).unwrap()),
+            }
+        }
         _ => Value::Date(NaiveDate::from_ymd(2026, 11, 10).unwrap()),
     };
 
@@ -2419,7 +2591,7 @@ fn draw_custom_format_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &Pa
     };
     let loc = app.number_locale();
     let active_val = match app.active_target {
-        Some(GridTarget::Cell(addr)) => app.document.cell_value(addr).clone(),
+        Some(GridTarget::Cell(addr)) => app.view_cache.eval_cell_as_value(&app.document, addr),
         _ => Value::Number(Decimal::parse_canonical("1234.56").unwrap()),
     };
 

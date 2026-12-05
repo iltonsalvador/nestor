@@ -29,8 +29,8 @@ pub mod schema;
 pub mod synthetic;
 pub mod value;
 
-pub use date::NaiveDate;
-pub use decimal::Decimal;
+pub use date::{DateError, NaiveDate};
+pub use decimal::{Decimal, DecimalError};
 pub use document::{Document, RecordKey};
 pub use format_model::{
     Alignment, BoolFormat, ColorRgba, CurrencyPosition, DateFormat, Format, NegativeStyle,
@@ -46,7 +46,7 @@ pub use schema::{
 };
 pub use value::{
     format_duration_hms, format_time_hm, format_time_hms, parse_datetime_value,
-    parse_duration_seconds, parse_raw_for_kind, parse_time_seconds, Value,
+    parse_duration_seconds, parse_raw_for_kind, parse_time_seconds, CellOverride, Value,
 };
 
 #[cfg(test)]
@@ -253,5 +253,73 @@ mod tests {
         )
         .unwrap();
         assert!(!doc.schema.column_groups[0].fields.contains(&edge_id));
+    }
+
+    #[test]
+    fn formula_schema_ops_duplicate_and_overrides_undo_redo() {
+        let (mut doc, ids) = build_demo_document();
+        let mut hist = UndoHistory::new();
+        let first_item = doc
+            .record(doc.root_records[0])
+            .unwrap()
+            .children(ids.ped_itens)[0];
+
+        // Converter coluna existente mantendo valores como exceção, depois desfazer.
+        hist.apply(
+            &mut doc,
+            Operation::Schema(SchemaOp::SetFieldFormula {
+                type_id: ids.item_type,
+                field_id: ids.item_qtde,
+                formula: Some("=10".to_string()),
+                preserve_existing_as_overrides: true,
+                frozen_values: Vec::new(),
+            }),
+            "Definir fórmula",
+        )
+        .unwrap();
+        assert_eq!(
+            doc.cell_overrides
+                .get(&CellAddress::new(first_item, ids.item_qtde)),
+            Some(&CellOverride::Literal(Value::Number(Decimal::from_i64(3))))
+        );
+        hist.undo(&mut doc).unwrap();
+        assert!(doc.cell_overrides.is_empty());
+        assert_eq!(
+            doc.record(first_item).unwrap().get_scalar(ids.item_qtde),
+            &Value::Number(Decimal::from_i64(3))
+        );
+
+        // Duplicar campo escalar e desfazer.
+        let mut dup = FieldDef::scalar("Qtde (Cópia)", ScalarKind::Number);
+        let dup_id = dup.id;
+        dup.format = doc
+            .schema
+            .find_field(ids.item_qtde)
+            .unwrap()
+            .1
+            .format
+            .clone();
+        hist.apply(
+            &mut doc,
+            Operation::Schema(SchemaOp::DuplicateField {
+                type_id: ids.item_type,
+                source_field_id: ids.item_qtde,
+                new_field: dup,
+                index: 2,
+            }),
+            "Duplicar Qtde",
+        )
+        .unwrap();
+        assert_eq!(
+            doc.record(first_item).unwrap().get_scalar(dup_id),
+            &Value::Number(Decimal::from_i64(3))
+        );
+        hist.undo(&mut doc).unwrap();
+        assert!(doc
+            .schema
+            .type_def(ids.item_type)
+            .unwrap()
+            .field(dup_id)
+            .is_none());
     }
 }

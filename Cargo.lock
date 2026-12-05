@@ -1950,13 +1950,14 @@ dependencies = [
 
 [[package]]
 name = "nestor"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arboard",
  "eframe",
  "egui",
  "nestor-core",
  "nestor-format",
+ "nestor-formulas",
  "nestor-i18n",
  "nestor-import-export",
  "nestor-layout",
@@ -1972,7 +1973,7 @@ dependencies = [
 
 [[package]]
 name = "nestor-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1984,15 +1985,27 @@ dependencies = [
 
 [[package]]
 name = "nestor-format"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nestor-core",
  "serde",
 ]
 
 [[package]]
+name = "nestor-formulas"
+version = "0.2.0"
+dependencies = [
+ "nestor-core",
+ "nestor-format",
+ "serde",
+ "smallvec",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
 name = "nestor-i18n"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2000,10 +2013,11 @@ dependencies = [
 
 [[package]]
 name = "nestor-import-export"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nestor-core",
  "nestor-format",
+ "nestor-formulas",
  "nestor-view",
  "serde_json",
  "thiserror 2.0.21",
@@ -2011,7 +2025,7 @@ dependencies = [
 
 [[package]]
 name = "nestor-layout"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nestor-core",
  "nestor-view",
@@ -2019,7 +2033,7 @@ dependencies = [
 
 [[package]]
 name = "nestor-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nestor-core",
  "nestor-view",
@@ -2031,9 +2045,10 @@ dependencies = [
 
 [[package]]
 name = "nestor-view"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nestor-core",
+ "nestor-formulas",
  "serde",
 ]
 

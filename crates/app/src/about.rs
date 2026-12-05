@@ -21,7 +21,7 @@ use crate::icons::{draw_icon, Icon};
 use crate::menu::{menu_surface_frame, primary_green_button, secondary_button};
 use crate::state::{AboutSubView, EditorApp};
 use crate::theme::Palette;
-use egui::{pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Rect, Stroke, StrokeKind};
+use egui::{vec2, Align, Align2, Color32, CornerRadius, Stroke};
 use nestor_i18n::fmt1;
 use nestor_store::FORMAT_VERSION;
 
@@ -99,9 +99,18 @@ pub fn draw_about_window(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette
                     AboutSubView::Main => {
                         // Cabeçalho: ícone 64px, Nestor capitalizado, subtítulo, selo versão (R90)
                         ui.horizontal(|ui| {
-                            let (logo_rect, _) =
-                                ui.allocate_exact_size(vec2(64.0, 64.0), egui::Sense::hover());
-                            draw_nestor_logo(ui.painter(), logo_rect, pal);
+                            let logo_tex = app.about_logo_texture.get_or_insert_with(|| {
+                                let size = 128usize;
+                                let rgba = crate::app_icon::render_rgba(size as u32);
+                                let img =
+                                    egui::ColorImage::from_rgba_unmultiplied([size, size], &rgba);
+                                ctx.load_texture(
+                                    "nestor_about_logo",
+                                    img,
+                                    egui::TextureOptions::LINEAR,
+                                )
+                            });
+                            ui.image((logo_tex.id(), vec2(64.0, 64.0)));
                             ui.add_space(6.0);
                             ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
@@ -338,49 +347,5 @@ fn section_caption(ui: &mut egui::Ui, label: &str, pal: &Palette) {
         egui::RichText::new(label)
             .size(pal.fonts.small)
             .color(pal.text_muted),
-    );
-}
-
-pub fn draw_nestor_logo(painter: &egui::Painter, rect: Rect, pal: &Palette) {
-    painter.rect_filled(rect, CornerRadius::same(12), pal.accent);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(12),
-        Stroke::new(1.5_f32, pal.title_bar_bg),
-        StrokeKind::Inside,
-    );
-    let inner = rect.shrink(11.0);
-    // Grade mestre-detalhe estilizada em branco
-    painter.rect_stroke(
-        inner,
-        CornerRadius::same(4),
-        Stroke::new(2.0_f32, Color32::WHITE),
-        StrokeKind::Middle,
-    );
-    let div_y = inner.top() + inner.height() * 0.34;
-    painter.line_segment(
-        [pos2(inner.left(), div_y), pos2(inner.right(), div_y)],
-        Stroke::new(1.8_f32, Color32::WHITE),
-    );
-    let col_x = inner.left() + inner.width() * 0.42;
-    painter.line_segment(
-        [pos2(col_x, inner.top()), pos2(col_x, inner.bottom())],
-        Stroke::new(1.6_f32, Color32::WHITE),
-    );
-    // Sublinhas aninhadas no bloco filho à direita
-    let sub_y = div_y + inner.height() * 0.32;
-    painter.line_segment(
-        [pos2(col_x, sub_y), pos2(inner.right(), sub_y)],
-        Stroke::new(1.3_f32, Color32::from_white_alpha(200)),
-    );
-    painter.text(
-        pos2(
-            inner.left() + inner.width() * 0.21,
-            div_y + inner.height() * 0.33,
-        ),
-        Align2::CENTER_CENTER,
-        "N",
-        FontId::proportional((rect.width() * 0.24).max(12.0)),
-        Color32::WHITE,
     );
 }

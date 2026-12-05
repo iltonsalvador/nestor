@@ -48,6 +48,13 @@ pub enum Value {
     },
 }
 
+/// Exceção explícita em célula de uma coluna calculada (F03).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CellOverride {
+    Literal(Value),
+    Formula(String),
+}
+
 impl Value {
     #[must_use]
     pub const fn is_null(&self) -> bool {

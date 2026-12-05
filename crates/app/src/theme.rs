@@ -81,6 +81,8 @@ pub struct Palette {
     pub block_sep: Color32,
     pub band_even: Color32,
     pub band_odd: Color32,
+    pub related_row_even: Color32,
+    pub related_row_odd: Color32,
     pub collapsed_bg: Color32,
     pub subtotal_bg: Color32,
     pub grand_total_bg: Color32,
@@ -96,8 +98,12 @@ pub struct Palette {
     pub record_bar_corner_tri: Color32,
     pub record_bar_active_bg: Color32,
     pub record_bar_selected_bg: Color32,
+    pub record_bar_related_bg: Color32,
     pub record_bar_selected_border: Color32,
     pub tooltip_dark_bg: Color32,
+    pub calculated_cell_bg: Color32,
+    pub override_marker: Color32,
+    pub formula_ref_colors: [Color32; 6],
 }
 
 impl Palette {
@@ -157,6 +163,8 @@ impl Palette {
                 block_sep: Color32::from_rgb(100, 108, 118),
                 band_even: Color32::from_rgb(28, 30, 33),
                 band_odd: Color32::from_rgb(33, 37, 36),
+                related_row_even: Color32::from_rgb(35, 45, 40),
+                related_row_odd: Color32::from_rgb(40, 51, 45),
                 collapsed_bg: Color32::from_rgb(40, 42, 46),
                 subtotal_bg: Color32::from_rgb(32, 48, 39),
                 grand_total_bg: Color32::from_rgb(27, 54, 39),
@@ -172,8 +180,19 @@ impl Palette {
                 record_bar_corner_tri: Color32::from_rgb(130, 136, 144),
                 record_bar_active_bg: Color32::from_rgb(34, 72, 50),
                 record_bar_selected_bg: Color32::from_rgb(30, 60, 43),
+                record_bar_related_bg: Color32::from_rgb(35, 48, 42),
                 record_bar_selected_border: Color32::from_rgb(62, 130, 88),
                 tooltip_dark_bg: Color32::from_rgb(22, 24, 27),
+                calculated_cell_bg: Color32::from_rgba_unmultiplied(120, 150, 190, 20),
+                override_marker: Color32::from_rgb(245, 178, 66),
+                formula_ref_colors: [
+                    Color32::from_rgb(96, 178, 255),
+                    Color32::from_rgb(244, 148, 108),
+                    Color32::from_rgb(186, 138, 255),
+                    Color32::from_rgb(92, 212, 146),
+                    Color32::from_rgb(246, 194, 88),
+                    Color32::from_rgb(240, 118, 168),
+                ],
             }
         } else {
             Self {
@@ -229,6 +248,8 @@ impl Palette {
                 block_sep: Color32::from_rgb(158, 164, 170),
                 band_even: Color32::WHITE,
                 band_odd: Color32::from_rgb(247, 250, 248),
+                related_row_even: Color32::from_rgb(239, 247, 242),
+                related_row_odd: Color32::from_rgb(233, 243, 237),
                 collapsed_bg: Color32::from_rgb(239, 239, 239),
                 subtotal_bg: Color32::from_rgb(243, 247, 244),
                 grand_total_bg: Color32::from_rgb(230, 242, 235),
@@ -244,8 +265,19 @@ impl Palette {
                 record_bar_corner_tri: Color32::from_rgb(166, 166, 166),
                 record_bar_active_bg: Color32::from_rgb(207, 229, 216),
                 record_bar_selected_bg: Color32::from_rgb(220, 235, 226),
+                record_bar_related_bg: Color32::from_rgb(233, 243, 237),
                 record_bar_selected_border: Color32::from_rgb(156, 195, 171),
                 tooltip_dark_bg: Color32::from_rgb(50, 49, 48),
+                calculated_cell_bg: Color32::from_rgba_unmultiplied(40, 96, 160, 16),
+                override_marker: Color32::from_rgb(208, 122, 18),
+                formula_ref_colors: [
+                    Color32::from_rgb(24, 100, 200),
+                    Color32::from_rgb(196, 78, 32),
+                    Color32::from_rgb(122, 56, 188),
+                    Color32::from_rgb(26, 128, 72),
+                    Color32::from_rgb(168, 110, 10),
+                    Color32::from_rgb(180, 42, 102),
+                ],
             }
         }
     }
@@ -290,6 +322,21 @@ impl Palette {
                     Color32::from_rgb(138, 75, 8),
                 ),
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn related_row_colors_differ_subtly_from_bands_in_both_themes() {
+        for dark in [false, true] {
+            let pal = Palette::from_dark_with_fonts(dark, UiFonts::default());
+            assert_ne!(pal.related_row_even, pal.band_even);
+            assert_ne!(pal.related_row_odd, pal.band_odd);
+            assert_ne!(pal.record_bar_related_bg, pal.record_bar_bg);
         }
     }
 }

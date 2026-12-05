@@ -339,6 +339,37 @@ impl Decimal {
             body
         }
     }
+
+    /// Converte para `f64` para funções matemáticas não lineares (`RAIZ`, `POTÊNCIA`, estatísticas).
+    #[must_use]
+    pub fn to_f64(self) -> f64 {
+        let base = self.mantissa as f64;
+        if self.scale == 0 {
+            base
+        } else {
+            base / 10_f64.powi(i32::from(self.scale))
+        }
+    }
+
+    /// Converte de `f64` validando finitude, arredondando até 12 casas e evitando overflow.
+    pub fn from_f64_checked(v: f64) -> Result<Self, DecimalError> {
+        if !v.is_finite() {
+            return Err(DecimalError::Overflow);
+        }
+        if v == 0.0 {
+            return Ok(Self::ZERO);
+        }
+        let abs = v.abs();
+        let decimals: u8 = if abs >= 1e18 {
+            0
+        } else if abs >= 1e12 {
+            4
+        } else {
+            12
+        };
+        let s = format!("{v:.prec$}", prec = usize::from(decimals));
+        Self::parse_canonical(&s)
+    }
 }
 
 impl Ord for Decimal {

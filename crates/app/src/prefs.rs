@@ -15,47 +15,195 @@
 // You should have received a copy of the GNU General Public License
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
-//! Preferências globais locais do usuário (tema, idioma, dicas, zoom, fonte da grade e janela).
+//! Preferências do usuário (`settings.json`) e estado local de sessão (`state.json`),
+//! armazenados nos diretórios padrão do sistema operacional com gravação atômica.
 
 use crate::theme::ThemeMode;
+use nestor_core::{ColorRgba, DateFormat};
 use nestor_i18n::Locale;
+use nestor_layout::{clamp_collapsed_block_width, COLLAPSED_BLOCK_WIDTH};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+pub const SETTINGS_VERSION: u32 = 1;
+pub const STATE_VERSION: u32 = 1;
+pub const MAX_RECENT_FILES: usize = 10;
+
+pub const DEFAULT_WINDOW_WIDTH: f32 = 1360.0;
+pub const DEFAULT_WINDOW_HEIGHT: f32 = 820.0;
+pub const MIN_WINDOW_WIDTH: f32 = 860.0;
+pub const MIN_WINDOW_HEIGHT: f32 = 520.0;
 
 pub const MIN_UI_ZOOM: f32 = 0.8;
 pub const MAX_UI_ZOOM: f32 = 1.5;
 pub const MIN_GRID_FONT_SIZE: f32 = 9.0;
 pub const MAX_GRID_FONT_SIZE: f32 = 24.0;
 
+pub const DEFAULT_QUICK_TEXT_COLOR: ColorRgba = ColorRgba::new(196, 43, 28, 255);
+pub const DEFAULT_QUICK_FILL_COLOR: ColorRgba = ColorRgba::new(255, 244, 206, 255);
+
+/// Diretórios padrão do aplicativo no sistema operacional.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppPaths {
+    pub config_dir: PathBuf,
+    pub state_dir: PathBuf,
+}
+
+impl AppPaths {
+    #[must_use]
+    pub fn detect() -> Option<Self> {
+        #[cfg(target_os = "windows")]
+        {
+            let appdata = std::env::var_os("APPDATA").filter(|v| !v.is_empty());
+            let local = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty());
+            resolve_windows_paths(
+                appdata.as_deref().and_then(|s| s.to_str()),
+                local.as_deref().and_then(|s| s.to_str()),
+            )
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let home = std::env::var_os("HOME").filter(|v| !v.is_empty());
+            resolve_macos_paths(home.as_deref().and_then(|s| s.to_str()))
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let xdg_cfg = std::env::var_os("XDG_CONFIG_HOME");
+            let xdg_state = std::env::var_os("XDG_STATE_HOME");
+            let home = std::env::var_os("HOME");
+            resolve_unix_xdg_paths(
+                xdg_cfg.as_deref().and_then(|s| s.to_str()),
+                xdg_state.as_deref().and_then(|s| s.to_str()),
+                home.as_deref().and_then(|s| s.to_str()),
+            )
+        }
+    }
+
+    #[must_use]
+    pub fn settings_file(&self) -> PathBuf {
+        self.config_dir.join("settings.json")
+    }
+
+    #[must_use]
+    pub fn legacy_prefs_file(&self) -> PathBuf {
+        self.config_dir.join("prefs.json")
+    }
+
+    #[must_use]
+    pub fn state_file(&self) -> PathBuf {
+        self.state_dir.join("state.json")
+    }
+}
+
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+fn resolve_unix_xdg_paths(
+    xdg_config_home: Option<&str>,
+    xdg_state_home: Option<&str>,
+    home: Option<&str>,
+) -> Option<AppPaths> {
+    let home_path = home
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+
+    let config_base = xdg_config_home
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && Path::new(s).is_absolute())
+        .map(PathBuf::from)
+        .or_else(|| home_path.as_ref().map(|h| h.join(".config")))?;
+
+    let state_base = xdg_state_home
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && Path::new(s).is_absolute())
+        .map(PathBuf::from)
+        .or_else(|| home_path.as_ref().map(|h| h.join(".local").join("state")))?;
+
+    Some(AppPaths {
+        config_dir: config_base.join("nestor"),
+        state_dir: state_base.join("nestor"),
+    })
+}
+
+#[cfg(any(test, target_os = "windows"))]
+#[allow(dead_code)]
+fn resolve_windows_paths(appdata: Option<&str>, local_appdata: Option<&str>) -> Option<AppPaths> {
+    let roaming = appdata
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let local = local_appdata
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+
+    let config_base = roaming.clone().or_else(|| local.clone())?;
+    let state_base = local.or(roaming)?;
+    Some(AppPaths {
+        config_dir: config_base.join("nestor"),
+        state_dir: state_base.join("nestor"),
+    })
+}
+
+#[cfg(any(test, target_os = "macos"))]
+#[allow(dead_code)]
+fn resolve_macos_paths(home: Option<&str>) -> Option<AppPaths> {
+    let home_path = home
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)?;
+    let app_support = home_path
+        .join("Library")
+        .join("Application Support")
+        .join("nestor");
+    Some(AppPaths {
+        config_dir: app_support.clone(),
+        state_dir: app_support,
+    })
+}
+
+/// Preferências globais intencionais do usuário (`settings.json`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct UserPrefs {
+pub struct UserSettings {
+    pub version: u32,
     pub theme_mode: String,
     pub locale: Option<String>,
     pub show_ribbon_hints: bool,
     pub ui_zoom: f32,
     pub grid_font_size: Option<f32>,
     pub grid_monospace: bool,
+    pub collapsed_block_width: f32,
     pub native_decorations: bool,
     pub number_locale_follow_system: bool,
+    pub quick_text_color: ColorRgba,
+    pub quick_fill_color: ColorRgba,
+    pub quick_date_format: Option<DateFormat>,
 }
 
-impl Default for UserPrefs {
+/// Alias mantido para compatibilidade interna com o restante da camada `app`.
+pub type UserPrefs = UserSettings;
+
+impl Default for UserSettings {
     fn default() -> Self {
         Self {
+            version: SETTINGS_VERSION,
             theme_mode: "system".to_string(),
             locale: None,
             show_ribbon_hints: true,
             ui_zoom: 1.0,
             grid_font_size: None,
             grid_monospace: false,
+            collapsed_block_width: COLLAPSED_BLOCK_WIDTH,
             native_decorations: false,
             number_locale_follow_system: false,
+            quick_text_color: DEFAULT_QUICK_TEXT_COLOR,
+            quick_fill_color: DEFAULT_QUICK_FILL_COLOR,
+            quick_date_format: None,
         }
     }
 }
 
-impl UserPrefs {
+impl UserSettings {
     #[must_use]
     pub fn parsed_theme_mode(&self) -> ThemeMode {
         match self.theme_mode.trim().to_ascii_lowercase().as_str() {
@@ -92,80 +240,354 @@ impl UserPrefs {
         }
     }
 
+    pub fn sanitize(&mut self) {
+        self.version = SETTINGS_VERSION;
+        self.ui_zoom = self.clamped_zoom();
+        self.grid_font_size = self
+            .grid_font_size
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(MIN_GRID_FONT_SIZE, MAX_GRID_FONT_SIZE));
+        self.collapsed_block_width = clamp_collapsed_block_width(self.collapsed_block_width);
+    }
+
     #[must_use]
     pub fn load() -> Self {
-        let Some(path) = prefs_file_path() else {
+        let Some(paths) = AppPaths::detect() else {
             return Self::default();
         };
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            return Self::default();
-        };
-        let mut prefs: Self = serde_json::from_str(&raw).unwrap_or_default();
-        prefs.ui_zoom = prefs.clamped_zoom();
-        prefs
+        Self::load_from(&paths)
+    }
+
+    #[must_use]
+    pub fn load_from(paths: &AppPaths) -> Self {
+        let settings_path = paths.settings_file();
+        if settings_path.exists() {
+            let mut settings: Self = read_json_resilient(&settings_path).unwrap_or_default();
+            settings.sanitize();
+            return settings;
+        }
+
+        let legacy_path = paths.legacy_prefs_file();
+        if legacy_path.exists() {
+            let mut migrated: Self = read_json_resilient(&legacy_path).unwrap_or_default();
+            migrated.sanitize();
+            if write_json_atomic(&settings_path, &migrated).is_ok() {
+                if let Err(err) = std::fs::remove_file(&legacy_path) {
+                    tracing::warn!(
+                        "Preferências migradas para {}, mas não foi possível remover {}: {err}",
+                        settings_path.display(),
+                        legacy_path.display()
+                    );
+                } else {
+                    tracing::info!(
+                        "Preferências legadas migradas de {} para {}",
+                        legacy_path.display(),
+                        settings_path.display()
+                    );
+                }
+            }
+            return migrated;
+        }
+
+        Self::default()
     }
 
     pub fn save(&self) {
-        let Some(path) = prefs_file_path() else {
+        let Some(paths) = AppPaths::detect() else {
             return;
         };
-        if let Some(parent) = path.parent() {
-            if let Err(err) = std::fs::create_dir_all(parent) {
-                tracing::warn!("Falha ao criar diretório de preferências: {err}");
-                return;
-            }
+        self.save_to(&paths);
+    }
+
+    pub fn save_to(&self, paths: &AppPaths) {
+        let mut copy = self.clone();
+        copy.sanitize();
+        let settings_path = paths.settings_file();
+        if let Err(err) = write_json_atomic(&settings_path, &copy) {
+            tracing::warn!(
+                "Falha ao salvar configurações em {}: {err}",
+                settings_path.display()
+            );
         }
-        match serde_json::to_string_pretty(self) {
-            Ok(json) => {
-                if let Err(err) = std::fs::write(&path, json) {
-                    tracing::warn!("Falha ao salvar preferências em {}: {err}", path.display());
+    }
+}
+
+/// Geometria e estado da janela principal persistidos localmente.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowGeometry {
+    pub width: f32,
+    pub height: f32,
+    pub pos_x: Option<f32>,
+    pub pos_y: Option<f32>,
+    pub maximized: bool,
+}
+
+impl Default for WindowGeometry {
+    fn default() -> Self {
+        Self {
+            width: DEFAULT_WINDOW_WIDTH,
+            height: DEFAULT_WINDOW_HEIGHT,
+            pos_x: None,
+            pos_y: None,
+            maximized: false,
+        }
+    }
+}
+
+impl WindowGeometry {
+    pub fn sanitize(&mut self) {
+        self.width = if self.width.is_finite() {
+            self.width.clamp(MIN_WINDOW_WIDTH, 7680.0)
+        } else {
+            DEFAULT_WINDOW_WIDTH
+        };
+        self.height = if self.height.is_finite() {
+            self.height.clamp(MIN_WINDOW_HEIGHT, 4320.0)
+        } else {
+            DEFAULT_WINDOW_HEIGHT
+        };
+        self.pos_x = self
+            .pos_x
+            .filter(|v| v.is_finite() && (-16000.0..=16000.0).contains(v));
+        self.pos_y = self
+            .pos_y
+            .filter(|v| v.is_finite() && (-16000.0..=16000.0).contains(v));
+    }
+}
+
+/// Estado local efêmero de sessão da interface (`state.json`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSessionState {
+    pub version: u32,
+    pub window: WindowGeometry,
+    pub last_dialog_dir: Option<PathBuf>,
+    pub recent_files: Vec<PathBuf>,
+}
+
+impl Default for AppSessionState {
+    fn default() -> Self {
+        Self {
+            version: STATE_VERSION,
+            window: WindowGeometry::default(),
+            last_dialog_dir: None,
+            recent_files: Vec::new(),
+        }
+    }
+}
+
+impl AppSessionState {
+    pub fn sanitize(&mut self) {
+        self.version = STATE_VERSION;
+        self.window.sanitize();
+        let mut deduped = Vec::with_capacity(self.recent_files.len().min(MAX_RECENT_FILES));
+        for path in &self.recent_files {
+            if !path.as_os_str().is_empty() && !deduped.contains(path) {
+                deduped.push(path.clone());
+                if deduped.len() >= MAX_RECENT_FILES {
+                    break;
                 }
             }
-            Err(err) => tracing::warn!("Falha ao serializar preferências: {err}"),
+        }
+        self.recent_files = deduped;
+    }
+
+    #[must_use]
+    pub fn load() -> Self {
+        let Some(paths) = AppPaths::detect() else {
+            return Self::default();
+        };
+        Self::load_from(&paths)
+    }
+
+    #[must_use]
+    pub fn load_from(paths: &AppPaths) -> Self {
+        let state_path = paths.state_file();
+        let Some(mut state) = read_json_resilient::<Self>(&state_path) else {
+            return Self::default();
+        };
+        state.sanitize();
+        state
+    }
+
+    pub fn save(&self) {
+        let Some(paths) = AppPaths::detect() else {
+            return;
+        };
+        self.save_to(&paths);
+    }
+
+    pub fn save_to(&self, paths: &AppPaths) {
+        let mut copy = self.clone();
+        copy.sanitize();
+        let state_path = paths.state_file();
+        if let Err(err) = write_json_atomic(&state_path, &copy) {
+            tracing::warn!("Falha ao salvar estado em {}: {err}", state_path.display());
+        }
+    }
+
+    pub fn record_recent_file(&mut self, path: &Path) {
+        let normalized = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.recent_files.retain(|p| p != &normalized && p != path);
+        self.recent_files.insert(0, normalized.clone());
+        self.recent_files.truncate(MAX_RECENT_FILES);
+        self.record_dialog_path(&normalized);
+    }
+
+    pub fn remove_recent_file(&mut self, path: &Path) {
+        let canon = std::fs::canonicalize(path).ok();
+        self.recent_files
+            .retain(|p| p != path && canon.as_ref().is_none_or(|c| p != c));
+    }
+
+    pub fn clear_recent_files(&mut self) {
+        self.recent_files.clear();
+    }
+
+    pub fn record_dialog_path(&mut self, path: &Path) {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            self.last_dialog_dir = Some(parent.to_path_buf());
+        }
+    }
+
+    #[must_use]
+    pub fn effective_dialog_dir(&self) -> Option<PathBuf> {
+        self.last_dialog_dir
+            .as_ref()
+            .filter(|d| d.is_dir())
+            .cloned()
+    }
+}
+
+fn read_json_resilient<T>(path: &Path) -> Option<T>
+where
+    T: for<'de> Deserialize<'de> + Default,
+{
+    if !path.exists() {
+        return None;
+    }
+    let raw = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::warn!("Falha ao ler {}: {err}", path.display());
+            return Some(T::default());
+        }
+    };
+    match serde_json::from_str::<T>(&raw) {
+        Ok(parsed) => Some(parsed),
+        Err(err) => {
+            tracing::warn!(
+                "JSON inválido em {} ({err}); preservando backup .corrupt.bak e restaurando padrão.",
+                path.display()
+            );
+            if let Some(name) = path.file_name() {
+                let mut bak_name = name.to_os_string();
+                bak_name.push(".corrupt.bak");
+                let bak_path = path.with_file_name(bak_name);
+                let _ = std::fs::rename(path, &bak_path);
+            }
+            Some(T::default())
         }
     }
 }
 
-#[must_use]
-pub fn prefs_file_path() -> Option<PathBuf> {
-    config_base_dir().map(|d| d.join("nestor").join("prefs.json"))
+fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
+    let Some(parent) = path.parent() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "caminho sem diretório pai",
+        ));
+    };
+    ensure_private_dir(parent)?;
+
+    let mut json = serde_json::to_string_pretty(value)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    json.push('\n');
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("data.json");
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+        }
+        f.write_all(json.as_bytes())?;
+        f.sync_all()?;
+    }
+
+    if let Err(err) = replace_file_atomic(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
 }
 
-#[cfg(target_os = "windows")]
-fn config_base_dir() -> Option<PathBuf> {
-    std::env::var_os("APPDATA")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    let existed = dir.exists();
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    if !existed {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    let _ = existed;
+    Ok(())
 }
 
-#[cfg(not(target_os = "windows"))]
-fn config_base_dir() -> Option<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        let trimmed = xdg.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
+fn replace_file_atomic(tmp_path: &Path, dest_path: &Path) -> std::io::Result<()> {
+    match std::fs::rename(tmp_path, dest_path) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            #[cfg(target_os = "windows")]
+            if dest_path.exists() {
+                let _ = std::fs::remove_file(dest_path);
+                return std::fs::rename(tmp_path, dest_path);
+            }
+            Err(err)
         }
     }
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(|h| PathBuf::from(h).join(".config"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nestor_layout::{COLLAPSED_BLOCK_MAX_WIDTH, COLLAPSED_BLOCK_MIN_WIDTH};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn unique_test_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "nestor_prefs_test_{tag}_{}_{id}",
+            std::process::id()
+        ))
+    }
 
     #[test]
     fn prefs_roundtrip_and_clamping() {
-        let mut p = UserPrefs {
+        let mut p = UserSettings {
+            version: SETTINGS_VERSION,
             theme_mode: "dark".into(),
             locale: Some("pt-BR".into()),
             show_ribbon_hints: false,
             ui_zoom: 1.8,
             grid_font_size: Some(13.0),
             grid_monospace: true,
+            collapsed_block_width: 52.0,
             native_decorations: true,
             number_locale_follow_system: true,
+            quick_text_color: ColorRgba::new(10, 20, 30, 255),
+            quick_fill_color: ColorRgba::new(240, 241, 242, 255),
+            quick_date_format: Some(DateFormat::Iso),
         };
         assert_eq!(p.parsed_theme_mode(), ThemeMode::Dark);
         assert_eq!(p.parsed_locale(), Some(Locale::PtBr));
@@ -173,18 +595,177 @@ mod tests {
 
         p.ui_zoom = 1.2;
         let json = serde_json::to_string(&p).unwrap();
-        let restored: UserPrefs = serde_json::from_str(&json).unwrap();
+        let restored: UserSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(restored, p);
+
+        let mut too_small = UserSettings {
+            collapsed_block_width: 10.0,
+            ..UserSettings::default()
+        };
+        too_small.sanitize();
+        assert_eq!(too_small.collapsed_block_width, COLLAPSED_BLOCK_MIN_WIDTH);
+
+        let mut too_big = UserSettings {
+            collapsed_block_width: 200.0,
+            ..UserSettings::default()
+        };
+        too_big.sanitize();
+        assert_eq!(too_big.collapsed_block_width, COLLAPSED_BLOCK_MAX_WIDTH);
     }
 
     #[test]
     fn prefs_partial_json_uses_defaults() {
-        let p: UserPrefs = serde_json::from_str(r#"{"theme_mode":"light"}"#).unwrap();
+        let p: UserSettings = serde_json::from_str(r#"{"theme_mode":"light"}"#).unwrap();
         assert_eq!(p.parsed_theme_mode(), ThemeMode::Light);
         assert!(p.show_ribbon_hints);
         assert_eq!(p.ui_zoom, 1.0);
         assert!(!p.native_decorations);
         assert!(!p.grid_monospace);
         assert_eq!(p.grid_font_size, None);
+        assert_eq!(p.collapsed_block_width, COLLAPSED_BLOCK_WIDTH);
+        assert_eq!(p.quick_text_color, DEFAULT_QUICK_TEXT_COLOR);
+        assert_eq!(p.quick_fill_color, DEFAULT_QUICK_FILL_COLOR);
+        assert_eq!(p.quick_date_format, None);
+    }
+
+    #[test]
+    fn xdg_path_resolution_respects_absolute_env_and_rejects_relative() {
+        let resolved = resolve_unix_xdg_paths(
+            Some("/custom/cfg"),
+            Some("/custom/state"),
+            Some("/home/alice"),
+        )
+        .unwrap();
+        assert_eq!(resolved.config_dir, PathBuf::from("/custom/cfg/nestor"));
+        assert_eq!(resolved.state_dir, PathBuf::from("/custom/state/nestor"));
+
+        let fallback = resolve_unix_xdg_paths(
+            Some("relative/cfg"),
+            Some("relative/state"),
+            Some("/home/alice"),
+        )
+        .unwrap();
+        assert_eq!(
+            fallback.config_dir,
+            PathBuf::from("/home/alice/.config/nestor")
+        );
+        assert_eq!(
+            fallback.state_dir,
+            PathBuf::from("/home/alice/.local/state/nestor")
+        );
+
+        let win = resolve_windows_paths(
+            Some(r"C:\Users\Alice\AppData\Roaming"),
+            Some(r"C:\Users\Alice\AppData\Local"),
+        )
+        .unwrap();
+        assert_eq!(
+            win.config_dir,
+            PathBuf::from(r"C:\Users\Alice\AppData\Roaming").join("nestor")
+        );
+        assert_eq!(
+            win.state_dir,
+            PathBuf::from(r"C:\Users\Alice\AppData\Local").join("nestor")
+        );
+
+        let mac = resolve_macos_paths(Some("/Users/alice")).unwrap();
+        assert_eq!(
+            mac.config_dir,
+            PathBuf::from("/Users/alice/Library/Application Support/nestor")
+        );
+        assert_eq!(mac.config_dir, mac.state_dir);
+    }
+
+    #[test]
+    fn settings_atomic_save_load_and_legacy_prefs_migration() {
+        let root = unique_test_dir("migrate");
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            state_dir: root.join("state"),
+        };
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(
+            paths.legacy_prefs_file(),
+            r#"{
+                "theme_mode": "dark",
+                "locale": "en",
+                "show_ribbon_hints": false,
+                "ui_zoom": 1.25,
+                "native_decorations": false
+            }"#,
+        )
+        .unwrap();
+
+        let loaded = UserSettings::load_from(&paths);
+        assert_eq!(loaded.version, SETTINGS_VERSION);
+        assert_eq!(loaded.parsed_theme_mode(), ThemeMode::Dark);
+        assert_eq!(loaded.parsed_locale(), Some(Locale::En));
+        assert!(!loaded.show_ribbon_hints);
+        assert!((loaded.ui_zoom - 1.25).abs() < f32::EPSILON);
+        assert!(!loaded.native_decorations);
+
+        assert!(paths.settings_file().exists());
+        assert!(!paths.legacy_prefs_file().exists());
+
+        let reloaded = UserSettings::load_from(&paths);
+        assert_eq!(reloaded, loaded);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrupted_settings_creates_backup_and_returns_defaults() {
+        let root = unique_test_dir("corrupt");
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            state_dir: root.join("state"),
+        };
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(paths.settings_file(), "{ broken json !!!").unwrap();
+
+        let loaded = UserSettings::load_from(&paths);
+        assert_eq!(loaded, UserSettings::default());
+        assert!(!paths.settings_file().exists());
+        assert!(paths.config_dir.join("settings.json.corrupt.bak").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn session_state_window_geometry_sanitization_recent_files_and_dialog_dir() {
+        let root = unique_test_dir("state");
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            state_dir: root.join("state"),
+        };
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut st = AppSessionState {
+            window: WindowGeometry {
+                width: 300.0,
+                height: 200.0,
+                pos_x: Some(f32::NAN),
+                pos_y: Some(120.0),
+                maximized: true,
+            },
+            ..Default::default()
+        };
+        for idx in 0..12 {
+            let p = root.join(format!("doc_{idx}.eda"));
+            st.record_recent_file(&p);
+        }
+        st.save_to(&paths);
+
+        let loaded = AppSessionState::load_from(&paths);
+        assert_eq!(loaded.version, STATE_VERSION);
+        assert_eq!(loaded.window.width, MIN_WINDOW_WIDTH);
+        assert_eq!(loaded.window.height, MIN_WINDOW_HEIGHT);
+        assert_eq!(loaded.window.pos_x, None);
+        assert_eq!(loaded.window.pos_y, Some(120.0));
+        assert!(loaded.window.maximized);
+        assert_eq!(loaded.recent_files.len(), MAX_RECENT_FILES);
+        assert_eq!(loaded.last_dialog_dir, Some(root.clone()));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

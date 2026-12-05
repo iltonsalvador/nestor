@@ -90,6 +90,7 @@ pub enum Icon {
     CheckboxChecked,
     CheckboxUnchecked,
     Clock,
+    Fx,
 }
 
 #[inline]
@@ -755,6 +756,22 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.circle_stroke(r.center(), side * 0.36, thin);
             painter.line_segment([r.center(), pt(r, 0.50, 0.28)], thin);
             painter.line_segment([r.center(), pt(r, 0.68, 0.54)], thin);
+        }
+        Icon::Fx => {
+            // Haste itálica do 'f' + traço transversal + 'x' subscrito vetorial (nunca Unicode).
+            painter.add(Shape::line(
+                vec![
+                    pt(r, 0.54, 0.20),
+                    pt(r, 0.42, 0.20),
+                    pt(r, 0.34, 0.50),
+                    pt(r, 0.26, 0.80),
+                    pt(r, 0.16, 0.80),
+                ],
+                stroke,
+            ));
+            painter.line_segment([pt(r, 0.22, 0.45), pt(r, 0.48, 0.45)], thin);
+            painter.line_segment([pt(r, 0.54, 0.52), pt(r, 0.84, 0.82)], thin);
+            painter.line_segment([pt(r, 0.84, 0.52), pt(r, 0.54, 0.82)], thin);
         }
     }
 }

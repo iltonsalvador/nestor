@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 nestor-core.workspace = true
+nestor-formulas.workspace = true
 nestor-i18n.workspace = true
 nestor-format.workspace = true
 nestor-view.workspace = true

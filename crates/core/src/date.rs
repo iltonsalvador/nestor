@@ -124,13 +124,70 @@ impl NaiveDate {
     /// Retorna o ano UTC aproximado atual do sistema.
     #[must_use]
     pub fn current_system_year() -> i32 {
+        Self::today_utc().year
+    }
+
+    /// Converte a data em dias desde 1970-01-01 (algoritmo de Howard Hinnant).
+    #[must_use]
+    pub const fn to_epoch_days(self) -> i64 {
+        days_from_civil(self.year, self.month, self.day)
+    }
+
+    /// Reconstrói uma data válida a partir de dias desde 1970-01-01.
+    pub fn from_epoch_days(days: i64) -> Result<Self, DateError> {
+        let (year, month, day) = civil_from_days(days);
+        Self::from_ymd(year, month, day)
+    }
+
+    /// Retorna a data UTC atual do sistema.
+    #[must_use]
+    pub fn today_utc() -> Self {
+        Self::now_utc().0
+    }
+
+    /// Retorna `(data, segundos_do_dia)` UTC atual do sistema.
+    #[must_use]
+    pub fn now_utc() -> (Self, u32) {
         let secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
         let days = secs.div_euclid(86_400);
-        civil_from_days(days).0
+        let rem = secs.rem_euclid(86_400) as u32;
+        let (y, m, d) = civil_from_days(days);
+        let date = Self {
+            year: y,
+            month: m,
+            day: d,
+        };
+        (date, rem)
     }
+
+    /// Soma `months` (positivo ou negativo) ajustando o dia ao último dia do mês destino quando necessário (`DATAM`).
+    pub fn add_months_clamped(self, months: i32) -> Result<Self, DateError> {
+        let total_months = i64::from(self.year)
+            .checked_mul(12)
+            .and_then(|y| y.checked_add(i64::from(self.month - 1)))
+            .and_then(|m| m.checked_add(i64::from(months)))
+            .ok_or_else(|| DateError::InvalidDate(self.format_iso()))?;
+        let new_year = i32::try_from(total_months.div_euclid(12))
+            .map_err(|_| DateError::InvalidDate(self.format_iso()))?;
+        let new_month = (total_months.rem_euclid(12) + 1) as u8;
+        let max_day = days_in_month(new_year, new_month);
+        let new_day = self.day.min(max_day);
+        Self::from_ymd(new_year, new_month, new_day)
+    }
+}
+
+/// Algoritmo de Howard Hinnant para converter `(ano, mês, dia)` em dias desde 1970-01-01.
+const fn days_from_civil(y: i32, m: u8, d: u8) -> i64 {
+    let y = y as i64 - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m_i = m as i64;
+    let doy = (153 * (m_i + if m_i > 2 { -3 } else { 9 }) + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 impl fmt::Display for NaiveDate {

@@ -20,7 +20,7 @@
 use crate::{Store, StoreError, DOCUMENT_MODE_LOCAL, FORMAT_VERSION, SQLITE_APP_ID};
 use nestor_core::{
     format_duration_hms, format_time_hms, parse_datetime_value, parse_duration_seconds,
-    parse_raw_for_kind, parse_time_seconds, CellAddress, ColumnGroup, ColumnGroupId,
+    parse_raw_for_kind, parse_time_seconds, CellAddress, CellOverride, ColumnGroup, ColumnGroupId,
     CustomFormatDef, CustomFormatId, Document, FieldDef, FieldId, FieldKind, Format, ListOption,
     RecordId, RecordSubtree, ScalarKind, Schema, TypeDef, TypeId, Value,
 };
@@ -67,7 +67,7 @@ impl SqliteStore {
                  PRAGMA foreign_keys = ON;
                  PRAGMA synchronous = FULL;"
             ))?;
-            create_schema_v3(&conn)?;
+            create_schema_v4(&conn)?;
 
             let tx = conn.transaction()?;
             tx.execute(
@@ -105,8 +105,8 @@ impl SqliteStore {
                         .map(f64::from)
                         .or_else(|| view.column_widths.get(&f.id).map(|w| f64::from(*w)));
                     tx.execute(
-                        "INSERT INTO fields (id, type_id, position, name, kind, scalar_kind, item_type_id, format_json, width, list_options_json)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                        "INSERT INTO fields (id, type_id, position, name, kind, scalar_kind, item_type_id, format_json, width, list_options_json, formula_canonical)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                         params![
                             f.id.to_string(),
                             tid.to_string(),
@@ -118,6 +118,7 @@ impl SqliteStore {
                             fmt_json,
                             width_val,
                             list_opts_json,
+                            f.formula.as_deref(),
                         ],
                     )?;
                 }
@@ -175,6 +176,39 @@ impl SqliteStore {
                             addr.field_id.to_string(),
                             serde_json::to_string(fmt)?,
                         ])?;
+                    }
+                }
+            }
+
+            // Exceções de valor/fórmula por célula em colunas calculadas (F03/F04)
+            {
+                let mut stmt_ovr = tx.prepare(
+                    "INSERT INTO cell_overrides (record_id, field_id, override_kind, value_kind, value_text, invalid_target)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )?;
+                for (addr, ovr) in &doc.cell_overrides {
+                    match ovr {
+                        CellOverride::Literal(val) => {
+                            let (kind, text, inv_target) = encode_value(val);
+                            stmt_ovr.execute(params![
+                                addr.record_id.to_string(),
+                                addr.field_id.to_string(),
+                                "literal",
+                                Some(kind),
+                                text,
+                                inv_target,
+                            ])?;
+                        }
+                        CellOverride::Formula(canon) => {
+                            stmt_ovr.execute(params![
+                                addr.record_id.to_string(),
+                                addr.field_id.to_string(),
+                                "formula",
+                                Option::<&str>::None,
+                                canon,
+                                Option::<&str>::None,
+                            ])?;
+                        }
                     }
                 }
             }
@@ -274,6 +308,7 @@ impl SqliteStore {
 
         let has_width_col = fields_has_column(&conn, "width")?;
         let has_list_opts_col = fields_has_column(&conn, "list_options_json")?;
+        let has_formula_col = fields_has_column(&conn, "formula_canonical")?;
         {
             let width_expr = if has_width_col { "width" } else { "NULL" };
             let opts_expr = if has_list_opts_col {
@@ -281,8 +316,13 @@ impl SqliteStore {
             } else {
                 "NULL"
             };
+            let formula_expr = if has_formula_col {
+                "formula_canonical"
+            } else {
+                "NULL"
+            };
             let sql = format!(
-                "SELECT id, type_id, name, kind, scalar_kind, item_type_id, format_json, {width_expr}, {opts_expr}
+                "SELECT id, type_id, name, kind, scalar_kind, item_type_id, format_json, {width_expr}, {opts_expr}, {formula_expr}
                  FROM fields ORDER BY type_id, position ASC"
             );
             let mut stmt = conn.prepare(&sql)?;
@@ -297,6 +337,7 @@ impl SqliteStore {
                     r.get::<_, String>(6)?,
                     r.get::<_, Option<f64>>(7)?,
                     r.get::<_, Option<String>>(8)?,
+                    r.get::<_, Option<String>>(9)?,
                 ))
             })?;
             for row in rows {
@@ -310,6 +351,7 @@ impl SqliteStore {
                     fmt_json,
                     width_opt,
                     list_opts_json_opt,
+                    formula_opt,
                 ) = row?;
                 let fid = FieldId::parse_str(&id_s)
                     .map_err(|_| StoreError::CorruptedDocument("field_id inválido".into()))?;
@@ -342,6 +384,7 @@ impl SqliteStore {
                 let width = width_opt
                     .filter(|w| w.is_finite() && *w > 0.0)
                     .map(|w| w.round().clamp(48.0, 600.0) as u32);
+                let formula = formula_opt.filter(|s| !s.trim().is_empty());
                 if let Some(td) = types.get_mut(&tid) {
                     td.fields.push(FieldDef {
                         id: fid,
@@ -350,6 +393,7 @@ impl SqliteStore {
                         format,
                         width,
                         list_options,
+                        formula,
                     });
                 }
             }
@@ -545,6 +589,48 @@ impl SqliteStore {
             }
         }
 
+        // Exceções de célula em colunas calculadas (v4)
+        if table_exists(&conn, "cell_overrides")? {
+            let mut stmt = conn.prepare(
+                "SELECT record_id, field_id, override_kind, value_kind, value_text, invalid_target
+                 FROM cell_overrides",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            })?;
+            for row in rows {
+                let (rid_s, fid_s, okind, vkind, vtext, inv_target) = row?;
+                let rid = RecordId::parse_str(&rid_s)
+                    .map_err(|_| StoreError::CorruptedDocument("cell_override record_id".into()))?;
+                let fid = FieldId::parse_str(&fid_s)
+                    .map_err(|_| StoreError::CorruptedDocument("cell_override field_id".into()))?;
+                let ovr = match okind.as_str() {
+                    "literal" => {
+                        let val = decode_value(
+                            vkind.as_deref().unwrap_or("null"),
+                            &vtext,
+                            inv_target.as_deref(),
+                        )?;
+                        CellOverride::Literal(val)
+                    }
+                    "formula" => CellOverride::Formula(vtext),
+                    _ => {
+                        return Err(StoreError::CorruptedDocument(
+                            "override_kind inválido".into(),
+                        ))
+                    }
+                };
+                doc.cell_overrides.insert(CellAddress::new(rid, fid), ovr);
+            }
+        }
+
         let view_json: Option<String> = conn
             .query_row(
                 "SELECT view_json FROM saved_views WHERE name = 'default'",
@@ -632,7 +718,7 @@ fn table_exists(conn: &Connection, table: &str) -> Result<bool, StoreError> {
     Ok(exists.is_some())
 }
 
-fn create_schema_v3(conn: &Connection) -> Result<(), StoreError> {
+fn create_schema_v4(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(
         "CREATE TABLE document_meta (
             id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -655,7 +741,8 @@ fn create_schema_v3(conn: &Connection) -> Result<(), StoreError> {
             item_type_id TEXT,
             format_json TEXT NOT NULL,
             width REAL,
-            list_options_json TEXT
+            list_options_json TEXT,
+            formula_canonical TEXT
         );
         CREATE TABLE column_groups (
             id TEXT PRIMARY KEY,
@@ -688,6 +775,15 @@ fn create_schema_v3(conn: &Connection) -> Result<(), StoreError> {
             record_id TEXT NOT NULL REFERENCES records(id) ON DELETE CASCADE,
             field_id TEXT NOT NULL,
             format_json TEXT NOT NULL,
+            PRIMARY KEY (record_id, field_id)
+        );
+        CREATE TABLE cell_overrides (
+            record_id TEXT NOT NULL REFERENCES records(id) ON DELETE CASCADE,
+            field_id TEXT NOT NULL,
+            override_kind TEXT NOT NULL,
+            value_kind TEXT,
+            value_text TEXT NOT NULL,
+            invalid_target TEXT,
             PRIMARY KEY (record_id, field_id)
         );
         CREATE TABLE saved_views (
@@ -723,6 +819,13 @@ fn write_record_subtree(
 
     for (&fid, val) in &rec.scalar_values {
         if val.is_null() {
+            continue;
+        }
+        if doc
+            .schema
+            .find_field(fid)
+            .is_some_and(|(_, f)| f.is_calculated())
+        {
             continue;
         }
         let (kind, text, inv_target) = encode_value(val);
@@ -1072,5 +1175,103 @@ mod tests {
         );
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sqlite_v4_persists_formulas_overrides_and_migrates_v3() {
+        let store = SqliteStore;
+        let path = temp_file("v4_formulas");
+        let (mut doc, ids) = build_demo_document();
+        let mut total_field = FieldDef::scalar("Total", ScalarKind::Number);
+        let canon = format!("=@F({})*@F({})", ids.item_qtde.0, ids.item_unit.0);
+        total_field.formula = Some(canon.clone());
+        let total_fid = total_field.id;
+        doc.schema
+            .type_def_mut(ids.item_type)
+            .unwrap()
+            .fields
+            .push(total_field);
+
+        let first_root = doc.root_records[0];
+        let first_item = doc.record(first_root).unwrap().children(ids.ped_itens)[0];
+        let second_item = doc.record(first_root).unwrap().children(ids.ped_itens)[1];
+        doc.cell_overrides.insert(
+            CellAddress::new(first_item, total_fid),
+            CellOverride::Literal(Value::Number(nestor_core::Decimal::from_i64(999))),
+        );
+        doc.cell_overrides.insert(
+            CellAddress::new(second_item, total_fid),
+            CellOverride::Formula(format!("=@F({})*10", ids.item_qtde.0)),
+        );
+
+        let view = ViewState::new();
+        store.save(&path, &doc, &view).unwrap();
+
+        let (loaded_doc, _) = store.load(&path).unwrap();
+        let loaded_field = loaded_doc
+            .schema
+            .type_def(ids.item_type)
+            .unwrap()
+            .field(total_fid)
+            .unwrap();
+        assert_eq!(loaded_field.formula.as_deref(), Some(canon.as_str()));
+        assert_eq!(
+            loaded_doc
+                .cell_overrides
+                .get(&CellAddress::new(first_item, total_fid)),
+            Some(&CellOverride::Literal(Value::Number(
+                nestor_core::Decimal::from_i64(999)
+            )))
+        );
+        assert_eq!(
+            loaded_doc
+                .cell_overrides
+                .get(&CellAddress::new(second_item, total_fid)),
+            Some(&CellOverride::Formula(format!(
+                "=@F({})*10",
+                ids.item_qtde.0
+            )))
+        );
+
+        // Simula banco v3 sem `formula_canonical` nem tabela `cell_overrides`.
+        let v3_path = temp_file("v3_migrate");
+        {
+            let conn = Connection::open(&v3_path).unwrap();
+            conn.execute_batch(&format!(
+                "PRAGMA application_id = {SQLITE_APP_ID};
+                 CREATE TABLE document_meta (id INTEGER PRIMARY KEY CHECK (id = 1), format_version INTEGER NOT NULL, mode TEXT NOT NULL, title TEXT NOT NULL, root_type_id TEXT NOT NULL);
+                 CREATE TABLE record_types (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+                 CREATE TABLE fields (id TEXT PRIMARY KEY, type_id TEXT NOT NULL, position INTEGER NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, scalar_kind TEXT, item_type_id TEXT, format_json TEXT NOT NULL, width REAL, list_options_json TEXT);
+                 CREATE TABLE records (id TEXT PRIMARY KEY, type_id TEXT NOT NULL, parent_id TEXT, parent_field_id TEXT, position INTEGER NOT NULL);
+                 CREATE TABLE scalar_values (record_id TEXT NOT NULL, field_id TEXT NOT NULL, value_kind TEXT NOT NULL, value_text TEXT NOT NULL, invalid_target TEXT, PRIMARY KEY (record_id, field_id));
+                 CREATE TABLE cell_formats (record_id TEXT NOT NULL, field_id TEXT NOT NULL, format_json TEXT NOT NULL, PRIMARY KEY (record_id, field_id));
+                 CREATE TABLE saved_views (name TEXT PRIMARY KEY, view_json TEXT NOT NULL);"
+            ))
+            .unwrap();
+            conn.execute(
+                "INSERT INTO document_meta (id, format_version, mode, title, root_type_id) VALUES (1, 3, 'local', 'V3', ?1)",
+                params![ids.root_type.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO record_types (id, name) VALUES (?1, 'Pedido')",
+                params![ids.root_type.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO fields (id, type_id, position, name, kind, scalar_kind, item_type_id, format_json, width, list_options_json) VALUES (?1, ?2, 0, 'Cliente', 'scalar', 'text', NULL, '{}', 160.0, NULL)",
+                params![ids.ped_cliente.to_string(), ids.root_type.to_string()],
+            )
+            .unwrap();
+        }
+        let (migrated_doc, _) = store.load(&v3_path).unwrap();
+        assert_eq!(migrated_doc.title, "V3");
+        assert!(migrated_doc.cell_overrides.is_empty());
+
+        let mut bak = v3_path.as_os_str().to_os_string();
+        bak.push(".bak");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&v3_path);
+        let _ = fs::remove_file(PathBuf::from(bak));
     }
 }

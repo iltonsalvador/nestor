@@ -23,7 +23,11 @@ pub mod metrics;
 pub mod navigation;
 pub mod viewport;
 
-pub use columns::{BlockHeaderSpan, ColumnLayout, LeafColumn, LeafKind, RECORD_BAR_WIDTH};
+pub use columns::{
+    clamp_collapsed_block_width, collapsed_block_lane_widths, BlockHeaderSpan, ColumnLayout,
+    LeafColumn, LeafKind, COLLAPSED_BLOCK_MAX_WIDTH, COLLAPSED_BLOCK_MIN_WIDTH,
+    COLLAPSED_BLOCK_WIDTH, RECORD_BAR_WIDTH,
+};
 pub use fenwick::FenwickTree;
 pub use metrics::{LayoutMetrics, MAX_ROW_HEIGHT, MIN_ROW_HEIGHT, ROW_HEIGHT, SUBTOTAL_HEIGHT};
 pub use navigation::{
@@ -38,27 +42,63 @@ use nestor_core::{ChangeInvalidation, Document, RecordId};
 use nestor_view::{ViewCache, ViewState};
 
 /// Fachada de layout combinando colunas, métricas incrementais e viewport.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct LayoutEngine {
     pub columns: ColumnLayout,
     pub metrics: LayoutMetrics,
+    pub collapsed_block_width: f32,
+}
+
+impl Default for LayoutEngine {
+    fn default() -> Self {
+        Self {
+            columns: ColumnLayout::default(),
+            metrics: LayoutMetrics::default(),
+            collapsed_block_width: COLLAPSED_BLOCK_WIDTH,
+        }
+    }
 }
 
 impl LayoutEngine {
     #[must_use]
     pub fn build(doc: &Document, view: &ViewState, cache: &ViewCache) -> Self {
-        let mut engine = Self::default();
+        Self::build_with_collapsed_width(doc, view, cache, COLLAPSED_BLOCK_WIDTH)
+    }
+
+    #[must_use]
+    pub fn build_with_collapsed_width(
+        doc: &Document,
+        view: &ViewState,
+        cache: &ViewCache,
+        collapsed_block_width: f32,
+    ) -> Self {
+        let mut engine = Self {
+            collapsed_block_width: clamp_collapsed_block_width(collapsed_block_width),
+            ..Self::default()
+        };
         engine.rebuild(doc, view, cache);
         engine
     }
 
+    pub fn set_collapsed_block_width(
+        &mut self,
+        doc: &Document,
+        view: &ViewState,
+        collapsed_block_width: f32,
+    ) {
+        self.collapsed_block_width = clamp_collapsed_block_width(collapsed_block_width);
+        self.rebuild_columns_only(doc, view);
+    }
+
     pub fn rebuild(&mut self, doc: &Document, view: &ViewState, cache: &ViewCache) {
-        self.columns = ColumnLayout::build(&doc.schema, view);
+        self.columns =
+            ColumnLayout::build_with_collapsed_width(&doc.schema, view, self.collapsed_block_width);
         self.metrics.rebuild(doc, view, cache);
     }
 
     pub fn rebuild_columns_only(&mut self, doc: &Document, view: &ViewState) {
-        self.columns = ColumnLayout::build(&doc.schema, view);
+        self.columns =
+            ColumnLayout::build_with_collapsed_width(&doc.schema, view, self.collapsed_block_width);
     }
 
     pub fn apply_invalidation(
@@ -288,5 +328,87 @@ mod tests {
             .metrics
             .update_record_ancestors(&doc, &view, &cache, p4_item);
         assert_eq!(engine.total_height(), old_total + (42 - ROW_HEIGHT));
+    }
+
+    #[test]
+    fn collapsed_block_width_lanes_and_keyboard_navigation() {
+        let (doc, ids) = build_demo_document();
+        let mut view = ViewState::new();
+        view.collapsed_blocks.insert(ids.ped_itens);
+        view.collapsed_blocks.insert(ids.ped_anexos);
+        view.aggregations
+            .insert(ids.pag_val, vec![nestor_view::AggKind::Sum]);
+
+        let cache = ViewCache::build(&doc, &view);
+        let mut engine = LayoutEngine::build(&doc, &view, &cache);
+
+        let itens_b = &engine.columns.blocks[engine.columns.block_by_type[&ids.item_type]];
+        assert!(itens_b.collapsed);
+        assert!((itens_b.width - COLLAPSED_BLOCK_WIDTH).abs() < 0.01);
+        assert_eq!(collapsed_block_lane_widths(44.0), (20.0, 24.0));
+        assert_eq!(collapsed_block_lane_widths(36.0), (16.0, 20.0));
+        assert_eq!(collapsed_block_lane_widths(64.0), (28.0, 36.0));
+        assert_eq!(clamp_collapsed_block_width(12.0), COLLAPSED_BLOCK_MIN_WIDTH);
+        assert_eq!(clamp_collapsed_block_width(99.0), COLLAPSED_BLOCK_MAX_WIDTH);
+
+        let old_total_w = engine.total_width();
+        let old_anexos_x = engine.columns.blocks[engine.columns.block_by_type[&ids.anexo_type]].x;
+        engine.set_collapsed_block_width(&doc, &view, 56.0);
+        let new_itens_w = engine.columns.blocks[engine.columns.block_by_type[&ids.item_type]].width;
+        let new_anexos_x = engine.columns.blocks[engine.columns.block_by_type[&ids.anexo_type]].x;
+        assert!((new_itens_w - 56.0).abs() < 0.01);
+        assert!((new_anexos_x - (old_anexos_x + 12.0)).abs() < 0.01);
+        assert!((engine.total_width() - (old_total_w + 24.0)).abs() < 0.01);
+
+        let plan = engine.viewport(&doc, &view, &cache, 0.0, 0.0, 2000.0, 800.0);
+        let p501_items_badge = plan
+            .collapsed_badges
+            .iter()
+            .find(|b| b.parent_id == doc.root_records[0] && b.collection_field == ids.ped_itens)
+            .expect("collapsed badge for Pedido 501 Itens");
+        assert!(p501_items_badge.count > 0);
+        assert!(!plan.bands[0].subtotal_y.is_none());
+
+        // Arrow navigation skips across collapsed blocks to the next visible cell and back.
+        let last_root_fid = doc
+            .schema
+            .type_def(ids.root_type)
+            .unwrap()
+            .scalar_fields()
+            .last()
+            .unwrap()
+            .id;
+        let mut anchor = AnchorMemory::default();
+        let start = GridTarget::Cell(CellAddress::new(doc.root_records[0], last_root_fid));
+        let (target, _, _) = move_visual(
+            &doc,
+            &view,
+            &cache,
+            &engine.columns,
+            &engine.metrics,
+            Some(&start),
+            MoveDirection::Right,
+            &mut anchor,
+            600.0,
+        )
+        .expect("move right across collapsed block to next expanded block");
+        assert!(matches!(
+            target,
+            GridTarget::Cell(addr) if doc.record(addr.record_id).unwrap().type_id == ids.pag_type
+        ));
+
+        let (back, _, _) = move_visual(
+            &doc,
+            &view,
+            &cache,
+            &engine.columns,
+            &engine.metrics,
+            Some(&target),
+            MoveDirection::Left,
+            &mut anchor,
+            600.0,
+        )
+        .expect("move left back across collapsed block");
+        assert_eq!(back, start);
     }
 }

@@ -10,4 +10,5 @@ repository.workspace = true
 
 [dependencies]
 nestor-core.workspace = true
+nestor-formulas.workspace = true
 serde.workspace = true

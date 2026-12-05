@@ -18,18 +18,28 @@
 //! Estado principal da aplicação e coordenação entre core, view, layout, store e IO.
 
 use crate::fonts::UiFonts;
-use crate::prefs::{UserPrefs, MAX_UI_ZOOM, MIN_UI_ZOOM};
+use crate::formula_ui::{
+    clamp_byte_to_char_boundary, FormulaEditSession, FormulaHelpState, FormulaTarget,
+    FxBrowserState, PendingFormulaRemoval,
+};
+use crate::prefs::{AppSessionState, UserPrefs, MAX_UI_ZOOM, MIN_UI_ZOOM};
 use crate::theme::{Palette, ThemeMode};
 use nestor_core::synthetic::{build_demo_document, build_demo_document_en};
 use nestor_core::{
-    Alignment, BoolFormat, CellAddress, ColorRgba, ColumnGroup, ColumnGroupId, CustomFormatDef,
-    CustomFormatId, DataOp, DateFormat, Document, FieldDef, FieldId, Format, FormatOp, ListOption,
-    NaiveDate, NumberFormat, Operation, OperationError, RecordId, RecordSubtree, ScalarKind,
-    SchemaError, SchemaOp, SpecialFormat, TypeDef, TypeId, UndoHistory, Value,
+    Alignment, BoolFormat, CellAddress, CellOverride, ColorRgba, ColumnGroup, ColumnGroupId,
+    CustomFormatDef, CustomFormatId, DataOp, DateFormat, Document, FieldDef, FieldId, FieldKind,
+    Format, FormatOp, ListOption, NaiveDate, NumberFormat, Operation, OperationError, RecordId,
+    RecordSubtree, ScalarKind, SchemaError, SchemaOp, SpecialFormat, TypeDef, TypeId, UndoHistory,
+    Value,
 };
 use nestor_format::{
     format_value_with_locale, parse_user_input, parse_user_input_with_format, resolve_format,
     NumberLocale,
+};
+use nestor_formulas::{
+    canonical_to_display, compile_user_formula, extract_formula_references, format_click_reference,
+    infer_formula_kind_and_format, remap_formula_field_id, DependencyGraph, FormulaLocale,
+    FuncMeta,
 };
 use nestor_i18n::{fmt1, fmt2, Locale, Translations};
 use nestor_import_export::{
@@ -49,6 +59,61 @@ use nestor_store::{
 use nestor_view::{AggKind, CellRange, FilterOp, Selection, ViewCache, ViewState};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+
+#[derive(Clone, Debug, Default)]
+pub struct RelatedHighlight {
+    seeds: HashSet<RecordId>,
+    seed_ancestors: HashSet<RecordId>,
+}
+
+impl RelatedHighlight {
+    #[must_use]
+    pub fn from_seeds(doc: &Document, seeds: impl IntoIterator<Item = RecordId>) -> Self {
+        let seeds: HashSet<RecordId> = seeds.into_iter().collect();
+        let mut seed_ancestors = HashSet::new();
+        for &sid in &seeds {
+            let mut cur = doc.record(sid).and_then(|r| r.parent.map(|(p, _)| p));
+            let mut guard = 0usize;
+            while let Some(pid) = cur {
+                if !seed_ancestors.insert(pid) {
+                    break;
+                }
+                cur = doc.record(pid).and_then(|r| r.parent.map(|(p, _)| p));
+                guard += 1;
+                if guard > 64 {
+                    break;
+                }
+            }
+        }
+        Self {
+            seeds,
+            seed_ancestors,
+        }
+    }
+
+    #[must_use]
+    pub fn contains(&self, doc: &Document, record_id: RecordId) -> bool {
+        if self.seeds.is_empty() {
+            return false;
+        }
+        if self.seeds.contains(&record_id) || self.seed_ancestors.contains(&record_id) {
+            return true;
+        }
+        let mut cur = doc.record(record_id).and_then(|r| r.parent.map(|(p, _)| p));
+        let mut guard = 0usize;
+        while let Some(pid) = cur {
+            if self.seeds.contains(&pid) {
+                return true;
+            }
+            cur = doc.record(pid).and_then(|r| r.parent.map(|(p, _)| p));
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+        }
+        false
+    }
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum EditMode {
@@ -281,13 +346,16 @@ pub struct EditorApp {
     pub locale: Locale,
     pub theme_mode: ThemeMode,
     pub prefs: UserPrefs,
+    pub session_state: AppSessionState,
     pub env_fonts: UiFonts,
     pub fonts: UiFonts,
     pub show_ribbon_hints: bool,
     pub ui_zoom: f32,
     pub grid_font_size: Option<f32>,
     pub grid_monospace: bool,
+    pub collapsed_block_width: f32,
     pub native_decorations: bool,
+    pub native_decorations_cli_override: bool,
     pub number_locale_follow_system: bool,
     pub view_dirty: bool,
     pub scroll_x: f32,
@@ -296,6 +364,12 @@ pub struct EditorApp {
     pub last_viewport_h: f32,
 
     pub edit_session: Option<EditSession>,
+    pub formula_edit: Option<FormulaEditSession>,
+    pub pending_formula_removal: Option<PendingFormulaRemoval>,
+    pub fx_browser: Option<FxBrowserState>,
+    pub formula_help: Option<FormulaHelpState>,
+    pub edit_literal_override: bool,
+    pub last_error_jump_idx: usize,
     pub address_bar_buffer: String,
     pub address_bar_dirty: bool,
     pub header_rename: Option<HeaderRenameSession>,
@@ -314,6 +388,7 @@ pub struct EditorApp {
     pub about_just_opened: bool,
     pub about_subview: AboutSubView,
     pub about_copied_flash: Option<std::time::Instant>,
+    pub about_logo_texture: Option<egui::TextureHandle>,
     pub gpu_backend_info: String,
     pub show_dev_gallery: bool,
 
@@ -326,6 +401,7 @@ pub struct EditorApp {
     pub resizing_col: Option<(FieldId, f32, f32)>,
     pub resizing_row: Option<RowResizeState>,
     pub resizing_block: Option<BlockResizeState>,
+    pub resizing_collapsed_width: Option<(f32, f32, f32)>,
     pub dragging_col: Option<(TypeId, FieldId, f32)>,
     pub dragging_block: Option<BlockDragState>,
     pub col_header_rects: HashMap<FieldId, egui::Rect>,
@@ -347,6 +423,7 @@ impl EditorApp {
         start_with_demo: bool,
         locale: Locale,
         prefs: UserPrefs,
+        session_state: AppSessionState,
         native_decorations_override: Option<bool>,
     ) -> Self {
         let t = locale.strings();
@@ -370,8 +447,15 @@ impl EditorApp {
                 None,
             )
         };
+        let collapsed_block_width =
+            nestor_layout::clamp_collapsed_block_width(prefs.collapsed_block_width);
         let view_cache = ViewCache::build(&document, &view);
-        let layout = LayoutEngine::build(&document, &view, &view_cache);
+        let layout = LayoutEngine::build_with_collapsed_width(
+            &document,
+            &view,
+            &view_cache,
+            collapsed_block_width,
+        );
         let clipboard = arboard::Clipboard::new().ok();
         let env_fonts = UiFonts::detect_from_environment();
         let fonts = UiFonts::with_user_override(env_fonts, prefs.grid_font_size);
@@ -380,8 +464,15 @@ impl EditorApp {
         let ui_zoom = prefs.clamped_zoom();
         let grid_font_size = prefs.grid_font_size;
         let grid_monospace = prefs.grid_monospace;
+        let native_decorations_cli_override = native_decorations_override.is_some();
         let native_decorations = native_decorations_override.unwrap_or(prefs.native_decorations);
         let number_locale_follow_system = prefs.number_locale_follow_system;
+        let last_text_color = prefs.quick_text_color;
+        let last_fill_color = prefs.quick_fill_color;
+        let last_date_format = prefs.quick_date_format.clone().unwrap_or(match locale {
+            Locale::PtBr => DateFormat::PtBr,
+            Locale::En => DateFormat::Iso,
+        });
 
         let mut app = Self {
             document,
@@ -397,13 +488,16 @@ impl EditorApp {
             locale,
             theme_mode,
             prefs,
+            session_state,
             env_fonts,
             fonts,
             show_ribbon_hints,
             ui_zoom,
             grid_font_size,
             grid_monospace,
+            collapsed_block_width,
             native_decorations,
+            native_decorations_cli_override,
             number_locale_follow_system,
             view_dirty: false,
             scroll_x: 0.0,
@@ -411,6 +505,12 @@ impl EditorApp {
             last_viewport_w: 1100.0,
             last_viewport_h: 520.0,
             edit_session: None,
+            formula_edit: None,
+            pending_formula_removal: None,
+            fx_browser: None,
+            formula_help: None,
+            edit_literal_override: false,
+            last_error_jump_idx: 0,
             address_bar_buffer: String::new(),
             address_bar_dirty: false,
             header_rename: None,
@@ -427,6 +527,7 @@ impl EditorApp {
             about_just_opened: false,
             about_subview: AboutSubView::Main,
             about_copied_flash: None,
+            about_logo_texture: None,
             gpu_backend_info: "wgpu".to_string(),
             show_dev_gallery: false,
             undo_toast: None,
@@ -438,16 +539,14 @@ impl EditorApp {
             resizing_col: None,
             resizing_row: None,
             resizing_block: None,
+            resizing_collapsed_width: None,
             dragging_col: None,
             dragging_block: None,
             col_header_rects: HashMap::new(),
             suppress_grid_click_until_release: false,
-            last_text_color: ColorRgba::new(196, 43, 28, 255),
-            last_fill_color: ColorRgba::new(255, 244, 206, 255),
-            last_date_format: match locale {
-                Locale::PtBr => DateFormat::PtBr,
-                Locale::En => DateFormat::Iso,
-            },
+            last_text_color,
+            last_fill_color,
+            last_date_format,
             active_level_filter,
             last_window_title: String::new(),
             clipboard,
@@ -579,9 +678,54 @@ impl EditorApp {
         self.prefs.ui_zoom = self.ui_zoom;
         self.prefs.grid_font_size = self.grid_font_size;
         self.prefs.grid_monospace = self.grid_monospace;
-        self.prefs.native_decorations = self.native_decorations;
+        self.prefs.collapsed_block_width = self.collapsed_block_width;
+        if !self.native_decorations_cli_override {
+            self.prefs.native_decorations = self.native_decorations;
+        }
         self.prefs.number_locale_follow_system = self.number_locale_follow_system;
+        self.prefs.quick_text_color = self.last_text_color;
+        self.prefs.quick_fill_color = self.last_fill_color;
         self.prefs.save();
+    }
+
+    pub fn save_session_state(&self) {
+        self.session_state.save();
+    }
+
+    pub fn set_native_decorations(&mut self, ctx: &egui::Context, enabled: bool) {
+        self.native_decorations_cli_override = false;
+        self.native_decorations = enabled;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(enabled));
+        self.save_prefs();
+    }
+
+    pub fn set_quick_text_color(&mut self, col: ColorRgba) {
+        self.last_text_color = col;
+        self.save_prefs();
+    }
+
+    pub fn set_quick_fill_color(&mut self, col: ColorRgba) {
+        self.last_fill_color = col;
+        self.save_prefs();
+    }
+
+    pub fn clear_recent_files(&mut self) {
+        self.session_state.clear_recent_files();
+        self.save_session_state();
+    }
+
+    fn new_file_dialog(&self) -> rfd::FileDialog {
+        let mut dlg = rfd::FileDialog::new();
+        if let Some(dir) = self.session_state.effective_dialog_dir().or_else(|| {
+            self.current_path
+                .as_ref()
+                .and_then(|p| p.parent())
+                .filter(|d| d.is_dir())
+                .map(std::path::Path::to_path_buf)
+        }) {
+            dlg = dlg.set_directory(dir);
+        }
+        dlg
     }
 
     pub fn set_ui_zoom(&mut self, ctx: &egui::Context, zoom: f32) {
@@ -600,6 +744,18 @@ impl EditorApp {
         self.fonts = UiFonts::with_user_override(self.env_fonts, self.grid_font_size);
         self.fonts.apply_to_context(ctx);
         self.save_prefs();
+    }
+
+    pub fn set_collapsed_block_width(&mut self, width: f32, persist: bool) {
+        let clamped = nestor_layout::clamp_collapsed_block_width(width).round();
+        if (self.collapsed_block_width - clamped).abs() >= 0.5 {
+            self.collapsed_block_width = clamped;
+            self.layout
+                .set_collapsed_block_width(&self.document, &self.view, clamped);
+        }
+        if persist {
+            self.save_prefs();
+        }
     }
 
     #[must_use]
@@ -698,7 +854,27 @@ impl EditorApp {
     }
 
     pub fn sync_address_bar_from_cell(&mut self, addr: CellAddress) {
-        self.address_bar_buffer = self.document.cell_value(addr).to_raw_string();
+        let loc = self.formula_locale();
+        self.address_bar_buffer = if let Some(ov) = self.document.cell_overrides.get(&addr) {
+            match ov {
+                CellOverride::Literal(v) => v.to_raw_string(),
+                CellOverride::Formula(canon) => {
+                    if let Some(rec) = self.document.record(addr.record_id) {
+                        canonical_to_display(canon, rec.type_id, &self.document.schema, loc)
+                    } else {
+                        canon.clone()
+                    }
+                }
+            }
+        } else if let Some((tid, field)) = self.document.schema.find_field(addr.field_id) {
+            if let Some(canon) = &field.formula {
+                canonical_to_display(canon, tid, &self.document.schema, loc)
+            } else {
+                self.document.cell_value(addr).to_raw_string()
+            }
+        } else {
+            self.document.cell_value(addr).to_raw_string()
+        };
         self.address_bar_dirty = false;
     }
 
@@ -843,10 +1019,13 @@ impl EditorApp {
 
     pub fn open_dialog(&mut self) {
         let filter_name = self.t().app.file_filter_name.clone();
-        if let Some(path) = rfd::FileDialog::new()
+        if let Some(path) = self
+            .new_file_dialog()
             .add_filter(&filter_name, &[DOCUMENT_EXTENSION])
             .pick_file()
         {
+            self.session_state.record_dialog_path(&path);
+            self.save_session_state();
             self.open_path(path);
         }
     }
@@ -868,6 +1047,8 @@ impl EditorApp {
                         self.edit_session = None;
                         self.scroll_x = 0.0;
                         self.scroll_y = 0.0;
+                        self.session_state.record_recent_file(&path);
+                        self.save_session_state();
                         self.rebuild_view_and_layout();
                         self.select_first_cell();
                         self.status_message = fmt1(&self.t().messages.opened_path, path.display());
@@ -878,11 +1059,19 @@ impl EditorApp {
                     }
                     Err(e) => {
                         lock.release();
+                        if !path.exists() {
+                            self.session_state.remove_recent_file(&path);
+                            self.save_session_state();
+                        }
                         self.error_banner = Some(self.format_store_error(&e));
                     }
                 }
             }
             Err(e) => {
+                if !path.exists() {
+                    self.session_state.remove_recent_file(&path);
+                    self.save_session_state();
+                }
                 self.error_banner = Some(self.format_store_error(&e));
             }
         }
@@ -908,7 +1097,8 @@ impl EditorApp {
     pub fn save_as(&mut self) {
         let suggested = format!("{}.{}", self.document.title, DOCUMENT_EXTENSION);
         let filter_name = self.t().app.file_filter_name.clone();
-        if let Some(mut path) = rfd::FileDialog::new()
+        if let Some(mut path) = self
+            .new_file_dialog()
             .set_file_name(&suggested)
             .add_filter(&filter_name, &[DOCUMENT_EXTENSION])
             .save_file()
@@ -916,6 +1106,7 @@ impl EditorApp {
             if path.extension().is_none() {
                 path.set_extension(DOCUMENT_EXTENSION);
             }
+            self.session_state.record_dialog_path(&path);
             let same_path = self.current_path.as_ref() == Some(&path);
             let new_lock = if same_path {
                 None
@@ -942,6 +1133,8 @@ impl EditorApp {
                     self.sync_warning = detect_sync_or_network_path(&path);
                     self.history.mark_saved();
                     self.view_dirty = false;
+                    self.session_state.record_recent_file(&path);
+                    self.save_session_state();
                     self.status_message = fmt1(&self.t().messages.saved_as_path, path.display());
                     self.error_banner = None;
                 }
@@ -980,7 +1173,10 @@ impl EditorApp {
         mode: EditMode,
         initial_text: Option<String>,
     ) {
-        let original_raw = self.document.cell_value(addr).to_raw_string();
+        let original_raw = match self.document.cell_overrides.get(&addr) {
+            Some(CellOverride::Literal(v)) => v.to_raw_string(),
+            _ => self.document.cell_value(addr).to_raw_string(),
+        };
         let buffer = match (mode, initial_text) {
             (EditMode::Typing, Some(t)) => t,
             (EditMode::Typing, None) => String::new(),
@@ -1018,6 +1214,23 @@ impl EditorApp {
             self.edit_session = Some(session);
             return false;
         }
+        let is_calc = self
+            .document
+            .schema
+            .find_field(session.address.field_id)
+            .is_some_and(|(_, f)| f.is_calculated());
+        if is_calc || self.edit_literal_override {
+            let lbl = self.t().formulas.op_set_override.clone();
+            self.edit_literal_override = false;
+            self.apply_op(
+                Operation::Data(DataOp::SetCellOverride {
+                    address: session.address,
+                    override_val: CellOverride::Literal(parsed),
+                }),
+                &lbl,
+            );
+            return true;
+        }
         let current = self.document.cell_value(session.address);
         if current != &parsed {
             let lbl = self.t().messages.op_edit_cell.clone();
@@ -1033,6 +1246,7 @@ impl EditorApp {
     }
 
     pub fn cancel_cell_edit(&mut self) {
+        self.edit_literal_override = false;
         if let Some(session) = self.edit_session.take() {
             self.sync_address_bar_from_cell(session.address);
         }
@@ -1165,18 +1379,36 @@ impl EditorApp {
         if addrs.is_empty() {
             return;
         }
-        if addrs.len() == 1 {
-            let lbl = self.t().messages.op_clear_cell.clone();
-            self.apply_op(
-                Operation::Data(DataOp::ClearCellValue { address: addrs[0] }),
-                &lbl,
-            );
+        let mut ops = Vec::new();
+        let mut any_cleared_override = false;
+        for addr in addrs {
+            let is_calc = self
+                .document
+                .schema
+                .find_field(addr.field_id)
+                .is_some_and(|(_, f)| f.is_calculated());
+            if is_calc {
+                if self.document.cell_overrides.contains_key(&addr) {
+                    any_cleared_override = true;
+                    ops.push(Operation::Data(DataOp::ClearCellOverride { address: addr }));
+                }
+            } else {
+                ops.push(Operation::Data(DataOp::ClearCellValue { address: addr }));
+            }
+        }
+        if ops.is_empty() {
+            self.status_message = self.t().formulas.readonly_tooltip.clone();
+            return;
+        }
+        if ops.len() == 1 {
+            let lbl = if any_cleared_override {
+                self.t().formulas.op_clear_override.clone()
+            } else {
+                self.t().messages.op_clear_cell.clone()
+            };
+            self.apply_op(ops.into_iter().next().unwrap(), &lbl);
         } else {
             let lbl = self.t().messages.op_clear_cells.clone();
-            let ops = addrs
-                .into_iter()
-                .map(|address| Operation::Data(DataOp::ClearCellValue { address }))
-                .collect();
             self.apply_op(Operation::Batch(ops), &lbl);
         }
     }
@@ -1380,6 +1612,8 @@ impl EditorApp {
 
     pub fn apply_date_format_to_selection(&mut self, df: DateFormat) {
         self.last_date_format = df.clone();
+        self.prefs.quick_date_format = Some(df.clone());
+        self.save_prefs();
         self.apply_format_to_selection(|f| {
             f.date_format = Some(df.clone());
             f.custom_format = None;
@@ -1628,17 +1862,23 @@ impl EditorApp {
                 let m_rows = matrix.len();
                 let m_cols = matrix.iter().map(Vec::len).max().unwrap_or(0);
                 // Agrupa colunas na ordem do schema (suporta único bloco ou múltiplos blocos).
-                type ColumnBlockGroup = (Vec<(FieldId, ScalarKind)>, Vec<RecordId>);
+                type ColumnBlockGroup = (Vec<(FieldId, ScalarKind, bool)>, Vec<RecordId>);
                 let mut groups: Vec<ColumnBlockGroup> = Vec::new();
                 let mut total_cols = 0usize;
                 for (tid, _) in self.document.schema.preorder_types() {
                     let Some(td) = self.document.schema.type_def(tid) else {
                         continue;
                     };
-                    let ordered: Vec<(FieldId, ScalarKind)> = td
+                    let ordered: Vec<(FieldId, ScalarKind, bool)> = td
                         .scalar_fields()
                         .filter(|f| cols.contains(&(tid, f.id)))
-                        .map(|f| (f.id, f.scalar_kind().unwrap_or(ScalarKind::Text)))
+                        .map(|f| {
+                            (
+                                f.id,
+                                f.scalar_kind().unwrap_or(ScalarKind::Text),
+                                f.is_calculated(),
+                            )
+                        })
                         .collect();
                     if ordered.is_empty() {
                         continue;
@@ -1659,6 +1899,7 @@ impl EditorApp {
                     return;
                 }
                 let mut ops = Vec::new();
+                let mut skipped_calc = false;
                 if m_rows == 1 {
                     for (ordered, vis_recs) in &groups {
                         let col_offset = 0usize;
@@ -1667,8 +1908,12 @@ impl EditorApp {
                             let mut c_cursor = 0usize;
                             for (g_ord, _) in &groups {
                                 if std::ptr::eq(g_ord, ordered) {
-                                    for (idx, &(fid, sk)) in ordered.iter().enumerate() {
+                                    for (idx, &(fid, sk, is_calc)) in ordered.iter().enumerate() {
                                         if let Some(raw) = matrix[0].get(c_cursor + idx) {
+                                            if is_calc {
+                                                skipped_calc = true;
+                                                continue;
+                                            }
                                             ops.push(Operation::Data(DataOp::SetCellValue {
                                                 address: CellAddress::new(rid, fid),
                                                 value: parse_user_input(raw, sk, year),
@@ -1687,8 +1932,12 @@ impl EditorApp {
                         let mut c_cursor = 0usize;
                         for (ordered, vis_recs) in &groups {
                             if let Some(&rid) = vis_recs.get(r_off) {
-                                for (idx, &(fid, sk)) in ordered.iter().enumerate() {
+                                for (idx, &(fid, sk, is_calc)) in ordered.iter().enumerate() {
                                     if let Some(raw) = row_vals.get(c_cursor + idx) {
+                                        if is_calc {
+                                            skipped_calc = true;
+                                            continue;
+                                        }
                                         ops.push(Operation::Data(DataOp::SetCellValue {
                                             address: CellAddress::new(rid, fid),
                                             value: parse_user_input(raw, sk, year),
@@ -1704,6 +1953,9 @@ impl EditorApp {
                     let lbl = self.t().messages.op_paste_col.clone();
                     self.apply_op(Operation::Batch(ops), &lbl);
                 }
+                if skipped_calc {
+                    self.status_message = self.t().formulas.paste_skipped_readonly.clone();
+                }
             }
             Selection::Records(rids) => {
                 if rids.is_empty() {
@@ -1711,11 +1963,16 @@ impl EditorApp {
                 }
                 if matrix.len() == 1 && rids.len() > 1 {
                     let mut ops = Vec::new();
+                    let mut skipped_calc = false;
                     for rid in rids {
                         if let Some(rec) = self.document.record(rid) {
                             if let Some(td) = self.document.schema.type_def(rec.type_id) {
                                 for (c_off, f) in td.scalar_fields().enumerate() {
                                     if let Some(raw) = matrix[0].get(c_off) {
+                                        if f.is_calculated() {
+                                            skipped_calc = true;
+                                            continue;
+                                        }
                                         let sk = f.scalar_kind().unwrap_or(ScalarKind::Text);
                                         ops.push(Operation::Data(DataOp::SetCellValue {
                                             address: CellAddress::new(rid, f.id),
@@ -1729,6 +1986,9 @@ impl EditorApp {
                     if !ops.is_empty() {
                         let lbl = self.t().messages.op_paste_rows.clone();
                         self.apply_op(Operation::Batch(ops), &lbl);
+                    }
+                    if skipped_calc {
+                        self.status_message = self.t().formulas.paste_skipped_readonly.clone();
                     }
                     return;
                 }
@@ -1821,15 +2081,18 @@ impl EditorApp {
             .all(|g| g.iter().all(|row| row.len() == m_cols));
 
         let mut ops = Vec::new();
+        let mut skipped_calc = false;
         if all_match_shape {
             for g in &grids {
                 for (r_idx, row_addrs) in g.iter().enumerate() {
                     for (c_idx, &addr) in row_addrs.iter().enumerate() {
                         if let Some(raw) = matrix[r_idx].get(c_idx) {
-                            let sk = self
-                                .document
-                                .schema
-                                .find_field(addr.field_id)
+                            let field_info = self.document.schema.find_field(addr.field_id);
+                            if field_info.is_some_and(|(_, f)| f.is_calculated()) {
+                                skipped_calc = true;
+                                continue;
+                            }
+                            let sk = field_info
                                 .and_then(|(_, f)| f.scalar_kind())
                                 .unwrap_or(ScalarKind::Text);
                             ops.push(Operation::Data(DataOp::SetCellValue {
@@ -1846,10 +2109,12 @@ impl EditorApp {
                 for row_addrs in g {
                     for (c_idx, &addr) in row_addrs.iter().enumerate() {
                         if let Some(raw) = matrix[m_r].get(c_idx) {
-                            let sk = self
-                                .document
-                                .schema
-                                .find_field(addr.field_id)
+                            let field_info = self.document.schema.find_field(addr.field_id);
+                            if field_info.is_some_and(|(_, f)| f.is_calculated()) {
+                                skipped_calc = true;
+                                continue;
+                            }
+                            let sk = field_info
                                 .and_then(|(_, f)| f.scalar_kind())
                                 .unwrap_or(ScalarKind::Text);
                             ops.push(Operation::Data(DataOp::SetCellValue {
@@ -1873,6 +2138,9 @@ impl EditorApp {
         if !ops.is_empty() {
             let lbl = self.t().messages.op_paste_sel.clone();
             self.apply_op(Operation::Batch(ops), &lbl);
+        }
+        if skipped_calc {
+            self.status_message = self.t().formulas.paste_skipped_readonly.clone();
         }
     }
 
@@ -1930,12 +2198,20 @@ impl EditorApp {
         let mut sum = nestor_core::Decimal::ZERO;
         let mut num_count = 0usize;
         let mut common_currency: Option<Option<NumberFormat>> = None;
+        let is_en = self.locale == Locale::En;
         for addr in addrs {
-            let v = self.document.cell_value(addr);
+            let ev = self
+                .view_cache
+                .eval_cell_locale(&self.document, addr, is_en);
+            let is_err = ev.as_error().is_some();
+            let v = ev.to_core_value_locale(is_en);
             if v.is_null() {
                 continue;
             }
             count += 1;
+            if is_err {
+                continue;
+            }
             if let Some(d) = v.as_number() {
                 if let Ok(next) = sum.checked_add(d) {
                     sum = next;
@@ -2068,6 +2344,8 @@ impl EditorApp {
             || self.col_config_popover.is_some()
             || self.custom_format_popover.is_some()
             || self.cell_list_dropdown.is_some()
+            || self.fx_browser.is_some()
+            || self.formula_help.is_some()
             || self.dialog.is_some()
             || self.show_about
     }
@@ -2080,13 +2358,18 @@ impl EditorApp {
         self.col_config_popover = None;
         self.custom_format_popover = None;
         self.cell_list_dropdown = None;
+        self.fx_browser = None;
+        self.formula_help = None;
     }
 
     pub fn start_json_import(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
+        if let Some(path) = self
+            .new_file_dialog()
             .add_filter("JSON", &["json"])
             .pick_file()
         {
+            self.session_state.record_dialog_path(&path);
+            self.save_session_state();
             let root_name = self.t().schema_defaults.root_type_name.clone();
             match std::fs::read(&path) {
                 Ok(bytes) => {
@@ -2144,7 +2427,8 @@ impl EditorApp {
     }
 
     pub fn export_json_dialog(&mut self, only_visible: bool) {
-        if let Some(mut path) = rfd::FileDialog::new()
+        if let Some(mut path) = self
+            .new_file_dialog()
             .set_file_name(format!("{}.json", self.document.title))
             .add_filter("JSON", &["json"])
             .save_file()
@@ -2152,6 +2436,8 @@ impl EditorApp {
             if path.extension().is_none() {
                 path.set_extension("json");
             }
+            self.session_state.record_dialog_path(&path);
+            self.save_session_state();
             let cache_ref = if only_visible {
                 Some(&self.view_cache)
             } else {
@@ -2172,10 +2458,13 @@ impl EditorApp {
     }
 
     pub fn start_csv_import(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
+        if let Some(path) = self
+            .new_file_dialog()
             .add_filter("CSV", &["csv", "txt"])
             .pick_file()
         {
+            self.session_state.record_dialog_path(&path);
+            self.save_session_state();
             match std::fs::read(&path) {
                 Ok(bytes) => match inspect_csv(&bytes, MAX_IMPORT_BYTES, None) {
                     Ok(preview) => {
@@ -2233,7 +2522,8 @@ impl EditorApp {
         };
         match export_csv_block(&self.document, cache_ref, target_type, delimiter) {
             Ok(res) => {
-                if let Some(mut path) = rfd::FileDialog::new()
+                if let Some(mut path) = self
+                    .new_file_dialog()
                     .set_file_name(format!("{}.csv", self.document.title))
                     .add_filter("CSV", &["csv"])
                     .save_file()
@@ -2241,6 +2531,8 @@ impl EditorApp {
                     if path.extension().is_none() {
                         path.set_extension("csv");
                     }
+                    self.session_state.record_dialog_path(&path);
+                    self.save_session_state();
                     if let Err(e) = std::fs::write(&path, res.csv_text) {
                         self.error_banner = Some(e.to_string());
                     } else {
@@ -2752,8 +3044,8 @@ impl EditorApp {
             let addr = CellAddress::new(record_id, f.id);
             let resolved =
                 resolve_format(self.document.cell_formats.get(&addr), Some(&f.format), sk);
-            let txt =
-                format_value_with_locale(rec.get_scalar(f.id), &resolved, self.number_locale());
+            let val = self.view_cache.eval_cell_as_value(&self.document, addr);
+            let txt = format_value_with_locale(&val, &resolved, self.number_locale());
             if txt.is_empty() {
                 continue;
             }
@@ -2881,6 +3173,25 @@ impl EditorApp {
             }
         }
         false
+    }
+
+    #[must_use]
+    pub fn related_highlight(&self, selected_cells: &HashSet<CellAddress>) -> RelatedHighlight {
+        match &self.view.selection {
+            None | Some(Selection::Columns(_)) => RelatedHighlight::default(),
+            Some(Selection::Cell(addr)) => {
+                RelatedHighlight::from_seeds(&self.document, std::iter::once(addr.record_id))
+            }
+            Some(Selection::Records(rids)) => {
+                RelatedHighlight::from_seeds(&self.document, rids.iter().copied())
+            }
+            Some(Selection::VisualRange { .. } | Selection::MultiRanges(_)) => {
+                RelatedHighlight::from_seeds(
+                    &self.document,
+                    selected_cells.iter().map(|a| a.record_id),
+                )
+            }
+        }
     }
 
     #[must_use]
@@ -3200,6 +3511,9 @@ impl EditorApp {
                 created_at: std::time::Instant::now(),
             });
         }
+        if self.has_broken_formula_refs() {
+            self.status_message = self.t().formulas.warn_broken_refs.clone();
+        }
         self.focused_header = None;
     }
 
@@ -3232,7 +3546,484 @@ impl EditorApp {
                 created_at: std::time::Instant::now(),
             });
         }
+        if self.has_broken_formula_refs() {
+            self.status_message = self.t().formulas.warn_broken_refs.clone();
+        }
         self.focused_header = None;
+    }
+
+    #[must_use]
+    pub fn formula_locale(&self) -> FormulaLocale {
+        match self.locale {
+            Locale::PtBr => FormulaLocale::PtBr,
+            Locale::En => FormulaLocale::En,
+        }
+    }
+
+    #[must_use]
+    pub fn is_cell_overridden(&self, addr: CellAddress) -> bool {
+        self.document.cell_overrides.contains_key(&addr)
+    }
+
+    #[must_use]
+    fn has_broken_formula_refs(&self) -> bool {
+        let loc = self.formula_locale();
+        for (tid, td) in &self.document.schema.types {
+            for f in &td.fields {
+                if let Some(canon) = &f.formula {
+                    if canonical_to_display(canon, *tid, &self.document.schema, loc)
+                        .contains("#REF!")
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        for (addr, ov) in &self.document.cell_overrides {
+            if let CellOverride::Formula(canon) = ov {
+                if let Some(rec) = self.document.record(addr.record_id) {
+                    if canonical_to_display(canon, rec.type_id, &self.document.schema, loc)
+                        .contains("#REF!")
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub fn start_formula_edit(&mut self, target: FormulaTarget, initial_buffer: Option<String>) {
+        self.edit_session = None;
+        self.edit_literal_override = false;
+        self.pending_formula_removal = None;
+        let loc = self.formula_locale();
+
+        let (field_id, default_whole_col, display_formula) = match target {
+            FormulaTarget::Column { type_id, field_id } => {
+                let existing = self
+                    .document
+                    .schema
+                    .find_field(field_id)
+                    .and_then(|(_, f)| f.formula.as_ref())
+                    .map(|canon| canonical_to_display(canon, type_id, &self.document.schema, loc))
+                    .unwrap_or_else(|| "=".to_string());
+                (field_id, true, existing)
+            }
+            FormulaTarget::Cell { address, type_id } => {
+                let is_col_calc = self
+                    .document
+                    .schema
+                    .find_field(address.field_id)
+                    .is_some_and(|(_, f)| f.is_calculated());
+                let default_whole = if self.document.cell_overrides.contains_key(&address) {
+                    false
+                } else if is_col_calc {
+                    true
+                } else {
+                    !self.document.column_has_any_data(address.field_id)
+                };
+                let existing = match self.document.cell_overrides.get(&address) {
+                    Some(CellOverride::Formula(canon)) => {
+                        canonical_to_display(canon, type_id, &self.document.schema, loc)
+                    }
+                    Some(CellOverride::Literal(v)) => format!("={}", v.to_raw_string()),
+                    None => self
+                        .document
+                        .schema
+                        .find_field(address.field_id)
+                        .and_then(|(_, f)| f.formula.as_ref())
+                        .map(|canon| {
+                            canonical_to_display(canon, type_id, &self.document.schema, loc)
+                        })
+                        .unwrap_or_else(|| "=".to_string()),
+                };
+                (address.field_id, default_whole, existing)
+            }
+        };
+
+        let buffer = initial_buffer.unwrap_or(display_formula);
+        let cursor_byte = buffer.len();
+        let show_keep_overrides_option = self
+            .document
+            .schema
+            .find_field(field_id)
+            .is_some_and(|(_, f)| !f.is_calculated())
+            && self.document.column_has_any_data(field_id);
+
+        self.formula_edit = Some(FormulaEditSession {
+            target,
+            buffer,
+            cursor_byte,
+            apply_whole_column: default_whole_col,
+            keep_existing_as_overrides: true,
+            show_keep_overrides_option,
+            error: None,
+            request_focus: true,
+            set_cursor_to: Some(cursor_byte),
+            selected_completion: 0,
+            completion_dismissed: false,
+            active_refs: Vec::new(),
+        });
+        self.revalidate_formula_edit();
+    }
+
+    pub fn revalidate_formula_edit(&mut self) {
+        let loc = self.formula_locale();
+        let Some(mut session) = self.formula_edit.take() else {
+            return;
+        };
+        let ctx_type = session.target.context_type();
+        let field_id = match session.target {
+            FormulaTarget::Column { field_id, .. } => Some(field_id),
+            FormulaTarget::Cell { address, .. } => {
+                session.apply_whole_column.then_some(address.field_id)
+            }
+        };
+        session.active_refs =
+            extract_formula_references(&session.buffer, ctx_type, &self.document.schema, loc);
+        let dag = DependencyGraph::from_schema(&self.document.schema);
+        session.error = compile_user_formula(
+            &session.buffer,
+            ctx_type,
+            field_id,
+            &self.document.schema,
+            &dag,
+            loc,
+        )
+        .err();
+        self.formula_edit = Some(session);
+    }
+
+    pub fn commit_formula_edit(&mut self) -> bool {
+        self.revalidate_formula_edit();
+        let Some(mut session) = self.formula_edit.take() else {
+            return true;
+        };
+        let trimmed = session.buffer.trim();
+        if trimmed.is_empty() || trimmed == "=" {
+            if let FormulaTarget::Cell { address, .. } = session.target {
+                self.sync_address_bar_from_cell(address);
+            }
+            return true;
+        }
+        if session.error.is_some() {
+            session.request_focus = true;
+            self.formula_edit = Some(session);
+            return false;
+        }
+
+        let loc = self.formula_locale();
+        let ctx_type = session.target.context_type();
+        let (type_id, field_id) = match session.target {
+            FormulaTarget::Column { type_id, field_id } => (type_id, field_id),
+            FormulaTarget::Cell { address, type_id } => (type_id, address.field_id),
+        };
+        let target_field = session.apply_whole_column.then_some(field_id);
+        let dag = DependencyGraph::from_schema(&self.document.schema);
+        let compiled = match compile_user_formula(
+            &session.buffer,
+            ctx_type,
+            target_field,
+            &self.document.schema,
+            &dag,
+            loc,
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                session.error = Some(err);
+                session.request_focus = true;
+                self.formula_edit = Some(session);
+                return false;
+            }
+        };
+
+        if session.apply_whole_column {
+            let preserve = session.show_keep_overrides_option && session.keep_existing_as_overrides;
+            let (current_kind, current_fmt_is_default) = self
+                .document
+                .schema
+                .find_field(field_id)
+                .map(|(_, f)| (f.scalar_kind(), f.format == Format::default()))
+                .unwrap_or((None, false));
+            let (inferred_kind, inferred_fmt) =
+                infer_formula_kind_and_format(&compiled.expr, ctx_type, &self.document.schema);
+            let mut ops = Vec::new();
+            ops.push(Operation::Schema(SchemaOp::SetFieldFormula {
+                type_id,
+                field_id,
+                formula: Some(compiled.canonical),
+                preserve_existing_as_overrides: preserve,
+                frozen_values: Vec::new(),
+            }));
+            if current_kind != Some(inferred_kind) {
+                ops.push(Operation::Schema(SchemaOp::ChangeFieldKind {
+                    type_id,
+                    field_id,
+                    new_kind: FieldKind::Scalar(inferred_kind),
+                    default_year: NaiveDate::current_system_year(),
+                }));
+            }
+            if current_fmt_is_default {
+                if let Some(fmt) = inferred_fmt {
+                    ops.push(Operation::Format(FormatOp::SetColumnFormat {
+                        type_id,
+                        field_id,
+                        format: fmt,
+                    }));
+                }
+            }
+            let lbl = self.t().formulas.op_set_formula.clone();
+            if ops.len() == 1 {
+                self.apply_op(ops.into_iter().next().unwrap(), &lbl);
+            } else {
+                self.apply_op(Operation::Batch(ops), &lbl);
+            }
+        } else if let FormulaTarget::Cell { address, .. } = session.target {
+            let lbl = self.t().formulas.op_set_override.clone();
+            self.apply_op(
+                Operation::Data(DataOp::SetCellOverride {
+                    address,
+                    override_val: CellOverride::Formula(compiled.canonical),
+                }),
+                &lbl,
+            );
+        }
+
+        if let Some(GridTarget::Cell(addr)) = self.active_target {
+            self.sync_address_bar_from_cell(addr);
+        }
+        true
+    }
+
+    pub fn cancel_formula_edit(&mut self) {
+        self.formula_edit = None;
+        if let Some(GridTarget::Cell(addr)) = self.active_target {
+            self.sync_address_bar_from_cell(addr);
+        }
+    }
+
+    pub fn insert_formula_header_reference(
+        &mut self,
+        clicked_type: TypeId,
+        clicked_field: FieldId,
+    ) {
+        let loc = self.formula_locale();
+        let Some(mut session) = self.formula_edit.take() else {
+            return;
+        };
+        let Some(ref_str) = format_click_reference(
+            session.target.context_type(),
+            clicked_type,
+            clicked_field,
+            &self.document.schema,
+            loc,
+        ) else {
+            self.formula_edit = Some(session);
+            return;
+        };
+
+        let cpos = clamp_byte_to_char_boundary(&session.buffer, session.cursor_byte);
+        let mut updated = String::with_capacity(session.buffer.len() + ref_str.len());
+        updated.push_str(&session.buffer[..cpos]);
+        updated.push_str(&ref_str);
+        updated.push_str(&session.buffer[cpos..]);
+        let next_pos = cpos + ref_str.len();
+
+        session.buffer = updated;
+        session.cursor_byte = next_pos;
+        session.set_cursor_to = Some(next_pos);
+        session.request_focus = true;
+        session.completion_dismissed = false;
+        self.formula_edit = Some(session);
+        self.revalidate_formula_edit();
+    }
+
+    pub fn insert_function_into_formula(&mut self, meta: &'static FuncMeta) {
+        let is_en = self.locale == Locale::En;
+        let call_prefix = format!("{}(", meta.localized_name(is_en));
+        if let Some(mut session) = self.formula_edit.take() {
+            let cpos = clamp_byte_to_char_boundary(&session.buffer, session.cursor_byte);
+            let mut updated = String::with_capacity(session.buffer.len() + call_prefix.len());
+            updated.push_str(&session.buffer[..cpos]);
+            updated.push_str(&call_prefix);
+            updated.push_str(&session.buffer[cpos..]);
+            let next_pos = cpos + call_prefix.len();
+            session.buffer = updated;
+            session.cursor_byte = next_pos;
+            session.set_cursor_to = Some(next_pos);
+            session.request_focus = true;
+            session.completion_dismissed = false;
+            self.formula_edit = Some(session);
+            self.revalidate_formula_edit();
+            return;
+        }
+        if let Some(FocusedHeaderTarget::Column(type_id, field_id)) = self.focused_header {
+            self.start_formula_edit(
+                FormulaTarget::Column { type_id, field_id },
+                Some(format!("={call_prefix}")),
+            );
+            return;
+        }
+        if let Some(GridTarget::Cell(addr)) = self.active_target {
+            if let Some(rec) = self.document.record(addr.record_id) {
+                self.start_formula_edit(
+                    FormulaTarget::Cell {
+                        address: addr,
+                        type_id: rec.type_id,
+                    },
+                    Some(format!("={call_prefix}")),
+                );
+            }
+        }
+    }
+
+    pub fn request_remove_column_formula(&mut self, type_id: TypeId, field_id: FieldId) {
+        let field_name = self
+            .document
+            .schema
+            .find_field(field_id)
+            .map(|(_, f)| f.name.clone())
+            .unwrap_or_default();
+        self.pending_formula_removal = Some(PendingFormulaRemoval {
+            type_id,
+            field_id,
+            field_name,
+        });
+    }
+
+    pub fn remove_column_formula(
+        &mut self,
+        type_id: TypeId,
+        field_id: FieldId,
+        freeze_values: bool,
+    ) {
+        let is_en = self.locale == Locale::En;
+        let frozen_values = if freeze_values {
+            self.document
+                .iter_records()
+                .filter(|r| r.type_id == type_id)
+                .map(|r| {
+                    let addr = CellAddress::new(r.id, field_id);
+                    let v = self
+                        .view_cache
+                        .eval_cell_locale(&self.document, addr, is_en)
+                        .to_core_value_locale(is_en);
+                    (r.id, v)
+                })
+                .filter(|(_, v)| !v.is_null())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut ops = Vec::new();
+        let override_addrs: Vec<CellAddress> = self
+            .document
+            .cell_overrides
+            .keys()
+            .filter(|a| a.field_id == field_id)
+            .copied()
+            .collect();
+        for addr in override_addrs {
+            ops.push(Operation::Data(DataOp::ClearCellOverride { address: addr }));
+        }
+        ops.push(Operation::Schema(SchemaOp::SetFieldFormula {
+            type_id,
+            field_id,
+            formula: None,
+            preserve_existing_as_overrides: false,
+            frozen_values,
+        }));
+        let lbl = self.t().formulas.op_remove_formula.clone();
+        if ops.len() == 1 {
+            self.apply_op(ops.into_iter().next().unwrap(), &lbl);
+        } else {
+            self.apply_op(Operation::Batch(ops), &lbl);
+        }
+        self.pending_formula_removal = None;
+    }
+
+    pub fn duplicate_column(&mut self, type_id: TypeId, field_id: FieldId) {
+        let Some((src_field, insert_idx)) = self.document.schema.type_def(type_id).and_then(|td| {
+            td.fields
+                .iter()
+                .position(|f| f.id == field_id)
+                .map(|idx| (td.fields[idx].clone(), idx + 1))
+        }) else {
+            return;
+        };
+        let copy_word = &self.t().formulas.copy_suffix;
+        let mut new_name = format!("{} ({})", src_field.name, copy_word);
+        let mut suffix_n = 2usize;
+        while self
+            .document
+            .schema
+            .has_duplicate_field_name(type_id, &new_name, None)
+        {
+            new_name = format!("{} ({} {})", src_field.name, copy_word, suffix_n);
+            suffix_n += 1;
+        }
+
+        let new_field_id = FieldId::new();
+        let new_formula = src_field.formula.as_ref().map(|canon| {
+            remap_formula_field_id(
+                canon,
+                type_id,
+                field_id,
+                new_field_id,
+                &self.document.schema,
+            )
+        });
+        let new_field = FieldDef {
+            id: new_field_id,
+            name: new_name,
+            kind: src_field.kind.clone(),
+            width: src_field.width,
+            format: src_field.format.clone(),
+            list_options: src_field.list_options.clone(),
+            formula: new_formula,
+        };
+        let lbl = self.t().formulas.op_duplicate_col.clone();
+        self.apply_op(
+            Operation::Schema(SchemaOp::DuplicateField {
+                type_id,
+                source_field_id: field_id,
+                new_field,
+                index: insert_idx,
+            }),
+            &lbl,
+        );
+        self.focused_header = Some(FocusedHeaderTarget::Column(type_id, new_field_id));
+        self.view.selection = Some(Selection::Columns(vec![(type_id, new_field_id)]));
+    }
+
+    pub fn jump_to_next_formula_error(&mut self) {
+        let errs = self
+            .view_cache
+            .collect_formula_error_cells(&self.document, 5_000);
+        if errs.is_empty() {
+            return;
+        }
+        let idx = self.last_error_jump_idx % errs.len();
+        self.last_error_jump_idx = self.last_error_jump_idx.wrapping_add(1);
+        let addr = errs[idx];
+        self.active_target = Some(GridTarget::Cell(addr));
+        self.view.selection = Some(Selection::Cell(addr));
+        self.sync_address_bar_from_cell(addr);
+        self.update_quick_summary();
+        let plan = self.layout.viewport(
+            &self.document,
+            &self.view,
+            &self.view_cache,
+            0.0,
+            0.0,
+            self.layout.total_width() + 400.0,
+            (self.layout.total_height() as f32).max(2000.0),
+        );
+        if let Some(cell) = plan.cells.iter().find(|c| c.address == addr) {
+            self.ensure_visible(cell.x, cell.y_top);
+        }
     }
 
     /// R63: agrupa colunas contíguas selecionadas dentro do mesmo bloco.
@@ -3550,5 +4341,234 @@ impl EditorApp {
             }),
             &lbl,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn related_highlight_tracks_ancestors_and_descendants_without_siblings() {
+        let (doc, ids) = build_demo_document();
+        let p501 = doc.root_records[0];
+        let p502 = doc.root_records[1];
+
+        let p501_items = doc.record(p501).unwrap().children(ids.ped_itens);
+        let teclado = p501_items[0];
+        let mouse = p501_items[1];
+        let teclado_lotes = doc.record(teclado).unwrap().children(ids.item_lotes);
+        let l101 = teclado_lotes[0];
+        let l102 = teclado_lotes[1];
+        let mouse_lote = doc.record(mouse).unwrap().children(ids.item_lotes)[0];
+        let pix_pag = doc.record(p501).unwrap().children(ids.ped_pags)[0];
+        let p502_item = doc.record(p502).unwrap().children(ids.ped_itens)[0];
+
+        // Mid-level item selected ("Teclado Mecânico"): self, parent 501, child lots L-101 & L-102.
+        let hl_mid = RelatedHighlight::from_seeds(&doc, [teclado]);
+        assert!(!hl_mid.seeds.is_empty());
+        assert!(hl_mid.contains(&doc, teclado));
+        assert!(hl_mid.contains(&doc, p501));
+        assert!(hl_mid.contains(&doc, l101));
+        assert!(hl_mid.contains(&doc, l102));
+        assert!(!hl_mid.contains(&doc, mouse));
+        assert!(!hl_mid.contains(&doc, mouse_lote));
+        assert!(!hl_mid.contains(&doc, pix_pag));
+        assert!(!hl_mid.contains(&doc, p502));
+        assert!(!hl_mid.contains(&doc, p502_item));
+
+        // Leaf lot selected: self, parent item, grandparent order; excludes sibling lot & sibling item.
+        let hl_leaf = RelatedHighlight::from_seeds(&doc, [l101]);
+        assert!(hl_leaf.contains(&doc, l101));
+        assert!(hl_leaf.contains(&doc, teclado));
+        assert!(hl_leaf.contains(&doc, p501));
+        assert!(!hl_leaf.contains(&doc, l102));
+        assert!(!hl_leaf.contains(&doc, mouse));
+        assert!(!hl_leaf.contains(&doc, pix_pag));
+        assert!(!hl_leaf.contains(&doc, p502));
+
+        // Root order selected: self and all descendants; excludes other orders.
+        let hl_root = RelatedHighlight::from_seeds(&doc, [p501]);
+        assert!(hl_root.contains(&doc, p501));
+        assert!(hl_root.contains(&doc, teclado));
+        assert!(hl_root.contains(&doc, mouse));
+        assert!(hl_root.contains(&doc, l101));
+        assert!(hl_root.contains(&doc, mouse_lote));
+        assert!(hl_root.contains(&doc, pix_pag));
+        assert!(!hl_root.contains(&doc, p502));
+        assert!(!hl_root.contains(&doc, p502_item));
+
+        // Multi-cell selection across records/bands: union of related lineages.
+        let hl_multi = RelatedHighlight::from_seeds(&doc, [l101, p502_item]);
+        assert!(hl_multi.contains(&doc, l101));
+        assert!(hl_multi.contains(&doc, teclado));
+        assert!(hl_multi.contains(&doc, p501));
+        assert!(hl_multi.contains(&doc, p502));
+        assert!(hl_multi.contains(&doc, p502_item));
+        assert!(!hl_multi.contains(&doc, mouse));
+        assert!(!hl_multi.contains(&doc, l102));
+
+        // Empty seeds (cleared selection): highlights nothing.
+        let hl_empty = RelatedHighlight::from_seeds(&doc, std::iter::empty());
+        assert!(hl_empty.seeds.is_empty());
+        assert!(!hl_empty.contains(&doc, p501));
+        assert!(!hl_empty.contains(&doc, teclado));
+        assert!(!hl_empty.contains(&doc, l101));
+    }
+
+    #[test]
+    fn formula_edit_scope_kind_inference_duplicate_freeze_and_undo() {
+        let mut app = EditorApp::new_with_prefs(
+            true,
+            Locale::PtBr,
+            UserPrefs::default(),
+            AppSessionState::default(),
+            None,
+        );
+        let items_tid = app
+            .document
+            .schema
+            .types
+            .iter()
+            .find_map(|(tid, td)| (td.name == "Itens").then_some(*tid))
+            .expect("demo schema has Itens");
+        let qtde_fid = app
+            .document
+            .schema
+            .type_def(items_tid)
+            .unwrap()
+            .fields
+            .iter()
+            .find(|f| f.name == "Qtde")
+            .expect("Qtde field")
+            .id;
+        let first_item_rid = app
+            .document
+            .iter_records()
+            .find(|r| r.type_id == items_tid)
+            .expect("item record")
+            .id;
+
+        // Populated non-calculated column defaults to "Só esta célula" (F20).
+        app.start_formula_edit(
+            FormulaTarget::Cell {
+                address: CellAddress::new(first_item_rid, qtde_fid),
+                type_id: items_tid,
+            },
+            None,
+        );
+        assert!(!app.formula_edit.as_ref().unwrap().apply_whole_column);
+        app.cancel_formula_edit();
+
+        // Add empty Text column and start formula edit on cell -> defaults to whole column (F20).
+        let calc_field = FieldDef::scalar("SubtotalCalc", ScalarKind::Text);
+        let calc_fid = calc_field.id;
+        let idx = app
+            .document
+            .schema
+            .type_def(items_tid)
+            .unwrap()
+            .fields
+            .len();
+        app.apply_op(
+            Operation::Schema(SchemaOp::AddField {
+                type_id: items_tid,
+                field: calc_field,
+                index: idx,
+            }),
+            "Add test calc column",
+        );
+
+        app.start_formula_edit(
+            FormulaTarget::Cell {
+                address: CellAddress::new(first_item_rid, calc_fid),
+                type_id: items_tid,
+            },
+            None,
+        );
+        assert!(app.formula_edit.as_ref().unwrap().apply_whole_column);
+        if let Some(s) = app.formula_edit.as_mut() {
+            s.buffer = "=[Qtde] * [Unitário]".to_string();
+        }
+        assert!(app.commit_formula_edit());
+
+        let updated_field = app.document.schema.find_field(calc_fid).unwrap().1;
+        assert!(updated_field.is_calculated());
+        assert_eq!(updated_field.scalar_kind(), Some(ScalarKind::Number));
+        assert!(matches!(
+            updated_field.format.number_format,
+            Some(NumberFormat::Currency { .. })
+        ));
+
+        let computed = app
+            .view_cache
+            .eval_cell_as_value(&app.document, CellAddress::new(first_item_rid, calc_fid));
+        assert!(matches!(computed, Value::Number(_)));
+
+        // Duplicate calculated column keeps formula.
+        app.duplicate_column(items_tid, calc_fid);
+        let dup_fid = match app.focused_header {
+            Some(FocusedHeaderTarget::Column(_, fid)) => fid,
+            other => panic!("expected focused duplicated column, got {other:?}"),
+        };
+        assert!(app
+            .document
+            .schema
+            .find_field(dup_fid)
+            .unwrap()
+            .1
+            .is_calculated());
+
+        // Freeze calculated values on original column, then undo back to calculated.
+        app.remove_column_formula(items_tid, calc_fid, true);
+        assert!(!app
+            .document
+            .schema
+            .find_field(calc_fid)
+            .unwrap()
+            .1
+            .is_calculated());
+        assert_eq!(
+            app.document
+                .cell_value(CellAddress::new(first_item_rid, calc_fid)),
+            &computed
+        );
+
+        app.undo();
+        assert!(app
+            .document
+            .schema
+            .find_field(calc_fid)
+            .unwrap()
+            .1
+            .is_calculated());
+    }
+
+    #[test]
+    fn cli_native_decorations_override_does_not_overwrite_saved_pref() {
+        let mut prefs = UserPrefs::default();
+        assert!(!prefs.native_decorations);
+        prefs.quick_text_color = ColorRgba::new(11, 22, 33, 255);
+        prefs.quick_fill_color = ColorRgba::new(200, 210, 220, 255);
+        prefs.quick_date_format = Some(DateFormat::Iso);
+
+        let mut app = EditorApp::new_with_prefs(
+            false,
+            Locale::PtBr,
+            prefs,
+            AppSessionState::default(),
+            Some(true),
+        );
+        assert!(app.native_decorations);
+        assert!(app.native_decorations_cli_override);
+        assert_eq!(app.last_text_color, ColorRgba::new(11, 22, 33, 255));
+        assert_eq!(app.last_fill_color, ColorRgba::new(200, 210, 220, 255));
+        assert_eq!(app.last_date_format, DateFormat::Iso);
+
+        // Changing unrelated setting preserves saved prefs.native_decorations == false.
+        app.ui_zoom = 1.1;
+        app.prefs.set_theme_mode(ThemeMode::Dark);
+        app.save_prefs();
+        assert!(!app.prefs.native_decorations);
     }
 }

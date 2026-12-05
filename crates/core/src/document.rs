@@ -21,7 +21,7 @@ use crate::format_model::Format;
 use crate::ids::{CellAddress, FieldId, RecordId, TypeId};
 use crate::record::{Record, RecordSubtree};
 use crate::schema::Schema;
-use crate::value::Value;
+use crate::value::{CellOverride, Value};
 use slotmap::{new_key_type, SlotMap};
 use std::collections::HashMap;
 
@@ -40,6 +40,7 @@ pub struct Document {
     id_index: HashMap<RecordId, RecordKey>,
     pub root_records: Vec<RecordId>,
     pub cell_formats: HashMap<CellAddress, Format>,
+    pub cell_overrides: HashMap<CellAddress, CellOverride>,
 }
 
 impl Document {
@@ -60,6 +61,7 @@ impl Document {
             id_index: HashMap::new(),
             root_records: Vec::new(),
             cell_formats: HashMap::new(),
+            cell_overrides: HashMap::new(),
         }
     }
 
@@ -72,6 +74,7 @@ impl Document {
             id_index: HashMap::new(),
             root_records: Vec::new(),
             cell_formats: HashMap::new(),
+            cell_overrides: HashMap::new(),
         }
     }
 
@@ -213,7 +216,19 @@ impl Document {
         }
         self.cell_formats
             .retain(|addr, _| addr.record_id != snap.id);
+        self.cell_overrides
+            .retain(|addr, _| addr.record_id != snap.id);
         self.remove_raw_record(snap.id);
+    }
+
+    /// Indica se o campo possui algum valor preenchido ou exceção registrada.
+    #[must_use]
+    pub fn column_has_any_data(&self, field_id: FieldId) -> bool {
+        self.cell_overrides.keys().any(|a| a.field_id == field_id)
+            || self
+                .records
+                .values()
+                .any(|r| !r.get_scalar(field_id).is_null())
     }
 
     /// Retorna o valor escalar efetivo de uma célula.

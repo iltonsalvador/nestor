@@ -25,7 +25,7 @@ use crate::record::RecordSubtree;
 use crate::schema::{
     ColumnGroup, CustomFormatDef, FieldDef, FieldKind, ListOption, SchemaError, TypeDef,
 };
-use crate::value::Value;
+use crate::value::{CellOverride, Value};
 use std::collections::HashMap;
 use thiserror::Error;
 
@@ -54,6 +54,10 @@ enum InverseAction {
         address: CellAddress,
         old_value: Value,
     },
+    RestoreCellOverride {
+        address: CellAddress,
+        old_override: Option<CellOverride>,
+    },
     DeleteInsertedRecord {
         record_id: RecordId,
     },
@@ -62,6 +66,7 @@ enum InverseAction {
         index: usize,
         subtree: RecordSubtree,
         saved_cell_formats: Vec<(CellAddress, Format)>,
+        saved_cell_overrides: Vec<(CellAddress, CellOverride)>,
     },
     RestoreMovedRecord {
         record_id: RecordId,
@@ -83,6 +88,7 @@ enum InverseAction {
         index: usize,
         scalar_values: Vec<(RecordId, Value)>,
         cell_formats: Vec<(CellAddress, Format)>,
+        cell_overrides: Vec<(CellAddress, CellOverride)>,
         child_subtrees: Vec<(RecordId, Vec<RecordSubtree>)>,
         removed_types: Vec<TypeDef>,
         old_groups: Vec<ColumnGroup>,
@@ -102,6 +108,13 @@ enum InverseAction {
         type_id: TypeId,
         old_order: Vec<FieldId>,
     },
+    RestoreFieldFormula {
+        type_id: TypeId,
+        field_id: FieldId,
+        old_formula: Option<String>,
+        old_scalar_values: Vec<(RecordId, Value)>,
+        old_overrides: Vec<(CellAddress, CellOverride)>,
+    },
     RemoveAddedRecordType {
         parent_type_id: TypeId,
         collection_field_id: FieldId,
@@ -118,6 +131,7 @@ enum InverseAction {
         removed_types: Vec<TypeDef>,
         child_subtrees: Vec<(RecordId, Vec<RecordSubtree>)>,
         cell_formats: Vec<(CellAddress, Format)>,
+        cell_overrides: Vec<(CellAddress, CellOverride)>,
         old_groups: Vec<ColumnGroup>,
     },
     RestoreColumnGroups {
@@ -331,6 +345,7 @@ fn apply_data_forward(
         }
         DataOp::DeleteRecord { record_id } => {
             let formats = collect_subtree_formats(doc, *record_id);
+            let overrides = collect_subtree_overrides(doc, *record_id);
             let (parent, index, subtree) = doc
                 .remove_subtree(*record_id)
                 .ok_or(OperationError::RecordNotFound(*record_id))?;
@@ -340,6 +355,7 @@ fn apply_data_forward(
                     index,
                     subtree,
                     saved_cell_formats: formats,
+                    saved_cell_overrides: overrides,
                 },
                 ChangeInvalidation {
                     full_rebuild: parent.is_none(),
@@ -360,6 +376,7 @@ fn apply_data_forward(
                 return Err(OperationError::RecordNotFound(*parent_id));
             }
             let formats = collect_subtree_formats(doc, *record_id);
+            let overrides = collect_subtree_overrides(doc, *record_id);
             let (parent, index, subtree) = doc
                 .remove_subtree(*record_id)
                 .ok_or(OperationError::RecordNotFound(*record_id))?;
@@ -369,6 +386,7 @@ fn apply_data_forward(
                     index,
                     subtree,
                     saved_cell_formats: formats,
+                    saved_cell_overrides: overrides,
                 },
                 ChangeInvalidation {
                     touched_records: vec![*parent_id],
@@ -461,6 +479,43 @@ fn apply_data_forward(
                 },
             ))
         }
+        DataOp::SetCellOverride {
+            address,
+            override_val,
+        } => {
+            if doc.record(address.record_id).is_none() {
+                return Err(OperationError::RecordNotFound(address.record_id));
+            }
+            let old_override = doc.cell_overrides.insert(*address, override_val.clone());
+            Ok((
+                InverseAction::RestoreCellOverride {
+                    address: *address,
+                    old_override,
+                },
+                ChangeInvalidation {
+                    touched_records: vec![address.record_id],
+                    touched_fields: vec![address.field_id],
+                    ..Default::default()
+                },
+            ))
+        }
+        DataOp::ClearCellOverride { address } => {
+            if doc.record(address.record_id).is_none() {
+                return Err(OperationError::RecordNotFound(address.record_id));
+            }
+            let old_override = doc.cell_overrides.remove(address);
+            Ok((
+                InverseAction::RestoreCellOverride {
+                    address: *address,
+                    old_override,
+                },
+                ChangeInvalidation {
+                    touched_records: vec![address.record_id],
+                    touched_fields: vec![address.field_id],
+                    ..Default::default()
+                },
+            ))
+        }
     }
 }
 
@@ -524,6 +579,7 @@ fn apply_schema_forward(
 
             let mut scalar_values = Vec::new();
             let mut cell_formats = Vec::new();
+            let mut cell_overrides = Vec::new();
             let mut child_subtrees = Vec::new();
             let mut removed_types = Vec::new();
 
@@ -538,6 +594,9 @@ fn apply_schema_forward(
                         let addr = CellAddress::new(rid, *field_id);
                         if let Some(fmt) = doc.cell_formats.remove(&addr) {
                             cell_formats.push((addr, fmt));
+                        }
+                        if let Some(ovr) = doc.cell_overrides.remove(&addr) {
+                            cell_overrides.push((addr, ovr));
                         }
                         if let Some(rec) = doc.record_mut(rid) {
                             if let Some(val) = rec.scalar_values.remove(field_id) {
@@ -561,6 +620,7 @@ fn apply_schema_forward(
                         let mut subs = Vec::new();
                         for cid in child_ids {
                             cell_formats.extend(collect_subtree_formats(doc, cid));
+                            cell_overrides.extend(collect_subtree_overrides(doc, cid));
                             if let Some((_, _, sub)) = doc.remove_subtree(cid) {
                                 subs.push(sub);
                             }
@@ -596,6 +656,7 @@ fn apply_schema_forward(
                     index,
                     scalar_values,
                     cell_formats,
+                    cell_overrides,
                     child_subtrees,
                     removed_types,
                     old_groups,
@@ -722,6 +783,180 @@ fn apply_schema_forward(
                 ChangeInvalidation::full(),
             ))
         }
+        SchemaOp::DuplicateField {
+            type_id,
+            source_field_id,
+            new_field,
+            index,
+        } => {
+            if new_field.name.trim().is_empty() {
+                return Err(OperationError::Schema(SchemaError::EmptyName));
+            }
+            if !new_field.is_scalar() {
+                return Err(OperationError::Schema(SchemaError::IncompatibleFieldKind));
+            }
+            if doc
+                .schema
+                .has_duplicate_field_name(*type_id, &new_field.name, None)
+            {
+                return Err(OperationError::Schema(SchemaError::DuplicateFieldName(
+                    new_field.name.trim().to_string(),
+                )));
+            }
+            let td = doc
+                .schema
+                .type_def(*type_id)
+                .ok_or(OperationError::Schema(SchemaError::TypeNotFound(*type_id)))?;
+            let src = td.field(*source_field_id).ok_or(OperationError::Schema(
+                SchemaError::FieldNotFound(*source_field_id, *type_id),
+            ))?;
+            if !src.is_scalar() {
+                return Err(OperationError::Schema(SchemaError::IncompatibleFieldKind));
+            }
+            let src_is_calc = src.is_calculated();
+            let new_fid = new_field.id;
+            let old_groups = doc.schema.column_groups.clone();
+            if let Some(td_mut) = doc.schema.type_def_mut(*type_id) {
+                let pos = (*index).min(td_mut.fields.len());
+                td_mut.fields.insert(pos, new_field.clone());
+            }
+            doc.schema.sync_groups_on_field_insert(*type_id, new_fid);
+
+            let rec_ids: Vec<RecordId> = doc
+                .iter_records()
+                .filter(|r| r.type_id == *type_id)
+                .map(|r| r.id)
+                .collect();
+            for rid in rec_ids {
+                let src_addr = CellAddress::new(rid, *source_field_id);
+                let dst_addr = CellAddress::new(rid, new_fid);
+                if let Some(fmt) = doc.cell_formats.get(&src_addr).cloned() {
+                    doc.cell_formats.insert(dst_addr, fmt);
+                }
+                if let Some(ovr) = doc.cell_overrides.get(&src_addr).cloned() {
+                    doc.cell_overrides.insert(dst_addr, ovr);
+                }
+                if !src_is_calc {
+                    if let Some(val) = doc
+                        .record(rid)
+                        .map(|r| r.get_scalar(*source_field_id).clone())
+                        .filter(|v| !v.is_null())
+                    {
+                        if let Some(rec) = doc.record_mut(rid) {
+                            rec.set_scalar(new_fid, val);
+                        }
+                    }
+                }
+            }
+            Ok((
+                InverseAction::RemoveAddedField {
+                    type_id: *type_id,
+                    field_id: new_fid,
+                    old_groups,
+                },
+                ChangeInvalidation::full(),
+            ))
+        }
+        SchemaOp::SetFieldFormula {
+            type_id,
+            field_id,
+            formula,
+            preserve_existing_as_overrides,
+            frozen_values,
+        } => {
+            let td = doc
+                .schema
+                .type_def(*type_id)
+                .ok_or(OperationError::Schema(SchemaError::TypeNotFound(*type_id)))?;
+            let f =
+                td.field(*field_id)
+                    .ok_or(OperationError::Schema(SchemaError::FieldNotFound(
+                        *field_id, *type_id,
+                    )))?;
+            if !f.is_scalar() {
+                return Err(OperationError::Schema(SchemaError::IncompatibleFieldKind));
+            }
+            let old_formula = f.formula.clone();
+
+            let mut old_scalar_values = Vec::new();
+            let mut old_overrides = Vec::new();
+            let rec_ids: Vec<RecordId> = doc
+                .iter_records()
+                .filter(|r| r.type_id == *type_id)
+                .map(|r| r.id)
+                .collect();
+
+            for &rid in &rec_ids {
+                let addr = CellAddress::new(rid, *field_id);
+                if let Some(ovr) = doc.cell_overrides.get(&addr) {
+                    old_overrides.push((addr, ovr.clone()));
+                }
+                if let Some(rec) = doc.record(rid) {
+                    let val = rec.get_scalar(*field_id);
+                    if !val.is_null() {
+                        old_scalar_values.push((rid, val.clone()));
+                    }
+                }
+            }
+
+            if let Some(new_formula) = formula {
+                if old_formula.is_none() {
+                    for &rid in &rec_ids {
+                        let removed = doc
+                            .record_mut(rid)
+                            .and_then(|rec| rec.scalar_values.remove(field_id));
+                        if *preserve_existing_as_overrides {
+                            if let Some(val) = removed.filter(|v| !v.is_null()) {
+                                doc.cell_overrides.insert(
+                                    CellAddress::new(rid, *field_id),
+                                    CellOverride::Literal(val),
+                                );
+                            }
+                        }
+                    }
+                }
+                if let Some(f_mut) = doc
+                    .schema
+                    .type_def_mut(*type_id)
+                    .and_then(|t| t.field_mut(*field_id))
+                {
+                    f_mut.formula = Some(new_formula.clone());
+                }
+            } else {
+                doc.cell_overrides
+                    .retain(|addr, _| addr.field_id != *field_id);
+                for &rid in &rec_ids {
+                    if let Some(rec) = doc.record_mut(rid) {
+                        rec.scalar_values.remove(field_id);
+                    }
+                }
+                for (rid, val) in frozen_values {
+                    if !val.is_null() {
+                        if let Some(rec) = doc.record_mut(*rid) {
+                            rec.set_scalar(*field_id, val.clone());
+                        }
+                    }
+                }
+                if let Some(f_mut) = doc
+                    .schema
+                    .type_def_mut(*type_id)
+                    .and_then(|t| t.field_mut(*field_id))
+                {
+                    f_mut.formula = None;
+                }
+            }
+
+            Ok((
+                InverseAction::RestoreFieldFormula {
+                    type_id: *type_id,
+                    field_id: *field_id,
+                    old_formula,
+                    old_scalar_values,
+                    old_overrides,
+                },
+                ChangeInvalidation::full(),
+            ))
+        }
         SchemaOp::AddRecordType {
             parent_type_id,
             collection_field,
@@ -801,6 +1036,7 @@ fn apply_schema_forward(
 
             let mut child_subtrees = Vec::new();
             let mut cell_formats = Vec::new();
+            let mut cell_overrides = Vec::new();
             let parent_ids: Vec<RecordId> = doc
                 .iter_records()
                 .filter(|r| r.type_id == parent_tid)
@@ -815,6 +1051,7 @@ fn apply_schema_forward(
                 let mut subs = Vec::new();
                 for cid in cids {
                     cell_formats.extend(collect_subtree_formats(doc, cid));
+                    cell_overrides.extend(collect_subtree_overrides(doc, cid));
                     if let Some((_, _, sub)) = doc.remove_subtree(cid) {
                         subs.push(sub);
                     }
@@ -847,6 +1084,7 @@ fn apply_schema_forward(
                     removed_types,
                     child_subtrees,
                     cell_formats,
+                    cell_overrides,
                     old_groups,
                 },
                 ChangeInvalidation::full(),
@@ -1022,6 +1260,24 @@ fn apply_inverse(
                 ..Default::default()
             })
         }
+        InverseAction::RestoreCellOverride {
+            address,
+            old_override,
+        } => {
+            match old_override {
+                Some(ovr) => {
+                    doc.cell_overrides.insert(*address, ovr.clone());
+                }
+                None => {
+                    doc.cell_overrides.remove(address);
+                }
+            }
+            Ok(ChangeInvalidation {
+                touched_records: vec![address.record_id],
+                touched_fields: vec![address.field_id],
+                ..Default::default()
+            })
+        }
         InverseAction::DeleteInsertedRecord { record_id } => {
             let parent = doc.record(*record_id).and_then(|r| r.parent);
             doc.remove_subtree(*record_id);
@@ -1037,10 +1293,14 @@ fn apply_inverse(
             index,
             subtree,
             saved_cell_formats,
+            saved_cell_overrides,
         } => {
             doc.insert_subtree_at(*parent, *index, subtree.clone());
             for (addr, fmt) in saved_cell_formats {
                 doc.cell_formats.insert(*addr, fmt.clone());
+            }
+            for (addr, ovr) in saved_cell_overrides {
+                doc.cell_overrides.insert(*addr, ovr.clone());
             }
             Ok(ChangeInvalidation {
                 full_rebuild: parent.is_none(),
@@ -1084,6 +1344,15 @@ fn apply_inverse(
                 td.fields.retain(|f| f.id != *field_id);
             }
             doc.schema.column_groups = old_groups.clone();
+            doc.cell_formats
+                .retain(|addr, _| addr.field_id != *field_id);
+            doc.cell_overrides
+                .retain(|addr, _| addr.field_id != *field_id);
+            for rec in doc.iter_records_mut() {
+                if rec.type_id == *type_id {
+                    rec.scalar_values.remove(field_id);
+                }
+            }
             Ok(ChangeInvalidation::full())
         }
         InverseAction::RestoreRemovedField {
@@ -1092,6 +1361,7 @@ fn apply_inverse(
             index,
             scalar_values,
             cell_formats,
+            cell_overrides,
             child_subtrees,
             removed_types,
             old_groups,
@@ -1116,6 +1386,9 @@ fn apply_inverse(
             }
             for (addr, fmt) in cell_formats {
                 doc.cell_formats.insert(*addr, fmt.clone());
+            }
+            for (addr, ovr) in cell_overrides {
+                doc.cell_overrides.insert(*addr, ovr.clone());
             }
             Ok(ChangeInvalidation::full())
         }
@@ -1170,6 +1443,37 @@ fn apply_inverse(
             }
             Ok(ChangeInvalidation::full())
         }
+        InverseAction::RestoreFieldFormula {
+            type_id,
+            field_id,
+            old_formula,
+            old_scalar_values,
+            old_overrides,
+        } => {
+            if let Some(f) = doc
+                .schema
+                .type_def_mut(*type_id)
+                .and_then(|td| td.field_mut(*field_id))
+            {
+                f.formula = old_formula.clone();
+            }
+            doc.cell_overrides
+                .retain(|addr, _| addr.field_id != *field_id);
+            for (addr, ovr) in old_overrides {
+                doc.cell_overrides.insert(*addr, ovr.clone());
+            }
+            for rec in doc.iter_records_mut() {
+                if rec.type_id == *type_id {
+                    rec.scalar_values.remove(field_id);
+                }
+            }
+            for (rid, val) in old_scalar_values {
+                if let Some(rec) = doc.record_mut(*rid) {
+                    rec.set_scalar(*field_id, val.clone());
+                }
+            }
+            Ok(ChangeInvalidation::full())
+        }
         InverseAction::RemoveAddedRecordType {
             parent_type_id,
             collection_field_id,
@@ -1203,6 +1507,7 @@ fn apply_inverse(
             removed_types,
             child_subtrees,
             cell_formats,
+            cell_overrides,
             old_groups,
         } => {
             for t in removed_types {
@@ -1220,6 +1525,9 @@ fn apply_inverse(
             }
             for (addr, fmt) in cell_formats {
                 doc.cell_formats.insert(*addr, fmt.clone());
+            }
+            for (addr, ovr) in cell_overrides {
+                doc.cell_overrides.insert(*addr, ovr.clone());
             }
             Ok(ChangeInvalidation::full())
         }
@@ -1293,6 +1601,27 @@ fn collect_subtree_formats(doc: &Document, record_id: RecordId) -> Vec<(CellAddr
         for (addr, fmt) in &doc.cell_formats {
             if addr.record_id == rid {
                 out.push((*addr, fmt.clone()));
+            }
+        }
+        if let Some(rec) = doc.record(rid) {
+            for children in rec.child_lists.values() {
+                stack.extend(children.iter().copied());
+            }
+        }
+    }
+    out
+}
+
+fn collect_subtree_overrides(
+    doc: &Document,
+    record_id: RecordId,
+) -> Vec<(CellAddress, CellOverride)> {
+    let mut out = Vec::new();
+    let mut stack = vec![record_id];
+    while let Some(rid) = stack.pop() {
+        for (addr, ovr) in &doc.cell_overrides {
+            if addr.record_id == rid {
+                out.push((*addr, ovr.clone()));
             }
         }
         if let Some(rec) = doc.record(rid) {

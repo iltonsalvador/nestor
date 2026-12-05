@@ -101,20 +101,14 @@ where
         }
         AggKind::Sum => {
             let mut sum = Decimal::ZERO;
-            let mut any = false;
             for v in values {
                 if let Some(d) = v.as_number() {
                     if let Ok(next) = sum.checked_add(d) {
                         sum = next;
-                        any = true;
                     }
                 }
             }
-            if any {
-                Value::Number(sum)
-            } else {
-                Value::Null
-            }
+            Value::Number(sum)
         }
         AggKind::Avg => {
             let mut sum = Decimal::ZERO;
@@ -130,7 +124,7 @@ where
             if count == 0 {
                 Value::Null
             } else {
-                match sum.div_rounded(Decimal::from_i64(count), 4) {
+                match sum.div_rounded(Decimal::from_i64(count), 12) {
                     Ok(avg) => Value::Number(avg),
                     Err(_) => Value::Null,
                 }

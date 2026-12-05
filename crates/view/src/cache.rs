@@ -19,9 +19,10 @@
 
 use crate::aggregate::{compute_aggregations, AggResult};
 use crate::filter::distinct_key;
-use crate::sort::sort_record_ids;
+use crate::sort::sort_record_ids_with;
 use crate::ViewState;
-use nestor_core::{ChangeInvalidation, Document, FieldId, RecordId, TypeId, Value};
+use nestor_core::{CellAddress, ChangeInvalidation, Document, FieldId, RecordId, TypeId, Value};
+use nestor_formulas::{EvalCache, EvalValue, FormulaError, VisibilityScope};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, Default)]
@@ -34,6 +35,48 @@ pub struct ViewCache {
     pub grand_totals: HashMap<FieldId, Vec<AggResult>>,
     /// Tipos cuja subárvore possui algum filtro ou ordenação ativa.
     active_filter_types: HashSet<TypeId>,
+    /// Cache incremental de avaliação de fórmulas e índice hash O(1).
+    pub eval_cache: EvalCache,
+}
+
+impl VisibilityScope for ViewCache {
+    fn visible_roots<'a>(&'a self, _doc: &'a Document) -> &'a [RecordId] {
+        &self.visible_roots
+    }
+
+    fn visible_children<'a>(
+        &'a self,
+        doc: &'a Document,
+        parent_id: RecordId,
+        collection_field: FieldId,
+    ) -> &'a [RecordId] {
+        self.children_for(doc, parent_id, collection_field)
+    }
+}
+
+struct ViewVisibilityRef<'a> {
+    visible_roots: &'a [RecordId],
+    visible_children: &'a HashMap<(RecordId, FieldId), Vec<RecordId>>,
+}
+
+impl VisibilityScope for ViewVisibilityRef<'_> {
+    fn visible_roots<'a>(&'a self, _doc: &'a Document) -> &'a [RecordId] {
+        self.visible_roots
+    }
+
+    fn visible_children<'a>(
+        &'a self,
+        doc: &'a Document,
+        parent_id: RecordId,
+        collection_field: FieldId,
+    ) -> &'a [RecordId] {
+        if let Some(list) = self.visible_children.get(&(parent_id, collection_field)) {
+            return list.as_slice();
+        }
+        doc.record(parent_id)
+            .map(|r| r.children(collection_field))
+            .unwrap_or(&[])
+    }
 }
 
 impl ViewCache {
@@ -44,6 +87,115 @@ impl ViewCache {
         cache
     }
 
+    #[must_use]
+    pub fn eval_cell(&self, doc: &Document, addr: CellAddress) -> EvalValue {
+        self.eval_cache.eval_cell(doc, self, addr, false)
+    }
+
+    #[must_use]
+    pub fn eval_cell_locale(&self, doc: &Document, addr: CellAddress, is_en: bool) -> EvalValue {
+        self.eval_cache.eval_cell(doc, self, addr, is_en)
+    }
+
+    #[must_use]
+    pub fn eval_cell_as_value(&self, doc: &Document, addr: CellAddress) -> Value {
+        self.eval_cache
+            .eval_cell(doc, self, addr, false)
+            .to_core_value()
+    }
+
+    #[must_use]
+    pub fn formula_error(&self, doc: &Document, addr: CellAddress) -> Option<FormulaError> {
+        self.eval_cell(doc, addr).as_error()
+    }
+
+    /// Coleta células com erro de fórmula dentro do orçamento de registros (F34).
+    #[must_use]
+    pub fn collect_formula_error_cells(
+        &self,
+        doc: &Document,
+        max_records_to_scan: usize,
+    ) -> Vec<CellAddress> {
+        let mut calc_fields: HashMap<TypeId, Vec<FieldId>> = HashMap::new();
+        for (tid, td) in &doc.schema.types {
+            let fids: Vec<FieldId> = td
+                .scalar_fields()
+                .filter(|f| f.is_calculated())
+                .map(|f| f.id)
+                .collect();
+            if !fids.is_empty() {
+                calc_fields.insert(*tid, fids);
+            }
+        }
+        if calc_fields.is_empty() && doc.cell_overrides.is_empty() {
+            return Vec::new();
+        }
+
+        let mut errors = Vec::new();
+        let mut seen = HashSet::new();
+        for &addr in doc.cell_overrides.keys() {
+            if seen.insert(addr) && self.eval_cell(doc, addr).is_error() {
+                errors.push(addr);
+            }
+        }
+        if !calc_fields.is_empty() {
+            let mut scanned = 0usize;
+            for &root_id in &self.visible_roots {
+                if scanned >= max_records_to_scan {
+                    break;
+                }
+                self.scan_errors_in_subtree(
+                    doc,
+                    root_id,
+                    &calc_fields,
+                    &mut scanned,
+                    max_records_to_scan,
+                    &mut seen,
+                    &mut errors,
+                );
+            }
+        }
+        errors
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_errors_in_subtree(
+        &self,
+        doc: &Document,
+        rid: RecordId,
+        calc_fields: &HashMap<TypeId, Vec<FieldId>>,
+        scanned: &mut usize,
+        limit: usize,
+        seen: &mut HashSet<CellAddress>,
+        out: &mut Vec<CellAddress>,
+    ) {
+        if *scanned >= limit {
+            return;
+        }
+        let Some(rec) = doc.record(rid) else {
+            return;
+        };
+        *scanned += 1;
+        if let Some(fids) = calc_fields.get(&rec.type_id) {
+            for &fid in fids {
+                let addr = CellAddress::new(rid, fid);
+                if seen.insert(addr) && self.eval_cell(doc, addr).is_error() {
+                    out.push(addr);
+                }
+            }
+        }
+        if let Some(td) = doc.schema.type_def(rec.type_id) {
+            for lf in td.list_fields() {
+                for &cid in self.children_for(doc, rid, lf.id) {
+                    if *scanned >= limit {
+                        return;
+                    }
+                    self.scan_errors_in_subtree(doc, cid, calc_fields, scanned, limit, seen, out);
+                }
+            }
+        }
+    }
+
     /// Reconstrução completa (chamada ao abrir documento ou alterar schema/filtros/ordenação).
     pub fn rebuild(&mut self, doc: &Document, view: &ViewState) {
         self.visible_roots.clear();
@@ -51,6 +203,7 @@ impl ViewCache {
         self.hidden_counts.clear();
         self.subtotals.clear();
         self.grand_totals.clear();
+        self.eval_cache.rebuild_schema(doc);
         self.active_filter_types = compute_types_with_filters(doc, view);
 
         let any_root_filter = self.active_filter_types.contains(&doc.schema.root_type);
@@ -72,7 +225,22 @@ impl ViewCache {
                 }
             }
             if let Some(sort) = root_sort {
-                sort_record_ids(doc, &mut self.visible_roots, sort);
+                let mut tmp = self.visible_roots.clone();
+                {
+                    let scope = ViewVisibilityRef {
+                        visible_roots: &self.visible_roots,
+                        visible_children: &self.visible_children,
+                    };
+                    sort_record_ids_with(&mut tmp, sort.direction, |rid| {
+                        self.eval_cache.eval_cell(
+                            doc,
+                            &scope,
+                            CellAddress::new(rid, sort.field_id),
+                            false,
+                        )
+                    });
+                }
+                self.visible_roots = tmp;
             }
         }
 
@@ -100,9 +268,17 @@ impl ViewCache {
             return;
         }
 
+        let calc_affected = self.eval_cache.invalidate_on_change(doc, inv);
+        let mut all_touched_fields = inv.touched_fields.clone();
+        for fid in calc_affected {
+            if !all_touched_fields.contains(&fid) {
+                all_touched_fields.push(fid);
+            }
+        }
+
         // Se nenhum filtro, ordenação ou agregação depende dos campos/coleções tocados,
         // e todas as coleções tocadas não têm filtro/ordenação ativa, não há trabalho extra.
-        let needs_filter_or_sort = inv.touched_fields.iter().any(|fid| {
+        let needs_filter_or_sort = all_touched_fields.iter().any(|fid| {
             view.filters.get(fid).is_some_and(|f| !f.is_noop())
                 || view.sorts.values().any(|s| s.field_id == *fid)
         }) || !inv.touched_collections.is_empty();
@@ -141,15 +317,29 @@ impl ViewCache {
                 }
             }
             if let Some(sort) = view.sorts.get(&doc.schema.root_type).copied() {
-                if inv.touched_fields.contains(&sort.field_id) {
-                    sort_record_ids(doc, &mut self.visible_roots, sort);
+                if all_touched_fields.contains(&sort.field_id) {
+                    let mut tmp = self.visible_roots.clone();
+                    {
+                        let scope = ViewVisibilityRef {
+                            visible_roots: &self.visible_roots,
+                            visible_children: &self.visible_children,
+                        };
+                        sort_record_ids_with(&mut tmp, sort.direction, |rid| {
+                            self.eval_cache.eval_cell(
+                                doc,
+                                &scope,
+                                CellAddress::new(rid, sort.field_id),
+                                false,
+                            )
+                        });
+                    }
+                    self.visible_roots = tmp;
                 }
             }
         }
 
         if !view.aggregations.is_empty() {
-            let agg_touched = inv
-                .touched_fields
+            let agg_touched = all_touched_fields
                 .iter()
                 .any(|fid| view.aggregations.get(fid).is_some_and(|v| !v.is_empty()))
                 || !inv.touched_collections.is_empty()
@@ -200,15 +390,18 @@ impl ViewCache {
             return false;
         };
 
-        // 1. Filtros nos campos escalares do próprio registro.
+        // 1a. Filtros nos campos escalares do próprio registro que não dependem de `_VISÍVEIS`.
+        let dag = self.eval_cache.dag();
+        let vis_cols: HashSet<FieldId> = dag.visible_scope_columns().into_iter().collect();
         for f in td.scalar_fields() {
-            if Some(f.id) == skip_field {
+            if Some(f.id) == skip_field || vis_cols.contains(&f.id) {
                 continue;
             }
             if let Some(cf) = view.filters.get(&f.id) {
                 if !cf.is_noop() {
                     if let Some(sk) = f.scalar_kind() {
-                        if !cf.matches_value(rec.get_scalar(f.id), sk) {
+                        let val = self.eval_cell_as_value(doc, CellAddress::new(record_id, f.id));
+                        if !cf.matches_value(&val, sk) {
                             return false;
                         }
                     }
@@ -264,11 +457,42 @@ impl ViewCache {
             }
 
             if let Some(sort) = view.sorts.get(&child_tid).copied() {
-                sort_record_ids(doc, &mut visible_list, sort);
+                let scope = ViewVisibilityRef {
+                    visible_roots: &self.visible_roots,
+                    visible_children: &self.visible_children,
+                };
+                sort_record_ids_with(&mut visible_list, sort.direction, |rid| {
+                    self.eval_cache.eval_cell(
+                        doc,
+                        &scope,
+                        CellAddress::new(rid, sort.field_id),
+                        false,
+                    )
+                });
             }
 
             self.visible_children
                 .insert((record_id, f.id), visible_list);
+        }
+
+        // 1b. Filtros em colunas calculadas que dependem de `_VISÍVEIS`.
+        if !vis_cols.is_empty() {
+            for f in td.scalar_fields() {
+                if Some(f.id) == skip_field || !vis_cols.contains(&f.id) {
+                    continue;
+                }
+                if let Some(cf) = view.filters.get(&f.id) {
+                    if !cf.is_noop() {
+                        if let Some(sk) = f.scalar_kind() {
+                            let val =
+                                self.eval_cell_as_value(doc, CellAddress::new(record_id, f.id));
+                            if !cf.matches_value(&val, sk) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         true
@@ -355,6 +579,7 @@ impl ViewCache {
 
         let mut temp_cache = ViewCache {
             active_filter_types: compute_types_with_filters_except(doc, view, target_field_id),
+            eval_cache: self.eval_cache.clone(),
             ..Default::default()
         };
 
@@ -438,7 +663,7 @@ impl ViewCache {
             if view.include_filtered_in_totals {
                 for rec in doc.iter_records() {
                     if rec.type_id == owner_tid {
-                        vals.push(rec.get_scalar(fid).clone());
+                        vals.push(self.eval_cell_as_value(doc, CellAddress::new(rec.id, fid)));
                     }
                 }
             } else {
@@ -466,7 +691,7 @@ impl ViewCache {
             return;
         };
         if rec.type_id == target_type_id {
-            out.push(rec.get_scalar(target_field_id).clone());
+            out.push(self.eval_cell_as_value(doc, CellAddress::new(record_id, target_field_id)));
             return;
         }
         let Some(td) = doc.schema.type_def(rec.type_id) else {
@@ -511,11 +736,11 @@ fn collect_field_values_in_subtree(
         return;
     };
     if rec.type_id == target_type_id {
-        let val = rec.get_scalar(target_field_id);
+        let val = cache.eval_cell_as_value(doc, CellAddress::new(record_id, target_field_id));
         if val.is_null() {
             *empty_count += 1;
         } else {
-            *counts.entry(distinct_key(val)).or_insert(0) += 1;
+            *counts.entry(distinct_key(&val)).or_insert(0) += 1;
         }
         return;
     }
@@ -714,6 +939,76 @@ mod tests {
         assert_eq!(
             cache2.children_for(&doc, root1, ids.ped_itens).len(),
             p1_items.len()
+        );
+    }
+
+    #[test]
+    fn calculated_column_filter_sort_totals_and_visible_scope() {
+        use nestor_core::{FieldDef, ScalarKind};
+        use nestor_formulas::{compile_user_formula, DependencyGraph, FormulaLocale};
+
+        let (mut doc, ids) = build_demo_document();
+        let mut total_f = FieldDef::scalar("Total", ScalarKind::Number);
+        let total_fid = total_f.id;
+        let comp = compile_user_formula(
+            "=[Qtde] * [Unitário]",
+            ids.item_type,
+            Some(total_fid),
+            &doc.schema,
+            &DependencyGraph::from_schema(&doc.schema),
+            FormulaLocale::PtBr,
+        )
+        .unwrap();
+        total_f.formula = Some(comp.canonical);
+        doc.schema
+            .type_def_mut(ids.item_type)
+            .unwrap()
+            .fields
+            .push(total_f);
+
+        let mut vis_sum_f = FieldDef::scalar("SomaVisivel", ScalarKind::Number);
+        let vis_sum_fid = vis_sum_f.id;
+        let comp2 = compile_user_formula(
+            "=SOMA_VISÍVEIS(Itens[Total])",
+            ids.root_type,
+            Some(vis_sum_fid),
+            &doc.schema,
+            &DependencyGraph::from_schema(&doc.schema),
+            FormulaLocale::PtBr,
+        )
+        .unwrap();
+        vis_sum_f.formula = Some(comp2.canonical);
+        doc.schema
+            .type_def_mut(ids.root_type)
+            .unwrap()
+            .fields
+            .push(vis_sum_f);
+
+        let mut view = ViewState::new();
+        view.aggregations.insert(total_fid, vec![AggKind::Sum]);
+        view.filters.insert(
+            total_fid,
+            ColumnFilter {
+                condition: Some(FilterCondition {
+                    op: FilterOp::Ge,
+                    operand: "500".into(),
+                }),
+                show_empty_parents: false,
+                ..Default::default()
+            },
+        );
+        let cache = ViewCache::build(&doc, &view);
+        // Pedido 501 tem Teclado (720) e Mouse (750) >= 500; Cabo (100) fica oculto.
+        let r0 = doc.root_records[0];
+        assert_eq!(cache.children_for(&doc, r0, ids.ped_itens).len(), 2);
+        assert_eq!(
+            cache.eval_cell_as_value(&doc, CellAddress::new(r0, vis_sum_fid)),
+            Value::Number(Decimal::from_i64(1470))
+        );
+        // Subtotal Σ de Pedido 501 em `Total` também deve ser 1470.
+        assert_eq!(
+            cache.subtotals[&(r0, total_fid)][0].value,
+            Value::Number(Decimal::from_i64(1470))
         );
     }
 }

@@ -23,10 +23,32 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 pub const DEFAULT_COLUMN_WIDTH: f32 = 130.0;
-pub const COLLAPSED_BLOCK_WIDTH: f32 = 74.0;
+pub const COLLAPSED_BLOCK_WIDTH: f32 = 44.0;
+pub const COLLAPSED_BLOCK_MIN_WIDTH: f32 = 36.0;
+pub const COLLAPSED_BLOCK_MAX_WIDTH: f32 = 64.0;
 pub const COLLAPSED_GROUP_MARKER_WIDTH: f32 = 20.0;
 pub const EMPTY_BLOCK_WIDTH: f32 = 150.0;
 pub const RECORD_BAR_WIDTH: f32 = 14.0;
+
+/// Garante que a largura configurada para colunas recolhidas fique dentro de `[36, 64]` px.
+#[must_use]
+pub fn clamp_collapsed_block_width(width: f32) -> f32 {
+    if width.is_finite() {
+        width.clamp(COLLAPSED_BLOCK_MIN_WIDTH, COLLAPSED_BLOCK_MAX_WIDTH)
+    } else {
+        COLLAPSED_BLOCK_WIDTH
+    }
+}
+
+/// Divide a largura da coluna recolhida entre a pista do rótulo vertical (esquerda, ~20 px em 44 px)
+/// e a pista das pílulas de contagem (direita, ~24 px em 44 px).
+#[must_use]
+pub fn collapsed_block_lane_widths(total_width: f32) -> (f32, f32) {
+    let w = clamp_collapsed_block_width(total_width);
+    let label_w = (w * (20.0 / 44.0)).round().clamp(16.0, 28.0);
+    let pill_w = (w - label_w).max(16.0);
+    (label_w, pill_w)
+}
 
 #[derive(Clone, Debug)]
 pub enum LeafKind {
@@ -114,9 +136,27 @@ pub struct ColumnLayout {
 impl ColumnLayout {
     #[must_use]
     pub fn build(schema: &Schema, view: &ViewState) -> Self {
+        Self::build_with_collapsed_width(schema, view, COLLAPSED_BLOCK_WIDTH)
+    }
+
+    #[must_use]
+    pub fn build_with_collapsed_width(
+        schema: &Schema,
+        view: &ViewState,
+        collapsed_block_width: f32,
+    ) -> Self {
         let mut out = Self::default();
         let mut cursor_x = 0.0f32;
-        out.append_type(schema, view, schema.root_type, None, None, 1, &mut cursor_x);
+        out.append_type(
+            schema,
+            view,
+            schema.root_type,
+            None,
+            None,
+            1,
+            &mut cursor_x,
+            clamp_collapsed_block_width(collapsed_block_width),
+        );
         out.total_width = cursor_x;
         out
     }
@@ -131,6 +171,7 @@ impl ColumnLayout {
         collection_field: Option<FieldId>,
         depth: usize,
         cursor_x: &mut f32,
+        collapsed_block_width: f32,
     ) {
         let Some(td) = schema.type_def(type_id) else {
             return;
@@ -139,12 +180,7 @@ impl ColumnLayout {
 
         if let Some(coll_fid) = collection_field {
             if view.collapsed_blocks.contains(&coll_fid) {
-                let w = view
-                    .column_widths
-                    .get(&coll_fid)
-                    .copied()
-                    .unwrap_or(COLLAPSED_BLOCK_WIDTH)
-                    .max(48.0);
+                let w = clamp_collapsed_block_width(collapsed_block_width);
                 let block_idx = self.blocks.len();
                 self.blocks.push(BlockHeaderSpan {
                     type_id,
@@ -352,6 +388,7 @@ impl ColumnLayout {
                     Some(f.id),
                     depth + 1,
                     cursor_x,
+                    collapsed_block_width,
                 );
             }
         }

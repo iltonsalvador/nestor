@@ -17,6 +17,7 @@
 
 //! Grade mestre-detalhe customizada com virtualização em dois eixos e interação padrão Excel.
 
+use crate::formula_ui::FormulaTarget;
 use crate::icons::{draw_icon, Icon};
 use crate::state::{
     BlockDragState, BlockResizeState, ContextMenuState, ContextTarget, EditMode, EditorApp,
@@ -24,13 +25,15 @@ use crate::state::{
 };
 use crate::theme::Palette;
 use nestor_core::{
-    Alignment, CellAddress, DataOp, FieldId, NumberFormat, Operation, RecordId, RecordSubtree,
-    ScalarKind, SchemaOp, TypeId, Value,
+    Alignment, CellAddress, CellOverride, DataOp, FieldId, NumberFormat, Operation, RecordId,
+    RecordSubtree, ScalarKind, SchemaOp, TypeId, Value,
 };
 use nestor_format::{format_value_styled, format_value_with_locale, resolve_format};
-use nestor_i18n::{fmt1, fmt2};
+use nestor_formulas::canonical_to_display;
+use nestor_i18n::{fmt1, fmt2, Locale};
 use nestor_layout::{
-    hit_test, hit_test_record_bar, GridTarget, LeafColumn, LeafKind, MoveDirection, ViewportPlan,
+    collapsed_block_lane_widths, hit_test, hit_test_record_bar, GridTarget, LeafColumn, LeafKind,
+    MoveDirection, ViewportPlan, COLLAPSED_BLOCK_MAX_WIDTH, COLLAPSED_BLOCK_MIN_WIDTH,
     MAX_ROW_HEIGHT, MIN_ROW_HEIGHT, RECORD_BAR_WIDTH, ROW_HEIGHT,
 };
 use nestor_view::{AggKind, CellRange, Selection, SortDirection};
@@ -110,8 +113,6 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
     // 1. Desenhar faixas visíveis e células (com clip no body_rect)
     let body_painter = painter.with_clip_rect(body_rect);
     let margin_painter = painter.with_clip_rect(margin_rect);
-    let mut hover_row_record: Option<(RecordId, TypeId, egui::Rect)> = None;
-    let pointer_pos = ui.input(|i| i.pointer.hover_pos());
 
     // Seleção retangular visual e registros selecionados pré-calculados
     let selected_set: std::collections::HashSet<_> =
@@ -125,6 +126,7 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
         selected_records.insert(addr.record_id);
     }
     let active_rec = app.active_record_id();
+    let related_hl = app.related_highlight(&selected_set);
 
     for band in &plan.bands {
         let y_top_screen = body_rect.top() + (band.y_top as f32 - app.scroll_y);
@@ -145,7 +147,8 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
             egui::vec2(ROW_MARGIN_W, band.height as f32),
         );
         let root_highlighted = app.is_record_in_active_ancestry(band.root_id)
-            || selected_records.contains(&band.root_id);
+            || selected_records.contains(&band.root_id)
+            || related_hl.contains(&app.document, band.root_id);
         margin_painter.rect(
             m_rect,
             egui::CornerRadius::ZERO,
@@ -287,7 +290,19 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
             egui::vec2(cell.width, cell.height as f32),
         );
 
-        let val = app.document.cell_value(cell.address);
+        let is_en = app.locale == Locale::En;
+        let eval_res = app
+            .view_cache
+            .eval_cell_locale(&app.document, cell.address, is_en);
+        let eval_err = eval_res.as_error();
+        let eval_val = eval_res.to_core_value_locale(is_en);
+        let val = &eval_val;
+        let is_calc_col = app
+            .document
+            .schema
+            .find_field(cell.address.field_id)
+            .is_some_and(|(_, f)| f.is_calculated());
+        let cell_override = app.document.cell_overrides.get(&cell.address);
         let col_fmt = app
             .document
             .schema
@@ -305,8 +320,29 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                 egui::CornerRadius::ZERO,
                 EditorApp::to_color32(bg),
             );
+        } else if related_hl.contains(&app.document, cell.address.record_id) {
+            let rel_bg = if cell.band_index % 2 == 0 {
+                pal.related_row_even
+            } else {
+                pal.related_row_odd
+            };
+            body_painter.rect_filled(cell_rect, egui::CornerRadius::ZERO, rel_bg);
+        } else if is_calc_col && cell_override.is_none() {
+            body_painter.rect_filled(cell_rect, egui::CornerRadius::ZERO, pal.calculated_cell_bg);
         }
-        if val.is_invalid() {
+        if let Some(active_ref) = app.formula_edit.as_ref().and_then(|s| {
+            s.active_refs
+                .iter()
+                .find(|r| r.field_id == Some(cell.address.field_id))
+        }) {
+            let col = pal.formula_ref_colors[active_ref.color_index % pal.formula_ref_colors.len()];
+            body_painter.rect_filled(
+                cell_rect,
+                egui::CornerRadius::ZERO,
+                col.linear_multiply(0.07),
+            );
+        }
+        if val.is_invalid() || eval_err.is_some() {
             body_painter.rect_filled(cell_rect, egui::CornerRadius::ZERO, pal.invalid_bg);
         }
         if selected_set.contains(&cell.address) {
@@ -335,17 +371,8 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
             egui::StrokeKind::Inside,
         );
 
-        // Detectar hover para ações contextuais na linha
-        if let Some(pp) = pointer_pos {
-            if cell_rect.contains(pp) && body_rect.contains(pp) {
-                if let Some(rec) = app.document.record(cell.address.record_id) {
-                    hover_row_record = Some((rec.id, rec.type_id, cell_rect));
-                }
-            }
-        }
-
-        // Indicador discreto de exceção de formato por célula (R114) ou erro de valor (R115)
-        if val.is_invalid() {
+        // Indicador discreto de erro de fórmula/valor, exceção em célula ou formato
+        if eval_err.is_some() || val.is_invalid() {
             let tri = vec![
                 cell_rect.left_top(),
                 egui::pos2(cell_rect.left() + 6.0, cell_rect.top()),
@@ -356,7 +383,19 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                 pal.invalid_fg,
                 egui::Stroke::NONE,
             ));
-        } else if app.document.cell_formats.contains_key(&cell.address) {
+        } else if cell_override.is_some() {
+            let tri = vec![
+                cell_rect.left_top(),
+                egui::pos2(cell_rect.left() + 6.0, cell_rect.top()),
+                egui::pos2(cell_rect.left(), cell_rect.top() + 6.0),
+            ];
+            body_painter.add(egui::Shape::convex_polygon(
+                tri,
+                pal.override_marker,
+                egui::Stroke::NONE,
+            ));
+        }
+        if app.document.cell_formats.contains_key(&cell.address) {
             let tri = vec![
                 egui::pos2(cell_rect.right() - 5.0, cell_rect.top()),
                 cell_rect.right_top(),
@@ -368,6 +407,33 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                 egui::Stroke::NONE,
             ));
         }
+        if eval_err.is_some() || cell_override.is_some() {
+            if let Some(hpos) = ui.input(|i| i.pointer.hover_pos()) {
+                if cell_rect.contains(hpos) && body_rect.contains(hpos) {
+                    let tip = if let Some(err) = eval_err {
+                        err.description(is_en).to_string()
+                    } else {
+                        match cell_override {
+                            Some(CellOverride::Literal(_)) => {
+                                app.t().formulas.override_literal_tooltip.clone()
+                            }
+                            Some(CellOverride::Formula(_)) => {
+                                app.t().formulas.override_formula_tooltip.clone()
+                            }
+                            None => String::new(),
+                        }
+                    };
+                    if !tip.is_empty() {
+                        ui.interact(
+                            cell_rect.intersect(body_rect),
+                            ui.id().with(("cell_formula_tip", cell.address)),
+                            egui::Sense::hover(),
+                        )
+                        .on_hover_text(tip);
+                    }
+                }
+            }
+        }
 
         // Não desenhar texto estático se esta célula está em edição inline
         let is_editing_this = app
@@ -375,7 +441,12 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
             .as_ref()
             .is_some_and(|e| e.address == cell.address);
         if !is_editing_this {
-            let styled = format_value_styled(val, &resolved, app.number_locale());
+            let mut styled = format_value_styled(val, &resolved, app.number_locale());
+            if eval_err.is_some() {
+                styled.color_override = None;
+                styled.is_checkbox = None;
+                styled.is_link = false;
+            }
             let has_list_opts = app
                 .document
                 .schema
@@ -421,7 +492,7 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                 draw_icon(&body_painter, box_r, ic, pal.text_accent);
             } else if !styled.text.is_empty() || styled.accounting_prefix.is_some() {
                 let text = styled.text;
-                let text_color = if val.is_invalid() {
+                let text_color = if eval_err.is_some() || val.is_invalid() {
                     pal.invalid_fg
                 } else if styled.is_link {
                     pal.text_accent
@@ -644,13 +715,27 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
         );
     }
 
-    // Badges de blocos recolhidos
+    if app.suppress_grid_click_until_release
+        && !ui.input(|i| i.pointer.any_down() || i.pointer.any_click())
+    {
+        app.suppress_grid_click_until_release = false;
+    }
+
+    let overlay_open = app.has_open_overlay()
+        || app.suppress_grid_click_until_release
+        || ui.ctx().memory(|m| m.any_popup_open());
+    let grid_layer_id = ui.layer_id();
+
+    // Pista da direita: pílulas de contagem dos blocos recolhidos (rola com as linhas)
+    let is_en = app.locale == Locale::En;
+    let hpos_opt = ui.input(|i| i.pointer.hover_pos());
     for badge in &plan.collapsed_badges {
+        let (label_w, pill_w) = collapsed_block_lane_widths(badge.width);
         let sx = body_rect.left() + badge.x - app.scroll_x;
         let sy = body_rect.top() + (badge.y_top as f32 - app.scroll_y);
-        let cell_rect = egui::Rect::from_min_size(
-            egui::pos2(sx, sy),
-            egui::vec2(badge.width, badge.height as f32),
+        let pill_cell_rect = egui::Rect::from_min_size(
+            egui::pos2(sx + label_w, sy),
+            egui::vec2(pill_w, badge.height as f32),
         );
         let is_badge_focused = matches!(
             &app.active_target,
@@ -661,7 +746,7 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
             }) if *parent_id == badge.parent_id && *collection_field == badge.collection_field
         );
         body_painter.rect(
-            cell_rect,
+            pill_cell_rect,
             egui::CornerRadius::ZERO,
             pal.collapsed_bg,
             egui::Stroke::new(
@@ -674,18 +759,141 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
             ),
             egui::StrokeKind::Inside,
         );
+
+        let ideal_cy = sy + (ROW_HEIGHT as f32) * 0.5;
+        let pill_cy = ideal_cy
+            .max(body_rect.top() + 12.0)
+            .min((pill_cell_rect.bottom() - 12.0).max(ideal_cy));
+        let pill_text = format_collapsed_pill_count(badge.count, is_en);
+        let pill_font = if pill_text.chars().count() >= 4 && pill_w <= 26.0 {
+            egui::FontId::proportional((pal.fonts.small - 1.5).max(8.5))
+        } else {
+            pal.fonts.small_font()
+        };
+        let pill_draw_w = (pill_w - 4.0).clamp(16.0, 32.0);
         let pill = egui::Rect::from_center_size(
-            egui::pos2(cell_rect.center().x, sy + 12.0),
-            egui::vec2(30.0, 16.0),
+            egui::pos2(pill_cell_rect.center().x, pill_cy),
+            egui::vec2(pill_draw_w, 16.0),
         );
-        body_painter.rect_filled(pill, egui::CornerRadius::same(8), pal.ribbon_border);
+        body_painter.rect_filled(
+            pill,
+            egui::CornerRadius::same(8),
+            if is_badge_focused {
+                pal.accent_soft
+            } else {
+                pal.ribbon_border
+            },
+        );
         body_painter.text(
             pill.center(),
             egui::Align2::CENTER_CENTER,
-            format!("{}", badge.count),
-            pal.fonts.small_font(),
+            &pill_text,
+            pill_font,
             pal.text_primary,
         );
+
+        let vis_pill_rect = pill_cell_rect.intersect(body_rect);
+        if !overlay_open
+            && vis_pill_rect.height() > 2.0
+            && hpos_opt.is_some_and(|p| vis_pill_rect.contains(p))
+            && hpos_opt.is_some_and(|p| pointer_hits_grid_layer(ui.ctx(), grid_layer_id, p))
+        {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            let block_name = app
+                .document
+                .schema
+                .find_field(badge.collection_field)
+                .map(|(_, f)| f.name.as_str())
+                .unwrap_or(&app.t().grid.fallback_item);
+            let tip = fmt2(&app.t().grid.collapsed_pill_tip, block_name, badge.count);
+            ui.interact(
+                vis_pill_rect,
+                ui.id().with((
+                    "collapsed_pill_tip",
+                    badge.parent_id,
+                    badge.collection_field,
+                )),
+                egui::Sense::hover(),
+            )
+            .on_hover_text(tip);
+        }
+    }
+
+    // Pista da esquerda: rótulo vertical fixo na vertical (lido de baixo para cima, acompanha apenas scroll horizontal)
+    let collapsed_cols: Vec<(f32, f32, TypeId, String)> = visible_leaves_slice(app, &plan)
+        .iter()
+        .filter_map(|col| match &col.kind {
+            LeafKind::CollapsedBlock {
+                child_type, title, ..
+            } => Some((col.x, col.width, *child_type, title.clone())),
+            _ => None,
+        })
+        .collect();
+    for (col_x, col_w, child_type, title) in collapsed_cols {
+        let (label_w, _) = collapsed_block_lane_widths(col_w);
+        let sx = body_rect.left() + col_x - app.scroll_x;
+        let label_rect = egui::Rect::from_min_max(
+            egui::pos2(sx, body_rect.top()),
+            egui::pos2(sx + label_w, body_rect.bottom()),
+        );
+        let vis_label_rect = label_rect.intersect(body_rect);
+        if vis_label_rect.width() <= 0.5 || vis_label_rect.height() <= 0.5 {
+            continue;
+        }
+        let is_hovered = !overlay_open
+            && hpos_opt.is_some_and(|p| vis_label_rect.contains(p))
+            && hpos_opt.is_some_and(|p| pointer_hits_grid_layer(ui.ctx(), grid_layer_id, p));
+        if is_hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            let breadcrumb = app.document.schema.block_path(child_type).join(" › ");
+            let tip = fmt1(&app.t().grid.collapsed_label_tip, breadcrumb);
+            ui.interact(
+                vis_label_rect,
+                ui.id().with(("collapsed_label_tip", child_type)),
+                egui::Sense::hover(),
+            )
+            .on_hover_text(tip);
+        }
+        body_painter.rect_filled(
+            vis_label_rect,
+            egui::CornerRadius::ZERO,
+            if is_hovered {
+                pal.accent_soft
+            } else {
+                pal.collapsed_bg
+            },
+        );
+        body_painter.line_segment(
+            [vis_label_rect.left_top(), vis_label_rect.left_bottom()],
+            egui::Stroke::new(1.0_f32, pal.block_sep),
+        );
+        body_painter.line_segment(
+            [vis_label_rect.right_top(), vis_label_rect.right_bottom()],
+            egui::Stroke::new(1.0_f32, pal.grid_line),
+        );
+
+        let pad_y = 8.0_f32;
+        let max_len = (vis_label_rect.height() - pad_y * 2.0).max(0.0);
+        if max_len >= 12.0 {
+            let text_color = if is_hovered {
+                pal.text_accent
+            } else {
+                pal.text_primary
+            };
+            let v_font = egui::FontId::proportional(pal.fonts.small.min((label_w - 4.0).max(8.0)));
+            let galley = truncate_text_to_width(ui, &title, &v_font, text_color, max_len);
+            let gw = galley.size().x;
+            let gh = galley.size().y;
+            let pos = egui::pos2(
+                label_rect.center().x - gh * 0.5,
+                vis_label_rect.top() + pad_y + gw,
+            );
+            let mut shape = egui::epaint::TextShape::new(pos, galley, text_color);
+            shape.angle = -std::f32::consts::FRAC_PI_2;
+            body_painter
+                .with_clip_rect(vis_label_rect)
+                .add(egui::Shape::Text(shape));
+        }
     }
 
     // Barras do registro (alça lateral de cada bloco filho expandido; sem números)
@@ -694,11 +902,6 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
         let by = body_rect.top() + (bar.y_top as f32 - app.scroll_y);
         let bar_rect =
             egui::Rect::from_min_size(egui::pos2(bx, by), egui::vec2(bar.width, bar.height as f32));
-        if let Some(pp) = pointer_pos {
-            if bar_rect.contains(pp) && body_rect.contains(pp) && hover_row_record.is_none() {
-                hover_row_record = Some((bar.record_id, bar.type_id, bar_rect));
-            }
-        }
         let is_active = active_rec == Some(bar.record_id);
         let is_selected = selected_records.contains(&bar.record_id);
         if is_active {
@@ -723,6 +926,14 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                 egui::CornerRadius::ZERO,
                 pal.record_bar_selected_bg,
                 egui::Stroke::new(1.0_f32, pal.record_bar_selected_border),
+                egui::StrokeKind::Inside,
+            );
+        } else if related_hl.contains(&app.document, bar.record_id) {
+            body_painter.rect(
+                bar_rect,
+                egui::CornerRadius::ZERO,
+                pal.record_bar_related_bg,
+                egui::Stroke::new(1.0_f32, pal.grid_line),
                 egui::StrokeKind::Inside,
             );
         } else {
@@ -869,6 +1080,39 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                 egui::Color32::WHITE,
             );
         }
+    } else if let Some((_, _, guide_x)) = app.resizing_collapsed_width {
+        let gx = guide_x.clamp(body_rect.left(), body_rect.right());
+        draw_dashed_vline(
+            painter,
+            gx,
+            header_rect.top(),
+            body_rect.bottom(),
+            pal.accent,
+        );
+        let badge_x = (gx + 6.0).min(body_rect.right() - 126.0);
+        let badge_y = header_rect.bottom() + 6.0;
+        let badge_rect =
+            egui::Rect::from_min_size(egui::pos2(badge_x, badge_y), egui::vec2(118.0, 18.0));
+        painter.rect_filled(badge_rect, egui::CornerRadius::same(3), pal.tooltip_dark_bg);
+        draw_icon(
+            painter,
+            egui::Rect::from_center_size(
+                egui::pos2(badge_rect.left() + 10.0, badge_rect.center().y),
+                egui::vec2(11.0, 11.0),
+            ),
+            Icon::ResizeHorizontal,
+            egui::Color32::WHITE,
+        );
+        painter.text(
+            egui::pos2(badge_rect.left() + 19.0, badge_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            fmt1(
+                &app.t().grid.width_badge,
+                app.collapsed_block_width.round() as i64,
+            ),
+            pal.fonts.small_font(),
+            egui::Color32::WHITE,
+        );
     }
 
     // Callout se documento ainda não tem colunas ou está sem registros raiz
@@ -905,134 +1149,6 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                     }
                 });
             });
-    }
-
-    if app.suppress_grid_click_until_release
-        && !ui.input(|i| i.pointer.any_down() || i.pointer.any_click())
-    {
-        app.suppress_grid_click_until_release = false;
-    }
-
-    let overlay_open = app.has_open_overlay()
-        || app.suppress_grid_click_until_release
-        || ui.ctx().memory(|m| m.any_popup_open());
-    let grid_layer_id = ui.layer_id();
-
-    // Botões flutuantes discretos de ação da linha em hover (+Item, +Pag, ×)
-    if let Some((hover_rid, hover_tid, hover_rect)) = hover_row_record {
-        if app.edit_session.is_none()
-            && !overlay_open
-            && app.resizing_row.is_none()
-            && app.resizing_col.is_none()
-            && app.resizing_block.is_none()
-        {
-            let btn_pos = if hover_rect.height() >= 42.0 {
-                egui::pos2(
-                    (hover_rect.left() + 4.0).max(body_rect.left() + 4.0),
-                    (hover_rect.bottom() - 21.0).max(body_rect.top() + 2.0),
-                )
-            } else {
-                egui::pos2(
-                    (hover_rect.right() - 78.0).max(body_rect.left() + 4.0),
-                    (hover_rect.top() + 2.0).max(body_rect.top() + 2.0),
-                )
-            };
-            egui::Area::new(egui::Id::new("row_hover_actions"))
-                .order(egui::Order::Middle)
-                .fixed_pos(btn_pos)
-                .show(ui.ctx(), |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(3.0, 0.0);
-                        let lists: Vec<(FieldId, String, TypeId)> = app
-                            .document
-                            .schema
-                            .type_def(hover_tid)
-                            .map(|td| {
-                                td.list_fields()
-                                    .filter_map(|f| {
-                                        f.list_item_type().map(|ct| (f.id, f.name.clone(), ct))
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let show_individual = lists.len() <= 3;
-                        if show_individual {
-                            for (cfid, cname, ctid) in &lists {
-                                let short: String = cname.chars().take(4).collect();
-                                let depth = app.document.schema.type_depth(*ctid);
-                                let (bg, fg) = pal.block_header_colors(depth);
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new(format!("+{short}"))
-                                                .size((pal.fonts.small - 0.5).max(10.0))
-                                                .color(fg),
-                                        )
-                                        .fill(bg)
-                                        .stroke(egui::Stroke::new(0.8_f32, fg))
-                                        .min_size(egui::vec2(28.0, 17.0)),
-                                    )
-                                    .on_hover_text(fmt1(&app.t().context_menu.insert_child, cname))
-                                    .clicked()
-                                {
-                                    app.insert_child_record(hover_rid, *cfid, *ctid);
-                                }
-                            }
-                        } else {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new("+")
-                                            .size(pal.fonts.small)
-                                            .color(pal.text_accent),
-                                    )
-                                    .fill(pal.accent_soft)
-                                    .min_size(egui::vec2(20.0, 17.0)),
-                                )
-                                .on_hover_text(&app.t().grid.hover_insert_child_tip)
-                                .clicked()
-                            {
-                                app.context_menu = Some(ContextMenuState {
-                                    target: ContextTarget::RecordBar {
-                                        record_id: hover_rid,
-                                        type_id: hover_tid,
-                                    },
-                                    pos: btn_pos,
-                                    just_opened: true,
-                                    nav: crate::menu::MenuNavState::default(),
-                                });
-                            }
-                        }
-                        let (del_rect, del_resp) =
-                            ui.allocate_exact_size(egui::vec2(17.0, 17.0), egui::Sense::click());
-                        ui.painter().rect(
-                            del_rect,
-                            egui::CornerRadius::same(3),
-                            pal.invalid_bg,
-                            egui::Stroke::new(0.8_f32, pal.invalid_fg),
-                            egui::StrokeKind::Inside,
-                        );
-                        draw_icon(
-                            ui.painter(),
-                            egui::Rect::from_center_size(del_rect.center(), egui::vec2(10.0, 10.0)),
-                            Icon::Close,
-                            pal.invalid_fg,
-                        );
-                        if del_resp
-                            .on_hover_text(&app.t().grid.hover_delete_record_tip)
-                            .clicked()
-                        {
-                            let del_lbl = app.t().messages.op_delete_record.clone();
-                            app.apply_op(
-                                Operation::Data(DataOp::DeleteRecord {
-                                    record_id: hover_rid,
-                                }),
-                                &del_lbl,
-                            );
-                        }
-                    });
-                });
-        }
     }
 
     // Editor inline ativo sobre a célula
@@ -1245,10 +1361,7 @@ fn draw_header(
         let title_clip = cols_header_clip.with_clip_rect(b_rect.shrink2(egui::vec2(4.0, 2.0)));
         let mut grip_rect_opt = None;
         let chev_rect = if block.collapsed {
-            egui::Rect::from_center_size(
-                egui::pos2(b_rect.left() + 12.0, b_rect.center().y - 8.0),
-                egui::vec2(18.0, 18.0),
-            )
+            egui::Rect::from_center_size(b_rect.center(), egui::vec2(20.0, 20.0))
         } else {
             let has_grip = block.parent_type.is_some() && block.width > 110.0;
             if has_grip {
@@ -1271,26 +1384,32 @@ fn draw_header(
             )
         };
 
+        let block_resize_rect = if block.collapsed {
+            Some(egui::Rect::from_min_size(
+                egui::pos2(b_rect.right() - 4.0, b_rect.top()),
+                egui::vec2(8.0, h),
+            ))
+        } else {
+            Some(egui::Rect::from_min_size(
+                egui::pos2(b_rect.right() - 4.0, b_rect.top()),
+                egui::vec2(8.0, header_line_h),
+            ))
+        };
+
         if block.collapsed {
+            let chev_hovered = !overlay_open
+                && app.dragging_block.is_none()
+                && app.resizing_collapsed_width.is_none()
+                && ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| {
+                    b_rect.contains(p)
+                        && !block_resize_rect.is_some_and(|r| r.contains(p))
+                        && pointer_hits_grid_layer(ui.ctx(), grid_layer_id, p)
+                });
             draw_icon(
                 &title_clip,
-                egui::Rect::from_center_size(chev_rect.center(), egui::vec2(10.0, 10.0)),
+                egui::Rect::from_center_size(chev_rect.center(), egui::vec2(11.0, 11.0)),
                 arrow_icon,
-                fg,
-            );
-            title_clip.text(
-                egui::pos2(b_rect.center().x + 4.0, b_rect.center().y - 8.0),
-                egui::Align2::CENTER_CENTER,
-                &block.title,
-                pal.fonts.small_font(),
-                fg,
-            );
-            title_clip.text(
-                egui::pos2(b_rect.center().x, b_rect.center().y + 7.0),
-                egui::Align2::CENTER_CENTER,
-                &app.t().grid.block_collapsed_badge,
-                pal.fonts.small_font(),
-                pal.text_muted,
+                if chev_hovered { pal.text_accent } else { fg },
             );
         } else {
             draw_icon(
@@ -1421,31 +1540,29 @@ fn draw_header(
             );
         }
 
-        let block_resize_rect = if !block.collapsed {
-            Some(egui::Rect::from_min_size(
-                egui::pos2(b_rect.right() - 4.0, b_rect.top()),
-                egui::vec2(8.0, header_line_h),
-            ))
-        } else {
-            None
-        };
-
         // Tooltips dedicados no chevron e alça de arraste (R52 / R57)
         if !overlay_open && app.dragging_block.is_none() {
             if let Some(hpos) = ui.input(|i| i.pointer.hover_pos()) {
                 if pointer_hits_grid_layer(ui.ctx(), grid_layer_id, hpos) {
-                    if chev_rect.contains(hpos) {
-                        let tip = if block.collapsed {
-                            &app.t().grid.expand_block_tip
-                        } else {
-                            &app.t().grid.collapse_block_tip
-                        };
+                    if let Some(br_rect) = block_resize_rect.filter(|r| r.contains(hpos)) {
+                        let _ = br_rect;
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    } else if block.collapsed && b_rect.contains(hpos) {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        let breadcrumb = app.document.schema.block_path(block.type_id).join(" › ");
+                        ui.interact(
+                            b_rect,
+                            ui.id().with(("blk_collapsed_hdr_tip", block.type_id)),
+                            egui::Sense::hover(),
+                        )
+                        .on_hover_text(fmt1(&app.t().grid.collapsed_label_tip, breadcrumb));
+                    } else if chev_rect.contains(hpos) {
                         ui.interact(
                             chev_rect,
                             ui.id().with(("blk_chev_tip", block.type_id)),
                             egui::Sense::hover(),
                         )
-                        .on_hover_text(tip);
+                        .on_hover_text(&app.t().grid.collapse_block_tip);
                     } else if grip_rect_opt.is_some_and(|r| r.contains(hpos)) {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
                         ui.interact(
@@ -1454,46 +1571,47 @@ fn draw_header(
                             egui::Sense::hover(),
                         )
                         .on_hover_text(&app.t().grid.drag_block_tip);
-                    } else if let Some(br_rect) = block_resize_rect {
-                        if br_rect.contains(hpos) {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-                        }
                     }
                 }
             }
         }
 
-        // Arrastar bloco irmão ou redimensionar bloco (R57–R61)
+        // Arrastar bloco irmão ou redimensionar bloco / largura recolhida (R57–R61)
         if !overlay_open && ui.input(|i| i.pointer.primary_pressed()) {
             if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
                 if pointer_hits_grid_layer(ui.ctx(), grid_layer_id, pos) {
                     if let Some(br_rect) = block_resize_rect.filter(|r| r.contains(pos)) {
                         let _ = br_rect;
-                        let init_widths: Vec<(FieldId, f32)> = app
-                            .layout
-                            .columns
-                            .leaves
-                            .iter()
-                            .filter_map(|c| match c.kind {
-                                LeafKind::Scalar { field_id, .. }
-                                    if c.owner_type == block.type_id =>
-                                {
-                                    Some((field_id, c.width))
-                                }
-                                _ => None,
-                            })
-                            .collect();
-                        let sum_w: f32 = init_widths.iter().map(|(_, w)| *w).sum();
-                        if !init_widths.is_empty() && sum_w > 0.0 {
-                            app.resizing_block = Some(BlockResizeState {
-                                type_id: block.type_id,
-                                start_mouse_x: pos.x,
-                                initial_widths: init_widths,
-                                initial_total_w: sum_w,
-                                guide_x: b_rect.right(),
-                            });
+                        if block.collapsed {
+                            app.resizing_collapsed_width =
+                                Some((pos.x, app.collapsed_block_width, b_rect.right()));
+                        } else {
+                            let init_widths: Vec<(FieldId, f32)> = app
+                                .layout
+                                .columns
+                                .leaves
+                                .iter()
+                                .filter_map(|c| match c.kind {
+                                    LeafKind::Scalar { field_id, .. }
+                                        if c.owner_type == block.type_id =>
+                                    {
+                                        Some((field_id, c.width))
+                                    }
+                                    _ => None,
+                                })
+                                .collect();
+                            let sum_w: f32 = init_widths.iter().map(|(_, w)| *w).sum();
+                            if !init_widths.is_empty() && sum_w > 0.0 {
+                                app.resizing_block = Some(BlockResizeState {
+                                    type_id: block.type_id,
+                                    start_mouse_x: pos.x,
+                                    initial_widths: init_widths,
+                                    initial_total_w: sum_w,
+                                    guide_x: b_rect.right(),
+                                });
+                            }
                         }
-                    } else if b_rect.contains(pos)
+                    } else if !block.collapsed
                         && !chev_rect.contains(pos)
                         && !plus_rect_opt.is_some_and(|r| r.contains(pos))
                         && !menu_rect_opt.is_some_and(|r| r.contains(pos))
@@ -1549,6 +1667,7 @@ fn draw_header(
         // Cliques no cabeçalho do bloco (R46/R47/R52/R53)
         if !overlay_open
             && app.resizing_block.is_none()
+            && app.resizing_collapsed_width.is_none()
             && !app.dragging_block.as_ref().is_some_and(|d| d.active)
         {
             if ui.input(|i| {
@@ -1932,11 +2051,23 @@ fn draw_header(
                 let has_cell_selected_in_col = selected_set.iter().any(|a| a.field_id == *field_id);
                 let is_col_focused = app.focused_header
                     == Some(FocusedHeaderTarget::Column(col.owner_type, *field_id));
+                let col_formula_canon = app
+                    .document
+                    .schema
+                    .find_field(*field_id)
+                    .and_then(|(_, f)| f.formula.clone());
+                let active_ref_color = app
+                    .formula_edit
+                    .as_ref()
+                    .and_then(|s| s.active_refs.iter().find(|r| r.field_id == Some(*field_id)))
+                    .map(|r| pal.formula_ref_colors[r.color_index % pal.formula_ref_colors.len()]);
 
                 cols_header_clip.rect(
                     c_rect,
                     egui::CornerRadius::ZERO,
-                    if is_col_selected || has_cell_selected_in_col {
+                    if let Some(rc) = active_ref_color {
+                        rc.linear_multiply(0.16)
+                    } else if is_col_selected || has_cell_selected_in_col {
                         pal.record_bar_selected_bg
                     } else if has_filter || sort_dir.is_some() {
                         pal.accent_soft
@@ -1944,8 +2075,14 @@ fn draw_header(
                         pal.header_bg
                     },
                     egui::Stroke::new(
-                        if is_col_focused { 1.6_f32 } else { 1.0_f32 },
-                        if is_col_focused {
+                        if active_ref_color.is_some() || is_col_focused {
+                            1.8_f32
+                        } else {
+                            1.0_f32
+                        },
+                        if let Some(rc) = active_ref_color {
+                            rc
+                        } else if is_col_focused {
                             pal.accent
                         } else {
                             pal.grid_line
@@ -1971,12 +2108,21 @@ fn draw_header(
                 if editing_this_col {
                     pending_inline_col_edit_rect = Some(c_rect);
                 } else {
+                    let mut text_left = c_rect.left() + 6.0;
+                    if col_formula_canon.is_some() {
+                        let fx_ic_rect = egui::Rect::from_center_size(
+                            egui::pos2(c_rect.left() + 12.0, c_rect.center().y),
+                            egui::vec2(12.0, 12.0),
+                        );
+                        draw_icon(&cols_header_clip, fx_ic_rect, Icon::Fx, pal.accent);
+                        text_left += 15.0;
+                    }
                     let text_clip = cols_header_clip.with_clip_rect(egui::Rect::from_min_max(
                         c_rect.min,
                         egui::pos2(c_rect.right() - 34.0, c_rect.bottom()),
                     ));
                     text_clip.text(
-                        egui::pos2(c_rect.left() + 6.0, c_rect.center().y),
+                        egui::pos2(text_left, c_rect.center().y),
                         egui::Align2::LEFT_CENTER,
                         field_name,
                         pal.fonts.body_font(),
@@ -1986,6 +2132,27 @@ fn draw_header(
                             pal.text_primary
                         },
                     );
+                    if let Some(canon) = &col_formula_canon {
+                        if let Some(hpos) = ui.input(|i| i.pointer.hover_pos()) {
+                            if c_rect.contains(hpos) {
+                                let disp = canonical_to_display(
+                                    canon,
+                                    col.owner_type,
+                                    &app.document.schema,
+                                    app.formula_locale(),
+                                );
+                                ui.interact(
+                                    c_rect,
+                                    ui.id().with(("hdr_fx_tip", *field_id)),
+                                    egui::Sense::hover(),
+                                )
+                                .on_hover_text(fmt1(
+                                    &app.t().formulas.header_formula_tooltip,
+                                    disp,
+                                ));
+                            }
+                        }
+                    }
                 }
 
                 // Botão Σ e botão ▾ estilo Excel (ícones vetoriais)
@@ -2138,7 +2305,9 @@ fn draw_header(
                     if ui.input(|i| i.pointer.primary_clicked()) {
                         if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
                             if pointer_hits_grid_layer(ui.ctx(), grid_layer_id, pos) {
-                                if hover_border_plus {
+                                if app.formula_edit.is_some() && c_rect.contains(pos) {
+                                    app.insert_formula_header_reference(col.owner_type, *field_id);
+                                } else if hover_border_plus {
                                     let idx = app
                                         .document
                                         .schema
@@ -2203,7 +2372,7 @@ fn draw_header(
                     }
 
                     // Redimensionamento, seleção de coluna e drag-and-drop para reordenar
-                    if ui.input(|i| i.pointer.primary_pressed()) {
+                    if ui.input(|i| i.pointer.primary_pressed()) && app.formula_edit.is_none() {
                         if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
                             if pointer_hits_grid_layer(ui.ctx(), grid_layer_id, pos)
                                 && !border_plus_zone.contains(pos)
@@ -2309,6 +2478,21 @@ fn draw_header(
             app.resizing_block = Some(br);
         }
     }
+    if let Some((start_x, start_w, _)) = app.resizing_collapsed_width.take() {
+        if ui.input(|i| i.pointer.primary_down()) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            let mut next_guide_x = start_x;
+            if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
+                let new_w = (start_w + (pos.x - start_x))
+                    .clamp(COLLAPSED_BLOCK_MIN_WIDTH, COLLAPSED_BLOCK_MAX_WIDTH);
+                app.set_collapsed_block_width(new_w, false);
+                next_guide_x = pos.x;
+            }
+            app.resizing_collapsed_width = Some((start_x, start_w, next_guide_x));
+        } else {
+            app.save_prefs();
+        }
+    }
     if ui.input(|i| i.pointer.primary_released()) {
         app.dragging_col = None;
     }
@@ -2334,9 +2518,10 @@ fn auto_fit_column(
     let mut max_w = header_w;
     for rec in app.document.iter_records().take(500) {
         if rec.type_id == type_id {
+            let addr = CellAddress::new(rec.id, field_id);
             let resolved = resolve_format(None, Some(&fdef.format), sk);
-            let txt =
-                format_value_with_locale(rec.get_scalar(field_id), &resolved, app.number_locale());
+            let val = app.view_cache.eval_cell_as_value(&app.document, addr);
+            let txt = format_value_with_locale(&val, &resolved, app.number_locale());
             if !txt.is_empty() {
                 let font = if resolved.monospace || app.grid_monospace {
                     pal.fonts.mono_font()
@@ -2817,6 +3002,28 @@ fn handle_body_pointer(
     let local_y = pos.y - body_rect.top() + app.scroll_y;
 
     if grid_resp.secondary_clicked() {
+        for col in visible_leaves_slice(app, plan) {
+            if let LeafKind::CollapsedBlock {
+                collection_field,
+                child_type,
+                ..
+            } = col.kind
+            {
+                let (label_w, _) = collapsed_block_lane_widths(col.width);
+                if local_x >= col.x && local_x < col.x + label_w {
+                    app.context_menu = Some(ContextMenuState {
+                        target: ContextTarget::HeaderBlock {
+                            type_id: child_type,
+                            collection_field: Some(collection_field),
+                        },
+                        pos,
+                        just_opened: true,
+                        nav: crate::menu::MenuNavState::default(),
+                    });
+                    return;
+                }
+            }
+        }
         if let Some((bar, _)) = hit_test_record_bar(plan, local_x, local_y) {
             app.context_menu = Some(ContextMenuState {
                 target: ContextTarget::RecordBar {
@@ -2850,7 +3057,33 @@ fn handle_body_pointer(
         }
         if let Some(GridTarget::Cell(addr)) = hit_test(plan, local_x, local_y) {
             app.set_active_cell(addr);
-            app.start_cell_edit(addr, EditMode::Editing, None);
+            let is_calc = app
+                .document
+                .schema
+                .find_field(addr.field_id)
+                .is_some_and(|(_, f)| f.is_calculated());
+            let has_literal_ov = matches!(
+                app.document.cell_overrides.get(&addr),
+                Some(CellOverride::Literal(_))
+            );
+            let has_formula_ov = matches!(
+                app.document.cell_overrides.get(&addr),
+                Some(CellOverride::Formula(_))
+            );
+            if has_formula_ov || (is_calc && !has_literal_ov) {
+                if let Some(rec) = app.document.record(addr.record_id) {
+                    app.start_formula_edit(
+                        FormulaTarget::Cell {
+                            address: addr,
+                            type_id: rec.type_id,
+                        },
+                        None,
+                    );
+                }
+            } else {
+                app.edit_literal_override = is_calc && has_literal_ov;
+                app.start_cell_edit(addr, EditMode::Editing, None);
+            }
         }
         return;
     }
@@ -2858,6 +3091,24 @@ fn handle_body_pointer(
     if ui.input(|i| i.pointer.primary_pressed()) {
         if app.edit_session.is_some() {
             let _ = app.commit_cell_edit();
+        }
+        let mut clicked_collapsed_label: Option<FieldId> = None;
+        for col in visible_leaves_slice(app, plan) {
+            if let LeafKind::CollapsedBlock {
+                collection_field, ..
+            } = col.kind
+            {
+                let (label_w, _) = collapsed_block_lane_widths(col.width);
+                if local_x >= col.x && local_x < col.x + label_w {
+                    clicked_collapsed_label = Some(collection_field);
+                    break;
+                }
+            }
+        }
+        if let Some(cfid) = clicked_collapsed_label {
+            app.view.collapsed_blocks.remove(&cfid);
+            app.rebuild_view_and_layout();
+            return;
         }
         if let Some((bar, is_edge)) = hit_test_record_bar(plan, local_x, local_y) {
             if is_edge {
@@ -2957,18 +3208,25 @@ fn handle_body_pointer(
 
                         // R103/R105/R106: alternar checkbox ao clicar, abrir dropdown de lista ou abrir link
                         if let Some((_, fdef)) = app.document.schema.find_field(addr.field_id) {
+                            let is_calc = fdef.is_calculated();
                             if fdef.format.bool_format == Some(nestor_core::BoolFormat::Checkbox) {
-                                let next =
-                                    !matches!(app.document.cell_value(addr), Value::Boolean(true));
-                                let lbl = app.t().messages.op_toggle_bool.clone();
-                                app.apply_op(
-                                    Operation::Data(DataOp::SetCellValue {
-                                        address: addr,
-                                        value: Value::Boolean(next),
-                                    }),
-                                    &lbl,
-                                );
-                            } else if !fdef.list_options.is_empty() {
+                                if is_calc {
+                                    app.status_message = app.t().formulas.readonly_tooltip.clone();
+                                } else {
+                                    let next = !matches!(
+                                        app.document.cell_value(addr),
+                                        Value::Boolean(true)
+                                    );
+                                    let lbl = app.t().messages.op_toggle_bool.clone();
+                                    app.apply_op(
+                                        Operation::Data(DataOp::SetCellValue {
+                                            address: addr,
+                                            value: Value::Boolean(next),
+                                        }),
+                                        &lbl,
+                                    );
+                                }
+                            } else if !is_calc && !fdef.list_options.is_empty() {
                                 if let Some(cell_info) =
                                     plan.cells.iter().find(|c| c.address == addr)
                                 {
@@ -2982,9 +3240,10 @@ fn handle_body_pointer(
                                     app.cell_list_dropdown = Some((addr, rect));
                                 }
                             } else if was_active {
-                                if let Value::Text(s) = app.document.cell_value(addr) {
+                                let eval_v = app.view_cache.eval_cell_as_value(&app.document, addr);
+                                if let Value::Text(s) = eval_v {
                                     if s.starts_with("http://") || s.starts_with("https://") {
-                                        ui.ctx().open_url(egui::OpenUrl::new_tab(s.clone()));
+                                        ui.ctx().open_url(egui::OpenUrl::new_tab(s));
                                     }
                                 }
                             }
@@ -3055,6 +3314,7 @@ fn handle_grid_scroll_and_keys(
 
     // Não interceptar teclas quando algum diálogo/popover/barra de endereço está com foco.
     if app.edit_session.is_some()
+        || app.formula_edit.is_some()
         || app.header_rename.is_some()
         || app.has_open_overlay()
         || ui.ctx().memory(|m| m.focused().is_some())
@@ -3085,29 +3345,57 @@ fn handle_grid_scroll_and_keys(
                         continue;
                     }
                     if let Some(GridTarget::Cell(addr)) = app.active_target {
-                        let is_bool = app
-                            .document
-                            .schema
-                            .find_field(addr.field_id)
-                            .and_then(|(_, f)| f.scalar_kind())
+                        let field_opt = app.document.schema.find_field(addr.field_id);
+                        let is_bool = field_opt.and_then(|(_, f)| f.scalar_kind())
                             == Some(ScalarKind::Boolean);
+                        let is_calc = field_opt.is_some_and(|(_, f)| f.is_calculated());
                         if is_bool {
-                            let next =
-                                !matches!(app.document.cell_value(addr), Value::Boolean(true));
-                            let lbl = app.t().messages.op_toggle_bool.clone();
-                            app.apply_op(
-                                Operation::Data(DataOp::SetCellValue {
-                                    address: addr,
-                                    value: Value::Boolean(next),
-                                }),
-                                &lbl,
-                            );
+                            if is_calc {
+                                app.status_message = app.t().formulas.readonly_tooltip.clone();
+                            } else {
+                                let next =
+                                    !matches!(app.document.cell_value(addr), Value::Boolean(true));
+                                let lbl = app.t().messages.op_toggle_bool.clone();
+                                app.apply_op(
+                                    Operation::Data(DataOp::SetCellValue {
+                                        address: addr,
+                                        value: Value::Boolean(next),
+                                    }),
+                                    &lbl,
+                                );
+                            }
                             return;
                         }
                     }
                 }
                 if !txt.chars().all(|c| c.is_control()) {
                     if let Some(GridTarget::Cell(addr)) = app.active_target {
+                        if txt.starts_with('=') {
+                            if let Some(rec) = app.document.record(addr.record_id) {
+                                app.start_formula_edit(
+                                    FormulaTarget::Cell {
+                                        address: addr,
+                                        type_id: rec.type_id,
+                                    },
+                                    Some(txt.clone()),
+                                );
+                            }
+                            return;
+                        }
+                        let is_calc = app
+                            .document
+                            .schema
+                            .find_field(addr.field_id)
+                            .is_some_and(|(_, f)| f.is_calculated());
+                        let has_literal_ov = matches!(
+                            app.document.cell_overrides.get(&addr),
+                            Some(CellOverride::Literal(_))
+                        );
+                        if is_calc && !has_literal_ov {
+                            app.status_message = app.t().formulas.readonly_tooltip.clone();
+                            return;
+                        }
+                        app.edit_literal_override = is_calc && has_literal_ov;
                         app.start_cell_edit(addr, EditMode::Typing, Some(txt.clone()));
                         return;
                     }
@@ -3116,6 +3404,20 @@ fn handle_grid_scroll_and_keys(
             egui::Event::Ime(egui::ImeEvent::Commit(txt)) => {
                 if !txt.is_empty() {
                     if let Some(GridTarget::Cell(addr)) = app.active_target {
+                        let is_calc = app
+                            .document
+                            .schema
+                            .find_field(addr.field_id)
+                            .is_some_and(|(_, f)| f.is_calculated());
+                        let has_literal_ov = matches!(
+                            app.document.cell_overrides.get(&addr),
+                            Some(CellOverride::Literal(_))
+                        );
+                        if is_calc && !has_literal_ov {
+                            app.status_message = app.t().formulas.readonly_tooltip.clone();
+                            return;
+                        }
+                        app.edit_literal_override = is_calc && has_literal_ov;
                         app.start_cell_edit(addr, EditMode::Typing, Some(txt.clone()));
                         return;
                     }
@@ -3260,7 +3562,33 @@ fn handle_grid_scroll_and_keys(
         }
         if i.key_pressed(egui::Key::F2) {
             if let Some(GridTarget::Cell(addr)) = app.active_target {
-                app.start_cell_edit(addr, EditMode::Editing, None);
+                let is_calc = app
+                    .document
+                    .schema
+                    .find_field(addr.field_id)
+                    .is_some_and(|(_, f)| f.is_calculated());
+                let has_literal_ov = matches!(
+                    app.document.cell_overrides.get(&addr),
+                    Some(CellOverride::Literal(_))
+                );
+                let has_formula_ov = matches!(
+                    app.document.cell_overrides.get(&addr),
+                    Some(CellOverride::Formula(_))
+                );
+                if has_formula_ov || (is_calc && !has_literal_ov) {
+                    if let Some(rec) = app.document.record(addr.record_id) {
+                        app.start_formula_edit(
+                            FormulaTarget::Cell {
+                                address: addr,
+                                type_id: rec.type_id,
+                            },
+                            None,
+                        );
+                    }
+                } else {
+                    app.edit_literal_override = is_calc && has_literal_ov;
+                    app.start_cell_edit(addr, EditMode::Editing, None);
+                }
             }
             return;
         }
@@ -3765,5 +4093,90 @@ fn draw_undo_toast(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette, body
         app.undo_toast = None;
     } else if do_close {
         app.undo_toast = None;
+    }
+}
+
+/// Formata contagens na pista compacta das pílulas (~24 px), abreviando valores `>= 1000`.
+#[must_use]
+fn format_collapsed_pill_count(count: usize, is_en: bool) -> String {
+    let sep = if is_en { '.' } else { ',' };
+    if count < 1_000 {
+        format!("{count}")
+    } else if count < 10_000 {
+        let tenths = count / 100;
+        let whole = tenths / 10;
+        let frac = tenths % 10;
+        if frac == 0 {
+            format!("{whole}k")
+        } else {
+            format!("{whole}{sep}{frac}k")
+        }
+    } else if count < 1_000_000 {
+        format!("{}k", count / 1_000)
+    } else {
+        let tenths = count / 100_000;
+        let whole = tenths / 10;
+        let frac = tenths % 10;
+        if frac == 0 {
+            format!("{whole}M")
+        } else {
+            format!("{whole}{sep}{frac}M")
+        }
+    }
+}
+
+/// Gera galley de linha única truncada com `…` quando excede `max_width`.
+fn truncate_text_to_width(
+    ui: &egui::Ui,
+    text: &str,
+    font: &egui::FontId,
+    color: egui::Color32,
+    max_width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let full = ui.fonts(|f| f.layout_no_wrap(text.to_string(), font.clone(), color));
+    if full.size().x <= max_width {
+        return full;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    let mut best = ui.fonts(|f| f.layout_no_wrap(String::new(), font.clone(), color));
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        let candidate = if mid == 0 {
+            "…".to_string()
+        } else {
+            let mut s: String = chars[..mid].iter().collect();
+            s.push('…');
+            s
+        };
+        let g = ui.fonts(|f| f.layout_no_wrap(candidate, font.clone(), color));
+        if g.size().x <= max_width {
+            best = g;
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_collapsed_pill_count;
+
+    #[test]
+    fn collapsed_pill_count_abbreviation_formats_compactly() {
+        assert_eq!(format_collapsed_pill_count(0, false), "0");
+        assert_eq!(format_collapsed_pill_count(42, false), "42");
+        assert_eq!(format_collapsed_pill_count(999, true), "999");
+        assert_eq!(format_collapsed_pill_count(1_000, false), "1k");
+        assert_eq!(format_collapsed_pill_count(1_250, false), "1,2k");
+        assert_eq!(format_collapsed_pill_count(1_250, true), "1.2k");
+        assert_eq!(format_collapsed_pill_count(15_300, false), "15k");
+        assert_eq!(format_collapsed_pill_count(1_200_000, false), "1,2M");
+        assert_eq!(format_collapsed_pill_count(1_200_000, true), "1.2M");
     }
 }

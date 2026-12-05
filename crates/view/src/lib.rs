@@ -25,7 +25,7 @@ pub mod sort;
 pub use aggregate::{AggKind, AggResult};
 pub use cache::ViewCache;
 pub use filter::{ColumnFilter, FilterCondition, FilterOp};
-pub use sort::{BlockSort, SortDirection};
+pub use sort::{sort_record_ids, sort_record_ids_with, BlockSort, SortDirection};
 
 use nestor_core::{CellAddress, ColumnGroupId, FieldId, RecordId, Schema, TypeId};
 use serde::{Deserialize, Serialize};

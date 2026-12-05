@@ -21,7 +21,7 @@ use crate::format_model::Format;
 use crate::ids::{CellAddress, CustomFormatId, FieldId, OperationId, RecordId, TypeId};
 use crate::record::RecordSubtree;
 use crate::schema::{ColumnGroup, CustomFormatDef, FieldDef, FieldKind, ListOption, TypeDef};
-use crate::value::Value;
+use crate::value::{CellOverride, Value};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +84,13 @@ pub enum DataOp {
         parent: Option<(RecordId, FieldId)>,
         new_order: Vec<RecordId>,
     },
+    SetCellOverride {
+        address: CellAddress,
+        override_val: CellOverride,
+    },
+    ClearCellOverride {
+        address: CellAddress,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +118,19 @@ pub enum SchemaOp {
     ReorderFields {
         type_id: TypeId,
         new_order: Vec<FieldId>,
+    },
+    DuplicateField {
+        type_id: TypeId,
+        source_field_id: FieldId,
+        new_field: FieldDef,
+        index: usize,
+    },
+    SetFieldFormula {
+        type_id: TypeId,
+        field_id: FieldId,
+        formula: Option<String>,
+        preserve_existing_as_overrides: bool,
+        frozen_values: Vec<(RecordId, Value)>,
     },
     AddRecordType {
         parent_type_id: TypeId,
