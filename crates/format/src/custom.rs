@@ -16,6 +16,10 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Parser, validador, tradutor canônico↔local e avaliador de formatos personalizados estilo Excel.
+//!
+//! Códigos personalizados são gravados no `.eda` em forma canônica (estilo Excel EN:
+//! `.` decimal, `,` milhar, `yyyy`, `[Red]`) e traduzidos para o idioma da UI na edição
+//! via `canonical_to_localized` / `localized_to_canonical` para que arquivos sejam portáveis.
 
 use crate::{format_decimal_with_locale, FormattedValue, NumberLocale};
 use nestor_core::{ColorRgba, Decimal, NaiveDate, Value};
@@ -101,6 +105,9 @@ pub fn validate_custom_format(canonical: &str) -> Result<(), CustomFormatError> 
 }
 
 /// Converte um código digitado no idioma da UI (`pt-BR` ou `en`) para a forma canônica invariante.
+///
+/// Literais entre aspas ficam intactos; apenas tokens fora de aspas (`aaaa`, cores,
+/// separadores vizinhos a `0`/`#`/`?`) são normalizados.
 #[must_use]
 pub fn localized_to_canonical(localized: &str, locale: NumberLocale) -> String {
     let is_pt = locale.decimal_sep == ',';

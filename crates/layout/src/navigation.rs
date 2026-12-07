@@ -16,6 +16,10 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Hit testing e navegação geométrica por direção visual com memória de linha/coluna âncora.
+//!
+//! A navegação por setas segue o alinhamento visual `(x, y)` na grade, não a ordem
+//! lógica da árvore: células pai podem ser mais altas que seus filhos, então `AnchorMemory`
+//! preserva a linha/coluna âncora ao atravessar blocos (`docs/02-interface-e-interacao.md`).
 
 use crate::columns::{ColumnLayout, LeafKind};
 use crate::metrics::{LayoutMetrics, ROW_HEIGHT};
@@ -139,6 +143,9 @@ struct NavItem {
 }
 
 /// Calcula o próximo alvo de foco por direção visual usando memória de âncora.
+///
+/// Gera um `ViewportPlan` local centrado no alvo atual para decidir o próximo foco
+/// pelas coordenadas reais, mantendo custo independente do total de registros.
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn move_visual(

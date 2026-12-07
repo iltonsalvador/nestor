@@ -16,6 +16,9 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Parser descendente recursivo com precedência padrão de planilhas.
+//!
+//! Mantém precedência `comparações < & < +/- < */÷ < ^ < % < unário` e registra
+//! o `Span` completo de cada nó composto para mensagens de erro precisas no editor.
 
 use crate::ast::{
     BinaryOp, FormulaLocale, ParsedExprKind, ParsedLiteral, ParsedNode, Span, UnaryOp,

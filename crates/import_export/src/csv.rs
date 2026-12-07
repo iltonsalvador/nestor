@@ -16,6 +16,10 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Importação e exportação tabular em CSV (RFC 4180).
+//!
+//! Como CSV é plano, a importação cria um único tipo raiz e a exportação extrai
+//! apenas o bloco selecionado, listando blocos omitidos em `omitted_relations`
+//! (`docs/05-persistencia-e-intercambio.md`).
 
 use crate::ImportExportError;
 use nestor_core::{
@@ -234,6 +238,8 @@ pub fn export_csv_block(
         let Some(_rec) = doc.record(rid) else {
             continue;
         };
+        // Em colunas calculadas, avalia a fórmula (ou exceção) para exportar valores
+        // visíveis, nunca células vazias de `scalar_values`.
         let mut cells = Vec::with_capacity(scalar_fields.len());
         for f in &scalar_fields {
             let sk = f.scalar_kind().unwrap_or(ScalarKind::Text);

@@ -16,6 +16,10 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Motor de aplicação de operações e histórico unificado de desfazer/refazer.
+//!
+//! Armazena apenas deltas locais (`InverseAction`) em vez de clonar o `Document`
+//! inteiro a cada edição, mantendo baixo custo de memória mesmo com 100k+ registros
+//! (`docs/03-modelo-e-arquitetura.md`).
 
 use crate::document::Document;
 use crate::format_model::Format;
@@ -24,6 +28,7 @@ use crate::operation::{ChangeInvalidation, DataOp, FormatOp, Operation, SchemaOp
 use crate::record::RecordSubtree;
 use crate::schema::{
     ColumnGroup, CustomFormatDef, FieldDef, FieldKind, ListOption, SchemaError, TypeDef,
+    UniquePolicy, UniqueScope,
 };
 use crate::value::{CellOverride, Value};
 use std::collections::HashMap;
@@ -142,6 +147,12 @@ enum InverseAction {
         field_id: FieldId,
         old_options: Vec<ListOption>,
     },
+    RestoreFieldUniqueness {
+        type_id: TypeId,
+        field_id: FieldId,
+        old_policy: UniquePolicy,
+        old_scope: UniqueScope,
+    },
     RestoreCustomFormats {
         old_formats: Vec<CustomFormatDef>,
     },
@@ -223,7 +234,8 @@ impl UndoHistory {
         if self.cursor < self.entries.len() {
             self.entries.truncate(self.cursor);
             if self.saved_cursor > self.cursor {
-                // O ponto salvo foi descartado por um novo ramo de edições.
+                // O ponto salvo foi descartado por um novo ramo de edições; usar `usize::MAX`
+                // garante que `is_dirty()` permaneça verdadeiro até um novo salvamento.
                 self.saved_cursor = usize::MAX;
             }
         }
@@ -282,7 +294,7 @@ fn apply_forward(
                         total_invalidation.merge(ci);
                     }
                     Err(e) => {
-                        // Rollback das sub-operações já aplicadas neste lote.
+                        // Rollback das sub-operações já aplicadas neste lote para manter atomicidade.
                         for applied in invs.into_iter().rev() {
                             let _ = apply_inverse(doc, &applied);
                         }
@@ -1124,6 +1136,36 @@ fn apply_schema_forward(
                 },
             ))
         }
+        SchemaOp::SetFieldUniqueness {
+            type_id,
+            field_id,
+            unique_policy,
+            unique_scope,
+        } => {
+            let td = doc
+                .schema
+                .type_def_mut(*type_id)
+                .ok_or(OperationError::Schema(SchemaError::TypeNotFound(*type_id)))?;
+            let f = td.field_mut(*field_id).ok_or(OperationError::Schema(
+                SchemaError::FieldNotFound(*field_id, *type_id),
+            ))?;
+            let old_policy = f.unique_policy;
+            let old_scope = f.unique_scope;
+            f.unique_policy = *unique_policy;
+            f.unique_scope = *unique_scope;
+            Ok((
+                InverseAction::RestoreFieldUniqueness {
+                    type_id: *type_id,
+                    field_id: *field_id,
+                    old_policy,
+                    old_scope,
+                },
+                ChangeInvalidation {
+                    touched_fields: vec![*field_id],
+                    ..Default::default()
+                },
+            ))
+        }
         SchemaOp::AddCustomFormat(def) => {
             if def.name.trim().is_empty() {
                 return Err(OperationError::Schema(SchemaError::EmptyName));
@@ -1546,6 +1588,25 @@ fn apply_inverse(
                 .and_then(|td| td.field_mut(*field_id))
             {
                 f.list_options = old_options.clone();
+            }
+            Ok(ChangeInvalidation {
+                touched_fields: vec![*field_id],
+                ..Default::default()
+            })
+        }
+        InverseAction::RestoreFieldUniqueness {
+            type_id,
+            field_id,
+            old_policy,
+            old_scope,
+        } => {
+            if let Some(f) = doc
+                .schema
+                .type_def_mut(*type_id)
+                .and_then(|td| td.field_mut(*field_id))
+            {
+                f.unique_policy = *old_policy;
+                f.unique_scope = *old_scope;
             }
             Ok(ChangeInvalidation {
                 touched_fields: vec![*field_id],

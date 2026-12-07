@@ -16,6 +16,9 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Tipo de avaliação do motor de fórmulas (`EvalValue`), separado do `Value` persistido (F29).
+//!
+//! Inclui `Error(FormulaError)` e `List(Vec<EvalValue>)` para avaliação intermediária e
+//! propagação de erros sem poluir os valores armazenados no `Document` (`docs/07-formulas.md`).
 
 use crate::error::FormulaError;
 use nestor_core::{format_duration_hms, format_time_hms, Decimal, NaiveDate, Value};
@@ -39,7 +42,10 @@ pub enum EvalValue {
     List(Vec<EvalValue>),
 }
 
-/// Chave hashável para índice de correspondência exata ($O(1)$ em `BUSCAR` e `SOMASE`).
+/// Chave hashável para índice de correspondência exata (`O(1)` em `BUSCAR` e `SOMASE`).
+///
+/// Textos são normalizados em minúsculas na construção da chave (`to_lookup_key`) para
+/// que buscas exatas sejam case-insensitive como em planilhas.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum LookupKey {
     Null,

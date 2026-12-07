@@ -16,6 +16,10 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Grade mestre-detalhe customizada com virtualização em dois eixos e interação padrão Excel.
+//!
+//! Desenha cabeçalhos fixos, faixas, células e barras diretamente via `egui::Painter`
+//! sobre o `ViewportPlan` em vez de instanciar milhares de widgets `egui`, garantindo
+//! 60 fps com 100k+ registros e controle exato de clipping e foco (`docs/04-grade-layout-e-desempenho.md`).
 
 use crate::formula_ui::FormulaTarget;
 use crate::icons::{draw_icon, Icon};
@@ -344,6 +348,16 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
         }
         if val.is_invalid() || eval_err.is_some() {
             body_painter.rect_filled(cell_rect, egui::CornerRadius::ZERO, pal.invalid_bg);
+        } else if app.merge_highlight_cells.contains(&cell.address)
+            || app
+                .merge_highlight_records
+                .contains(&cell.address.record_id)
+        {
+            body_painter.rect_filled(
+                cell_rect,
+                egui::CornerRadius::ZERO,
+                pal.accent.linear_multiply(0.14),
+            );
         }
         if selected_set.contains(&cell.address) {
             body_painter.rect_filled(cell_rect, egui::CornerRadius::ZERO, pal.selection_fill);
@@ -829,6 +843,8 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
             _ => None,
         })
         .collect();
+    // A pista esquerda é fixa na vertical (`body_rect.top()..bottom()`) para manter o
+    // nome do bloco recolhido legível ao rolar centenas de linhas, acompanhando apenas `scroll_x`.
     for (col_x, col_w, child_type, title) in collapsed_cols {
         let (label_w, _) = collapsed_block_lane_widths(col_w);
         let sx = body_rect.left() + col_x - app.scroll_x;
@@ -840,6 +856,8 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
         if vis_label_rect.width() <= 0.5 || vis_label_rect.height() <= 0.5 {
             continue;
         }
+        // Verifica `pointer_hits_grid_layer` para que tooltips da grade pintada manualmente
+        // não disparem através de popovers ou menus abertos em camadas superiores do egui.
         let is_hovered = !overlay_open
             && hpos_opt.is_some_and(|p| vis_label_rect.contains(p))
             && hpos_opt.is_some_and(|p| pointer_hits_grid_layer(ui.ctx(), grid_layer_id, p));
@@ -2757,6 +2775,8 @@ fn draw_inline_cell_editor(
     let mut toggle_mode = false;
     let mut committed_in_lost_focus = false;
 
+    // Editor inline em `Area` Foreground com ID fixo para preservar foco e cursor entre
+    // frames no modo imediato do egui enquanto o corpo da grade usa apenas `Painter`.
     egui::Area::new(egui::Id::new("inline_cell_editor"))
         .order(egui::Order::Foreground)
         .fixed_pos(editor_rect.min)

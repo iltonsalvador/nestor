@@ -16,6 +16,10 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! AST bruto (com spans para editor) e AST compilado com IDs estáveis.
+//!
+//! A separação entre `ParsedNode` (nomes e spans em bytes para colorização e autocomplete)
+//! e `CompiledExpr` (`FieldId`/`TypeId` resolvidos) permite renomear colunas sem quebrar
+//! fórmulas salvas em forma canônica (`docs/07-formulas.md`).
 
 use crate::catalog::FuncId;
 use crate::error::FormulaError;
@@ -111,6 +115,10 @@ pub struct ParsedNode {
     pub kind: ParsedExprKind,
 }
 
+/// Referência resolvida a coluna ou coleção no `CompiledExpr`.
+///
+/// `UnresolvedRef` preserva fórmulas cujo alvo foi excluído do schema para que exibam
+/// `#REF!` em vez de perder o restante da expressão.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FieldRef {
     SameRow(FieldId),

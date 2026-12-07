@@ -16,6 +16,10 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Barra de status inferior com endereço, contagens, resumo rápido e avisos.
+//!
+//! Exibe métricas da seleção (`Soma`, `Média`, `Contagem`) e alertas não bloqueantes
+//! (como arquivo em pasta sincronizada/rede) sem interromper o fluxo de edição
+//! (`docs/02-interface-e-interacao.md`).
 
 use crate::icons::{draw_icon, Icon};
 use crate::prefs::{MAX_UI_ZOOM, MIN_UI_ZOOM};
@@ -184,6 +188,12 @@ pub fn draw_status_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                         .clicked()
                 {
                     app.unhide_all_records();
+                }
+                if (!app.merge_highlight_cells.is_empty()
+                    || !app.merge_highlight_records.is_empty())
+                    && ui.small_button(&t.status_bar.clear_merge_hl_btn).clicked()
+                {
+                    app.clear_merge_highlights();
                 }
 
                 let formula_errs = app

@@ -16,6 +16,9 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Componente unificado de menus e popovers (padrão visual R71–R78).
+//!
+//! Garante altura fixa de linha, coluna reservada de ícone e posicionamento dentro
+//! da janela (`clamp_menu_pos`) em todos os menus contextuais e popovers (`docs/02-interface-e-interacao.md`).
 
 use crate::icons::{draw_icon, Icon};
 use crate::theme::Palette;

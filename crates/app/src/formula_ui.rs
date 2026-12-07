@@ -16,6 +16,10 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Estado e componentes de UI para edição de fórmulas (autocompletar, assinatura, catálogo `fx` e ajuda `F1`).
+//!
+//! Centraliza a sessão de fórmula compartilhada entre a barra de endereço e o editor
+//! inline da grade para que colorização, spans de autocompletar e clique em células
+//! (`click-to-ref`) funcionem de forma idêntica (`docs/07-formulas.md`).
 
 use crate::menu::{
     clamp_menu_pos, menu_section_label, menu_separator, menu_surface_frame, primary_green_button,

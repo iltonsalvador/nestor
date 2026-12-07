@@ -16,6 +16,9 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Estruturas de formatação compartilhadas entre núcleo, persistência e formatação.
+//!
+//! Cada campo de `Format` é `Option` para que a formatação por célula sobrescreva
+//! seletivamente apenas as propriedades alteradas em relação à coluna (`docs/03-modelo-e-arquitetura.md`).
 
 use serde::{Deserialize, Serialize};
 
@@ -173,6 +176,9 @@ impl Format {
     }
 
     /// Combina esta formatação sobre uma base, preservando propriedades definidas aqui.
+    ///
+    /// Aplicado na ordem `célula.over(coluna)` para que a exceção pontual vença sem
+    /// perder as demais regras da coluna.
     #[must_use]
     pub fn over(&self, base: &Self) -> Self {
         Self {

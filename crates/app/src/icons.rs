@@ -16,6 +16,9 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Ícones vetoriais nativos desenhados via `egui::Painter` (nítidos em qualquer DPI).
+//!
+//! Evita dependência de fontes de ícones externas ou sprites rasterizados na Ribbon e
+//! menus, desenhando primitivas geométricas alinhadas à grade de pixels.
 
 use egui::{pos2, vec2, Color32, CornerRadius, Painter, Pos2, Rect, Shape, Stroke, StrokeKind};
 

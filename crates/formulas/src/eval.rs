@@ -16,6 +16,10 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Avaliador incremental, `EvalCache`, índice hash O(1) para `BUSCAR`/`TUDO` e execução das funções (F11–F19, F27–F33).
+//!
+//! Avalia células sob demanda com memoização em memória (`RwLock<EvalCacheState>`),
+//! protegendo contra recursão cíclica em tempo de execução e invalidando seletivamente
+//! apenas os campos dependentes no DAG (`docs/07-formulas.md`).
 #![allow(clippy::too_many_arguments)]
 
 use crate::ast::{BinaryOp, CompiledExpr, FieldRef, FormulaLocale, UnaryOp};
@@ -34,6 +38,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
 
 /// Abstração de visibilidade (desacopla `nestor-formulas` de `nestor-view`).
+///
+/// Permite que funções `*VISÍVEIS` (`SOMA.VISÍVEIS`, `CONTAR.VISÍVEIS`, etc.)
+/// consultem apenas registros aprovados pelo filtro atual sem criar dependência
+/// circular entre `nestor-formulas` e `nestor-view`.
 pub trait VisibilityScope {
     fn visible_roots<'a>(&'a self, doc: &'a Document) -> &'a [RecordId];
     fn visible_children<'a>(
@@ -94,6 +102,10 @@ impl Default for EvalCacheState {
     }
 }
 
+/// Cache em memória de expressões compiladas, valores avaliados e índices de busca.
+///
+/// Não é persistido no `.eda` v4; usa `RwLock` interno para permitir leitura/preenchimento
+/// preguiçoso durante a renderização da grade sem exigir `&mut self` na UI.
 #[derive(Debug, Default)]
 pub struct EvalCache {
     inner: RwLock<EvalCacheState>,

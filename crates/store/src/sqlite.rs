@@ -16,13 +16,18 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Implementação SQLite do `Store` com esquema normalizado, escrita atômica e recuperação.
+//!
+//! Persiste schema, registros, valores escalares, `cell_formats`, `cell_overrides` e
+//! `saved_views` em arquivo `.eda` (v4). Valores calculados de colunas com fórmula não
+//! são gravados em `scalar_values` e são recalculados na abertura (`docs/05-persistencia-e-intercambio.md`,
+//! `docs/07-formulas.md`).
 
 use crate::{Store, StoreError, DOCUMENT_MODE_LOCAL, FORMAT_VERSION, SQLITE_APP_ID};
 use nestor_core::{
     format_duration_hms, format_time_hms, parse_datetime_value, parse_duration_seconds,
     parse_raw_for_kind, parse_time_seconds, CellAddress, CellOverride, ColumnGroup, ColumnGroupId,
     CustomFormatDef, CustomFormatId, Document, FieldDef, FieldId, FieldKind, Format, ListOption,
-    RecordId, RecordSubtree, ScalarKind, Schema, TypeDef, TypeId, Value,
+    RecordId, RecordSubtree, ScalarKind, Schema, TypeDef, TypeId, UniquePolicy, UniqueScope, Value,
 };
 use nestor_view::ViewState;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -47,6 +52,9 @@ impl SqliteStore {
         PathBuf::from(os)
     }
 
+    /// Escreve o documento em `<path>.tmp` com `synchronous = FULL`, valida com
+    /// `PRAGMA integrity_check` e só então substitui o destino, evitando perda de dados
+    /// caso haja falha no meio do salvamento.
     fn write_sqlite_atomic(
         &self,
         path: &Path,
@@ -67,7 +75,7 @@ impl SqliteStore {
                  PRAGMA foreign_keys = ON;
                  PRAGMA synchronous = FULL;"
             ))?;
-            create_schema_v4(&conn)?;
+            create_schema_v5(&conn)?;
 
             let tx = conn.transaction()?;
             tx.execute(
@@ -105,8 +113,8 @@ impl SqliteStore {
                         .map(f64::from)
                         .or_else(|| view.column_widths.get(&f.id).map(|w| f64::from(*w)));
                     tx.execute(
-                        "INSERT INTO fields (id, type_id, position, name, kind, scalar_kind, item_type_id, format_json, width, list_options_json, formula_canonical)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                        "INSERT INTO fields (id, type_id, position, name, kind, scalar_kind, item_type_id, format_json, width, list_options_json, formula_canonical, unique_policy, unique_scope)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                         params![
                             f.id.to_string(),
                             tid.to_string(),
@@ -119,6 +127,8 @@ impl SqliteStore {
                             width_val,
                             list_opts_json,
                             f.formula.as_deref(),
+                            unique_policy_to_str(f.unique_policy),
+                            unique_scope_to_str(f.unique_scope),
                         ],
                     )?;
                 }
@@ -220,6 +230,45 @@ impl SqliteStore {
                 params![view_json],
             )?;
 
+            // Perfis e histórico de importação (.eda v5)
+            for p in &doc.import_profiles {
+                tx.execute(
+                    "INSERT INTO perfis_importacao (id, nome, tipo, bloco_destino, criado_em, atualizado_em, versao_formato, config)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        p.id,
+                        p.name,
+                        p.kind,
+                        p.target_block,
+                        p.created_at,
+                        p.updated_at,
+                        i64::from(p.format_version),
+                        p.config_json,
+                    ],
+                )?;
+            }
+            for h in &doc.import_history {
+                let blocks_json = serde_json::to_string(&h.target_blocks)?;
+                tx.execute(
+                    "INSERT INTO historico_importacoes (id, ocorrido_em, arquivo_origem, modo, blocos_destino, novos, atualizados, excluidos, ignorados, erros, perfil_usado, backup_arquivo)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    params![
+                        h.id,
+                        h.occurred_at,
+                        h.source_file,
+                        h.mode,
+                        blocks_json,
+                        h.inserted as i64,
+                        h.updated as i64,
+                        h.deleted as i64,
+                        h.ignored as i64,
+                        h.errors as i64,
+                        h.profile_used.as_deref(),
+                        h.backup_file.as_deref(),
+                    ],
+                )?;
+            }
+
             tx.commit()?;
 
             let check: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
@@ -234,6 +283,7 @@ impl SqliteStore {
             return Err(err);
         }
 
+        // No Windows `fs::rename` falha se o destino já existir; remove antes do rename.
         #[cfg(target_os = "windows")]
         {
             if path.exists() {
@@ -249,6 +299,8 @@ impl SqliteStore {
     }
 
     fn read_sqlite(&self, path: &Path) -> Result<(Document, ViewState), StoreError> {
+        // Verifica assinatura mágica SQLite + `application_id` antes de consultar tabelas
+        // para rejeitar arquivos arbitrários ou de outros aplicativos com falha clara.
         verify_sqlite_header(path)?;
         let conn = Connection::open(path)?;
 
@@ -309,6 +361,8 @@ impl SqliteStore {
         let has_width_col = fields_has_column(&conn, "width")?;
         let has_list_opts_col = fields_has_column(&conn, "list_options_json")?;
         let has_formula_col = fields_has_column(&conn, "formula_canonical")?;
+        let has_unique_policy_col = fields_has_column(&conn, "unique_policy")?;
+        let has_unique_scope_col = fields_has_column(&conn, "unique_scope")?;
         {
             let width_expr = if has_width_col { "width" } else { "NULL" };
             let opts_expr = if has_list_opts_col {
@@ -321,8 +375,18 @@ impl SqliteStore {
             } else {
                 "NULL"
             };
+            let uniq_pol_expr = if has_unique_policy_col {
+                "unique_policy"
+            } else {
+                "NULL"
+            };
+            let uniq_scope_expr = if has_unique_scope_col {
+                "unique_scope"
+            } else {
+                "NULL"
+            };
             let sql = format!(
-                "SELECT id, type_id, name, kind, scalar_kind, item_type_id, format_json, {width_expr}, {opts_expr}, {formula_expr}
+                "SELECT id, type_id, name, kind, scalar_kind, item_type_id, format_json, {width_expr}, {opts_expr}, {formula_expr}, {uniq_pol_expr}, {uniq_scope_expr}
                  FROM fields ORDER BY type_id, position ASC"
             );
             let mut stmt = conn.prepare(&sql)?;
@@ -338,6 +402,8 @@ impl SqliteStore {
                     r.get::<_, Option<f64>>(7)?,
                     r.get::<_, Option<String>>(8)?,
                     r.get::<_, Option<String>>(9)?,
+                    r.get::<_, Option<String>>(10)?,
+                    r.get::<_, Option<String>>(11)?,
                 ))
             })?;
             for row in rows {
@@ -352,6 +418,8 @@ impl SqliteStore {
                     width_opt,
                     list_opts_json_opt,
                     formula_opt,
+                    uniq_pol_opt,
+                    uniq_scope_opt,
                 ) = row?;
                 let fid = FieldId::parse_str(&id_s)
                     .map_err(|_| StoreError::CorruptedDocument("field_id inválido".into()))?;
@@ -385,6 +453,8 @@ impl SqliteStore {
                     .filter(|w| w.is_finite() && *w > 0.0)
                     .map(|w| w.round().clamp(48.0, 600.0) as u32);
                 let formula = formula_opt.filter(|s| !s.trim().is_empty());
+                let unique_policy = str_to_unique_policy(uniq_pol_opt.as_deref());
+                let unique_scope = str_to_unique_scope(uniq_scope_opt.as_deref());
                 if let Some(td) = types.get_mut(&tid) {
                     td.fields.push(FieldDef {
                         id: fid,
@@ -394,6 +464,8 @@ impl SqliteStore {
                         width,
                         list_options,
                         formula,
+                        unique_policy,
+                        unique_scope,
                     });
                 }
             }
@@ -631,6 +703,58 @@ impl SqliteStore {
             }
         }
 
+        // Perfis e histórico de importação (v5)
+        if table_exists(&conn, "perfis_importacao")? {
+            let mut stmt = conn.prepare(
+                "SELECT id, nome, tipo, bloco_destino, criado_em, atualizado_em, versao_formato, config
+                 FROM perfis_importacao ORDER BY nome ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(nestor_core::ImportProfileRecord {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    kind: r.get(2)?,
+                    target_block: r.get(3)?,
+                    created_at: r.get(4)?,
+                    updated_at: r.get(5)?,
+                    format_version: r.get::<_, i64>(6)?.max(1) as u32,
+                    config_json: r.get(7)?,
+                })
+            })?;
+            for row in rows {
+                doc.import_profiles.push(row?);
+            }
+        }
+
+        if table_exists(&conn, "historico_importacoes")? {
+            let mut stmt = conn.prepare(
+                "SELECT id, ocorrido_em, arquivo_origem, modo, blocos_destino, novos, atualizados, excluidos, ignorados, erros, perfil_usado, backup_arquivo
+                 FROM historico_importacoes ORDER BY ocorrido_em DESC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                let blocks_raw: String = r.get(4)?;
+                let target_blocks: Vec<String> =
+                    serde_json::from_str(&blocks_raw).unwrap_or_default();
+                Ok(nestor_core::ImportHistoryEntry {
+                    id: r.get(0)?,
+                    occurred_at: r.get(1)?,
+                    source_file: r.get(2)?,
+                    mode: r.get(3)?,
+                    target_blocks,
+                    inserted: r.get::<_, i64>(5)?.max(0) as usize,
+                    updated: r.get::<_, i64>(6)?.max(0) as usize,
+                    deleted: r.get::<_, i64>(7)?.max(0) as usize,
+                    ignored: r.get::<_, i64>(8)?.max(0) as usize,
+                    errors: r.get::<_, i64>(9)?.max(0) as usize,
+                    profile_used: r.get(10)?,
+                    backup_file: r.get(11)?,
+                })
+            })?;
+            for row in rows {
+                doc.import_history.push(row?);
+            }
+        }
+
         let view_json: Option<String> = conn
             .query_row(
                 "SELECT view_json FROM saved_views WHERE name = 'default'",
@@ -718,7 +842,7 @@ fn table_exists(conn: &Connection, table: &str) -> Result<bool, StoreError> {
     Ok(exists.is_some())
 }
 
-fn create_schema_v4(conn: &Connection) -> Result<(), StoreError> {
+fn create_schema_v5(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(
         "CREATE TABLE document_meta (
             id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -742,7 +866,9 @@ fn create_schema_v4(conn: &Connection) -> Result<(), StoreError> {
             format_json TEXT NOT NULL,
             width REAL,
             list_options_json TEXT,
-            formula_canonical TEXT
+            formula_canonical TEXT,
+            unique_policy TEXT,
+            unique_scope TEXT
         );
         CREATE TABLE column_groups (
             id TEXT PRIMARY KEY,
@@ -789,9 +915,63 @@ fn create_schema_v4(conn: &Connection) -> Result<(), StoreError> {
         CREATE TABLE saved_views (
             name TEXT PRIMARY KEY,
             view_json TEXT NOT NULL
+        );
+        CREATE TABLE perfis_importacao (
+            id TEXT PRIMARY KEY,
+            nome TEXT NOT NULL,
+            tipo TEXT NOT NULL,
+            bloco_destino TEXT NOT NULL,
+            criado_em TEXT NOT NULL,
+            atualizado_em TEXT NOT NULL,
+            versao_formato INTEGER NOT NULL,
+            config TEXT NOT NULL
+        );
+        CREATE TABLE historico_importacoes (
+            id TEXT PRIMARY KEY,
+            ocorrido_em TEXT NOT NULL,
+            arquivo_origem TEXT NOT NULL,
+            modo TEXT NOT NULL,
+            blocos_destino TEXT NOT NULL,
+            novos INTEGER NOT NULL,
+            atualizados INTEGER NOT NULL,
+            excluidos INTEGER NOT NULL,
+            ignorados INTEGER NOT NULL,
+            erros INTEGER NOT NULL,
+            perfil_usado TEXT,
+            backup_arquivo TEXT
         );",
     )?;
     Ok(())
+}
+
+const fn unique_policy_to_str(policy: UniquePolicy) -> &'static str {
+    match policy {
+        UniquePolicy::None => "none",
+        UniquePolicy::Warn => "warn",
+        UniquePolicy::Enforce => "enforce",
+    }
+}
+
+fn str_to_unique_policy(raw: Option<&str>) -> UniquePolicy {
+    match raw.unwrap_or("none") {
+        "warn" => UniquePolicy::Warn,
+        "enforce" => UniquePolicy::Enforce,
+        _ => UniquePolicy::None,
+    }
+}
+
+const fn unique_scope_to_str(scope: UniqueScope) -> &'static str {
+    match scope {
+        UniqueScope::Block => "block",
+        UniqueScope::WithinParent => "within_parent",
+    }
+}
+
+fn str_to_unique_scope(raw: Option<&str>) -> UniqueScope {
+    match raw.unwrap_or("block") {
+        "within_parent" => UniqueScope::WithinParent,
+        _ => UniqueScope::Block,
+    }
 }
 
 fn write_record_subtree(
@@ -821,6 +1001,8 @@ fn write_record_subtree(
         if val.is_null() {
             continue;
         }
+        // Colunas calculadas derivam de `formula_canonical` + `cell_overrides`; ignorar
+        // `scalar_values` evita persistir resultados defasados no `.eda` v4.
         if doc
             .schema
             .find_field(fid)
@@ -1272,6 +1454,102 @@ mod tests {
         bak.push(".bak");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&v3_path);
+        let _ = fs::remove_file(PathBuf::from(bak));
+    }
+
+    #[test]
+    fn sqlite_v5_persists_uniqueness_profiles_history_and_migrates_v4() {
+        let store = SqliteStore;
+        let path = temp_file("v5_roundtrip");
+        let (mut doc, ids) = build_demo_document();
+        {
+            let f = doc
+                .schema
+                .type_def_mut(ids.root_type)
+                .unwrap()
+                .field_mut(ids.ped_cliente)
+                .unwrap();
+            f.unique_policy = UniquePolicy::Enforce;
+            f.unique_scope = UniqueScope::WithinParent;
+        }
+        doc.import_profiles.push(nestor_core::ImportProfileRecord {
+            id: "prof-1".into(),
+            name: "Reimportar vendas".into(),
+            kind: "import".into(),
+            target_block: ids.root_type.to_string(),
+            created_at: "2026-06-01T10:00:00Z".into(),
+            updated_at: "2026-06-01T10:00:00Z".into(),
+            format_version: 1,
+            config_json: "{\"mode\":\"merge\"}".into(),
+        });
+        doc.import_history.push(nestor_core::ImportHistoryEntry {
+            id: "hist-1".into(),
+            occurred_at: "2026-06-01T10:05:00Z".into(),
+            source_file: "vendas.xlsx".into(),
+            mode: "incrementar".into(),
+            target_blocks: vec!["Pedido".into()],
+            inserted: 12,
+            updated: 0,
+            deleted: 0,
+            ignored: 1,
+            errors: 0,
+            profile_used: Some("Reimportar vendas".into()),
+            backup_file: None,
+        });
+
+        let view = ViewState::new();
+        store.save(&path, &doc, &view).unwrap();
+        let (loaded, _) = store.load(&path).unwrap();
+        let lf = loaded.schema.find_field(ids.ped_cliente).unwrap().1;
+        assert_eq!(lf.unique_policy, UniquePolicy::Enforce);
+        assert_eq!(lf.unique_scope, UniqueScope::WithinParent);
+        assert_eq!(loaded.import_profiles.len(), 1);
+        assert_eq!(loaded.import_profiles[0].name, "Reimportar vendas");
+        assert_eq!(loaded.import_history.len(), 1);
+        assert_eq!(loaded.import_history[0].inserted, 12);
+
+        // Simula banco v4 sem colunas unique_* nem tabelas v5.
+        let v4_path = temp_file("v4_migrate");
+        {
+            let conn = Connection::open(&v4_path).unwrap();
+            conn.execute_batch(&format!(
+                "PRAGMA application_id = {SQLITE_APP_ID};
+                 CREATE TABLE document_meta (id INTEGER PRIMARY KEY CHECK (id = 1), format_version INTEGER NOT NULL, mode TEXT NOT NULL, title TEXT NOT NULL, root_type_id TEXT NOT NULL);
+                 CREATE TABLE record_types (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+                 CREATE TABLE fields (id TEXT PRIMARY KEY, type_id TEXT NOT NULL, position INTEGER NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, scalar_kind TEXT, item_type_id TEXT, format_json TEXT NOT NULL, width REAL, list_options_json TEXT, formula_canonical TEXT);
+                 CREATE TABLE records (id TEXT PRIMARY KEY, type_id TEXT NOT NULL, parent_id TEXT, parent_field_id TEXT, position INTEGER NOT NULL);
+                 CREATE TABLE scalar_values (record_id TEXT NOT NULL, field_id TEXT NOT NULL, value_kind TEXT NOT NULL, value_text TEXT NOT NULL, invalid_target TEXT, PRIMARY KEY (record_id, field_id));
+                 CREATE TABLE cell_formats (record_id TEXT NOT NULL, field_id TEXT NOT NULL, format_json TEXT NOT NULL, PRIMARY KEY (record_id, field_id));
+                 CREATE TABLE cell_overrides (record_id TEXT NOT NULL, field_id TEXT NOT NULL, override_kind TEXT NOT NULL, value_kind TEXT, value_text TEXT NOT NULL, invalid_target TEXT, PRIMARY KEY (record_id, field_id));
+                 CREATE TABLE saved_views (name TEXT PRIMARY KEY, view_json TEXT NOT NULL);"
+            ))
+            .unwrap();
+            conn.execute(
+                "INSERT INTO document_meta (id, format_version, mode, title, root_type_id) VALUES (1, 4, 'local', 'V4', ?1)",
+                params![ids.root_type.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO record_types (id, name) VALUES (?1, 'Pedido')",
+                params![ids.root_type.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO fields (id, type_id, position, name, kind, scalar_kind, item_type_id, format_json, width, list_options_json, formula_canonical) VALUES (?1, ?2, 0, 'Cliente', 'scalar', 'text', NULL, '{}', 160.0, NULL, NULL)",
+                params![ids.ped_cliente.to_string(), ids.root_type.to_string()],
+            )
+            .unwrap();
+        }
+        let (migrated_v4, _) = store.load(&v4_path).unwrap();
+        assert_eq!(migrated_v4.title, "V4");
+        assert!(migrated_v4.import_profiles.is_empty());
+        assert!(migrated_v4.import_history.is_empty());
+        let mut bak = v4_path.as_os_str().to_os_string();
+        bak.push(".bak");
+        assert!(PathBuf::from(&bak).exists());
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&v4_path);
         let _ = fs::remove_file(PathBuf::from(bak));
     }
 }

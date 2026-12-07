@@ -16,6 +16,9 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Script de build para embutir metadados da aplicação e licenças a partir de `Cargo.lock`.
+//!
+//! Também inclui `src/app_icon.rs` em builds `windows-msvc` para gerar o recurso
+//! `.res` (`RT_ICON` / `RT_GROUP_ICON`) vinculado diretamente ao executável `nestor.exe`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;

@@ -16,6 +16,9 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Galeria de componentes de menu/popovers para validação visual nos temas claro/escuro (R89).
+//!
+//! Ativada com `--dev-gallery` para inspecionar lado a lado a renderização de menus,
+//! separadores e botões primários/secundários nos dois temas sem navegar por diálogos.
 
 use crate::icons::Icon;
 use crate::menu::{

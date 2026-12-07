@@ -16,6 +16,9 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Fenwick Tree (Binary Indexed Tree) em inteiros para localização O(log n) de faixas por Y.
+//!
+//! Permite encontrar o primeiro registro raiz visível e propagar alterações de altura
+//! em O(log n) sem recalcular prefixos de 100k registros (`docs/04-grade-layout-e-desempenho.md`).
 
 #[derive(Clone, Debug, Default)]
 pub struct FenwickTree {

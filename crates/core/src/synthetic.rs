@@ -16,6 +16,9 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Geradores de documento de exemplo e datasets sintéticos para benchmark.
+//!
+//! Fornece schemas determinísticos (IDs fixos via `from_u128`) para os modos `--demo`
+//! e `--bench` (100k registros e faixas gigantes com milhares de filhos).
 
 use crate::date::NaiveDate;
 use crate::decimal::Decimal;

@@ -16,6 +16,10 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Aritmética decimal exata sem ponto flutuante binário (`f64`).
+//!
+//! Valores numéricos são armazenados como `mantissa * 10^-scale` (com `i128` e
+//! `scale <= 18`) para evitar desvios de arredondamento em somas e valores financeiros;
+//! `f64` é usado apenas pontualmente em funções não lineares de fórmula (`to_f64`).
 
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -223,6 +227,9 @@ impl Decimal {
     }
 
     /// Interpreta entrada de usuário pt-BR, en-US ou canônica (aceita `R$`, `US$`, `$`, espaços, `.` e `,`).
+    ///
+    /// Quando `.` e `,` coexistem, o último separador define a casa decimal; com apenas
+    /// um tipo de separador repetido (ex.: `1.000.000`), assume-se separador de milhar.
     pub fn parse_user_input(raw: &str) -> Result<Self, DecimalError> {
         let mut s = raw.trim().to_string();
         if s.is_empty() {
@@ -381,7 +388,8 @@ impl Ord for Decimal {
         if let (Ok(a), Ok(b)) = (self.rescaled(target), other.rescaled(target)) {
             return a.cmp(&b);
         }
-        // Fallback sem overflow comparando parte inteira e fração normalizada.
+        // Fallback sem overflow comparando parte inteira e fração normalizada:
+        // diferenças extremas de escala (ex.: 1e30 vs 1e-18) podem estourar `i128` ao reescalar.
         let sign = (self.mantissa.signum()).cmp(&other.mantissa.signum());
         if sign != Ordering::Equal {
             return sign;

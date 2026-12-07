@@ -16,6 +16,9 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Grafo de dependências por coluna (DAG), detecção de ciclos e metadados de invalidação (F27).
+//!
+//! Permite rejeitar referências circulares na compilação (`#CICLO!`) e calcular apenas
+//! o fecho transitivo de colunas afetadas quando uma célula ou filtro muda (`docs/07-formulas.md`).
 
 use crate::ast::{CompiledExpr, FieldRef, FormulaLocale};
 use crate::catalog::func_meta;
@@ -33,6 +36,10 @@ pub struct ColumnMeta {
     pub all_blocks: HashSet<TypeId>,
 }
 
+/// Grafo dirigido acíclico de dependências entre colunas e coleções do schema.
+///
+/// Mantém arestas nos dois sentidos (`dependencies` e `dependents`) para validar
+/// ciclos em `O(V + E)` antes de gravar uma fórmula e propagar invalidação incremental.
 #[derive(Clone, Debug, Default)]
 pub struct DependencyGraph {
     /// `field_id -> colunas das quais `field_id` depende`.

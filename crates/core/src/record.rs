@@ -16,6 +16,9 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Estrutura de registro individual e snapshot recursivo de subárvore.
+//!
+//! Os registros formam uma árvore em `Document` via `parent` e `child_lists`, usando
+//! `RecordId` estáveis em vez de índices de linha para sobreviver a ordenação e filtros.
 
 use crate::ids::{FieldId, RecordId, TypeId};
 use crate::value::Value;
@@ -46,11 +49,16 @@ impl Record {
     }
 
     /// Retorna o valor escalar ou `Value::Null` quando ausente (semântica unificada de célula vazia).
+    ///
+    /// Devolve referência a `NULL_VALUE` estático para evitar alocações ao consultar células vazias.
     #[must_use]
     pub fn get_scalar(&self, field_id: FieldId) -> &Value {
         self.scalar_values.get(&field_id).unwrap_or(&NULL_VALUE)
     }
 
+    /// Define o valor de um campo escalar, removendo a chave quando `Value::Null`.
+    ///
+    /// Células vazias não são mantidas no `HashMap` para reduzir memória e tamanho no `.eda`.
     pub fn set_scalar(&mut self, field_id: FieldId, value: Value) {
         if value.is_null() {
             self.scalar_values.remove(&field_id);

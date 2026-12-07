@@ -16,6 +16,10 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Geração de colunas folha e cabeçalhos de blocos com clipping horizontal O(log C).
+//!
+//! Reserva espaço físico para blocos recolhidos (`CollapsedBlock`, 36–64 px) e grupos
+//! recolhidos no próprio fluxo horizontal de colunas para evitar widgets flutuantes e
+//! manter a rolagem horizontal consistente (`docs/04-grade-layout-e-desempenho.md`).
 
 use nestor_core::{ColumnGroupId, FieldId, ScalarKind, Schema, TypeId};
 use nestor_view::ViewState;
@@ -42,6 +46,9 @@ pub fn clamp_collapsed_block_width(width: f32) -> f32 {
 
 /// Divide a largura da coluna recolhida entre a pista do rótulo vertical (esquerda, ~20 px em 44 px)
 /// e a pista das pílulas de contagem (direita, ~24 px em 44 px).
+///
+/// A divisão no layout garante que o pintor desenhe o nome vertical fixo na pista
+/// esquerda enquanto apenas as pílulas acompanham a rolagem vertical (`docs/02-interface-e-interacao.md`).
 #[must_use]
 pub fn collapsed_block_lane_widths(total_width: f32) -> (f32, f32) {
     let w = clamp_collapsed_block_width(total_width);

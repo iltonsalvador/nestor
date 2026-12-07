@@ -16,6 +16,10 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Motor de visão não destrutiva: filtros, ordenação, agregações e seleção.
+//!
+//! Opera sem mutar `Document` nem alterar IDs estáveis. `ViewState` é serializado
+//! no `.eda` (`saved_views`), exceto `selection` (`#[serde(skip)]`) que existe apenas
+//! em memória (`docs/03-modelo-e-arquitetura.md`, `docs/04-grade-layout-e-desempenho.md`).
 
 pub mod aggregate;
 pub mod cache;
@@ -93,6 +97,9 @@ impl Selection {
 }
 
 /// Estado completo de visualização do documento (separado de schema e dados).
+///
+/// Mantém recolhimento, filtros, ordenação, agregações e larguras/alturas sem
+/// modificar o modelo; `selection` é descartada na serialização por ser transitória.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ViewState {
     pub collapsed_blocks: HashSet<FieldId>,

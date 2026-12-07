@@ -16,6 +16,9 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Ordenação não destrutiva por bloco.
+//!
+//! Reordena apenas os `RecordId` visíveis no `ViewCache` sem alterar a ordem física
+//! persistida em `Document`, mantendo erros ao fim e células vazias sempre por último.
 
 use nestor_core::{Document, FieldId, RecordId};
 use nestor_formulas::EvalValue;

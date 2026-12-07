@@ -16,6 +16,10 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Filtros básicos estilo Excel por coluna e coleção.
+//!
+//! Avaliados de baixo para cima em `ViewCache`: quando o operando numérico/data não
+//! converte para `ScalarKind`, faz fallback textual para não quebrar filtros digitados
+//! parcialmente (`docs/04-grade-layout-e-desempenho.md`).
 
 use nestor_core::{parse_raw_for_kind, NaiveDate, ScalarKind, Value};
 use serde::{Deserialize, Serialize};

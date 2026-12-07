@@ -16,6 +16,10 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Valores tipados de células, conversão reversível e ordenação.
+//!
+//! Separa o valor armazenado de sua formatação visual e preserva entradas inválidas
+//! em `Value::Invalid` para que alterações de tipo de coluna sejam reversíveis sem
+//! perda silenciosa de dados (`docs/03-modelo-e-arquitetura.md`).
 
 use crate::date::NaiveDate;
 use crate::decimal::Decimal;
@@ -24,6 +28,10 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
 /// Valor escalar armazenado em uma célula.
+///
+/// Subtipos temporais (`Date`, `Time`, `DateTime`, `Duration`) compartilham a coluna
+/// `ScalarKind::Date` no schema para permitir misturar/converter granularidades sem
+/// multiplicar tipos de coluna na interface.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Value {
     #[default]
@@ -49,6 +57,9 @@ pub enum Value {
 }
 
 /// Exceção explícita em célula de uma coluna calculada (F03).
+///
+/// Armazenada fora de `Record::scalar_values` para distinguir célula calculada
+/// normalmente (ausente no mapa) de célula sobrescrita manualmente (`docs/07-formulas.md`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CellOverride {
     Literal(Value),
@@ -170,6 +181,9 @@ impl Value {
     }
 
     /// Comparação determinística para ordenação (`Null` sempre por último em crescente).
+    ///
+    /// Células vazias ficam ao final por convenção tabular; textos usam `to_lowercase`
+    /// para ordenação case-insensitive previsível na grade.
     #[must_use]
     pub fn cmp_for_sort(&self, other: &Self) -> Ordering {
         match (self, other) {

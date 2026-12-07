@@ -16,6 +16,9 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Paleta de cores inspirada no Excel desktop (modos Claro e Escuro).
+//!
+//! Centraliza tokens semânticos de superfície, grupos de comandos da Ribbon e destaque
+//! sutil de parentesco (`related_row_*`) para manter contraste consistente em ambos os temas.
 
 use crate::fonts::UiFonts;
 use egui::Color32;

@@ -16,6 +16,10 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Virtualização nos dois eixos (raízes via Fenwick Tree + clipping intra-faixa O(log k)).
+//!
+//! Emite apenas faixas, células, barras de registro e pílulas que intersectam o
+//! retângulo visível, mantendo o custo de renderização proporcional à janela e não
+//! ao tamanho total do documento (`docs/04-grade-layout-e-desempenho.md`).
 
 use crate::columns::{ColumnLayout, LeafKind, RECORD_BAR_WIDTH};
 use crate::metrics::{LayoutMetrics, ROW_HEIGHT, SUBTOTAL_HEIGHT};
@@ -225,6 +229,7 @@ fn emit_record_visible(
                 });
             }
         }
+        // Mantém o texto da célula pai preso ao topo visível quando a faixa é mais alta que a janela.
         let sticky = y_top
             .max(scroll_y_i64)
             .min((y_bottom - ROW_HEIGHT).max(y_top));

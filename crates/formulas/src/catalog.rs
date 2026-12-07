@@ -16,6 +16,10 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Catálogo completo de funções (PT-BR, EN e forma canônica), assinaturas e ajuda `F1`.
+//!
+//! Centraliza nomes localizados, aridade e flags semânticas (`uses_visible_scope`,
+//! `uses_sibling_position`, `is_volatile`) para que compilador, DAG, autocompletar e
+//! avaliador compartilhem uma única fonte de verdade (`docs/07-formulas.md`).
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FuncCategory {

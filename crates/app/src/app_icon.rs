@@ -308,6 +308,185 @@ fn dist_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     (dx * dx + dy * dy).sqrt()
 }
 
+/// Codifica o ícone `size x size` em PNG RGBA válido usando blocos DEFLATE sem compressão.
+///
+/// Usa apenas `std` para evitar dependências extras e gerar os mesmos pixels de `render_rgba`
+/// para integração `hicolor` no Linux (Wayland/X11).
+#[allow(dead_code)]
+#[must_use]
+pub fn encode_png_rgba(size: u32) -> Vec<u8> {
+    let rgba = render_rgba(size);
+    let w = size as usize;
+    let row_bytes = 1 + w * 4;
+    let mut scanlines = Vec::with_capacity(row_bytes * w);
+    for y in 0..w {
+        scanlines.push(0); // filtro None
+        let start = y * w * 4;
+        scanlines.extend_from_slice(&rgba[start..start + w * 4]);
+    }
+
+    // Stream zlib (RFC 1950) com blocos stored (RFC 1951).
+    let mut zlib = Vec::with_capacity(scanlines.len() + 64);
+    zlib.push(0x78);
+    zlib.push(0x01);
+    let mut offset = 0usize;
+    while offset < scanlines.len() {
+        let end = (offset + 65_535).min(scanlines.len());
+        let block = &scanlines[offset..end];
+        let is_last = end == scanlines.len();
+        zlib.push(u8::from(is_last));
+        let len = block.len() as u16;
+        let nlen = !len;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&nlen.to_le_bytes());
+        zlib.extend_from_slice(block);
+        offset = end;
+    }
+    zlib.extend_from_slice(&adler32(&scanlines).to_be_bytes());
+
+    let mut png = Vec::with_capacity(64 + zlib.len());
+    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&size.to_be_bytes());
+    ihdr.extend_from_slice(&size.to_be_bytes());
+    ihdr.push(8); // bit depth
+    ihdr.push(6); // color type RGBA
+    ihdr.push(0); // compression
+    ihdr.push(0); // filter
+    ihdr.push(0); // interlace
+    push_png_chunk(&mut png, b"IHDR", &ihdr);
+    push_png_chunk(&mut png, b"IDAT", &zlib);
+    push_png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+#[allow(dead_code)]
+fn push_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(tag);
+    out.extend_from_slice(data);
+    let crc = crc32_png(tag, data);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+#[allow(dead_code)]
+fn crc32_png(tag: &[u8; 4], data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in tag.iter().chain(data.iter()) {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+#[allow(dead_code)]
+fn adler32(data: &[u8]) -> u32 {
+    const MOD: u32 = 65_521;
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &b in data {
+        s1 = (s1 + u32::from(b)) % MOD;
+        s2 = (s2 + s1) % MOD;
+    }
+    (s2 << 16) | s1
+}
+
+/// Garante no Linux (especialmente Wayland) que `app_id = "nestor"` tenha ícones
+/// `hicolor` e entrada `nestor.desktop` apontando para o mesmo ícone rasterizado.
+///
+/// Em Wayland o compositor ignora `ViewportBuilder::with_icon` e resolve o ícone da
+/// barra de tarefas / Alt+Tab pelo `app_id` via arquivos `.desktop` + tema `hicolor`.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[allow(dead_code)]
+pub fn ensure_linux_desktop_integration() {
+    let Some(data_dir) = resolve_xdg_data_dir() else {
+        return;
+    };
+    let desktop_dir = data_dir.join("applications");
+    let desktop_file = desktop_dir.join("nestor.desktop");
+    let exe_str = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.into_os_string().into_string().ok())
+        .unwrap_or_else(|| "nestor".to_string());
+    let escaped_exe = exe_str.replace('"', "\\\"");
+    let desired_desktop = format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name=Nestor\n\
+         Comment=Nested Data Editor\n\
+         Exec=\"{escaped_exe}\" %f\n\
+         Icon=nestor\n\
+         Terminal=false\n\
+         Categories=Office;Utility;\n\
+         StartupWMClass=nestor\n\
+         X-Nestor-Managed=true\n\
+         # nestor-icon-v1\n"
+    );
+
+    let icons_ok = [32u32, 48, 64, 128, 256].iter().all(|&sz| {
+        data_dir
+            .join("icons")
+            .join("hicolor")
+            .join(format!("{sz}x{sz}"))
+            .join("apps")
+            .join("nestor.png")
+            .exists()
+    });
+    let existing_desktop = std::fs::read_to_string(&desktop_file).ok();
+    let needs_icon_write = !icons_ok
+        || existing_desktop
+            .as_deref()
+            .is_none_or(|s| !s.contains("# nestor-icon-v1"));
+
+    if needs_icon_write {
+        for sz in [32u32, 48, 64, 128, 256] {
+            let dir = data_dir
+                .join("icons")
+                .join("hicolor")
+                .join(format!("{sz}x{sz}"))
+                .join("apps");
+            if std::fs::create_dir_all(&dir).is_ok() {
+                let _ = std::fs::write(dir.join("nestor.png"), encode_png_rgba(sz));
+            }
+        }
+        // Atualiza mtime de `hicolor` criando/removendo marcador temporário para invalidar cache do desktop.
+        let hicolor_dir = data_dir.join("icons").join("hicolor");
+        let touch_tmp = hicolor_dir.join(".nestor_refresh");
+        if std::fs::write(&touch_tmp, b"").is_ok() {
+            let _ = std::fs::remove_file(&touch_tmp);
+        }
+    }
+
+    let should_write_desktop = match existing_desktop.as_deref() {
+        None => true,
+        Some(content) => content.contains("X-Nestor-Managed=true") && content != desired_desktop,
+    };
+    if should_write_desktop && std::fs::create_dir_all(&desktop_dir).is_ok() {
+        let _ = std::fs::write(&desktop_file, desired_desktop);
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[allow(dead_code)]
+fn resolve_xdg_data_dir() -> Option<std::path::PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+        let p = std::path::PathBuf::from(xdg);
+        if p.is_absolute() {
+            return Some(p);
+        }
+    }
+    let home = std::env::var_os("HOME")?;
+    let home_path = std::path::PathBuf::from(home);
+    if home_path.as_os_str().is_empty() {
+        return None;
+    }
+    Some(home_path.join(".local").join("share"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,5 +552,18 @@ mod tests {
         assert_eq!(rt_icon_count, sizes.len());
         assert_eq!(rt_group_count, 1);
         assert_eq!(offset, res.len());
+    }
+
+    #[test]
+    fn encode_png_rgba_valid_chunks_and_dimensions() {
+        let png = encode_png_rgba(64);
+        assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert_eq!(&png[12..16], b"IHDR");
+        let w = u32::from_be_bytes(png[16..20].try_into().unwrap());
+        let h = u32::from_be_bytes(png[20..24].try_into().unwrap());
+        assert_eq!((w, h), (64, 64));
+        assert_eq!(png[24], 8); // bit depth
+        assert_eq!(png[25], 6); // RGBA
+        assert!(png.ends_with(b"IEND\xAE\x42\x60\x82"));
     }
 }

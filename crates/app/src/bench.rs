@@ -16,6 +16,10 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Benchmark headless de M0/M3 (100.000 raízes e faixa gigante com 10.000 filhos).
+//!
+//! Executado via `--bench` sem inicializar janela gráfica, permitindo validar metas
+//! de tempo de construção de `ViewCache`, `LayoutEngine` e `ViewportPlan` em CI/terminal
+//! (`docs/04-grade-layout-e-desempenho.md`).
 
 use nestor_core::synthetic::{build_giant_band_benchmark, build_synthetic_benchmark};
 use nestor_core::{CellAddress, DataOp, Decimal, Operation, UndoHistory, Value};

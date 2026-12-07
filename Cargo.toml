@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Nested Data Editor"
@@ -44,6 +44,11 @@ arboard = "3.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2.0"
+calamine = { version = "0.39", features = ["dates"] }
+rust_xlsxwriter = { version = "0.105", features = ["constant_memory"] }
+encoding_rs = "0.8"
+quick-xml = { version = "0.42", features = ["encoding"] }
+zip = { version = "9.1", default-features = false, features = ["deflate"] }
 
 [profile.release]
 lto = "thin"

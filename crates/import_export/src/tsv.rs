@@ -16,6 +16,10 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Copiar e colar tabular (TSV compatível com Excel).
+//!
+//! Na cópia, exporta valores já formatados (incluindo colunas calculadas, F38) e pula
+//! colunas ocultas por grupos recolhidos (R69); na colagem, ignora colunas calculadas
+//! para não sobrescrever fórmulas com literais acidentalmente.
 
 use nestor_core::{
     parse_raw_for_kind, CellAddress, DataOp, Document, FieldId, NaiveDate, Operation, RecordId,
@@ -297,6 +301,7 @@ pub fn build_paste_batch(
             let Some(&(fid, sk, is_calc)) = scalar_fields.get(start_col_idx + c_off) else {
                 break;
             };
+            // Colunas calculadas não aceitam colagem literal em lote (F38).
             if is_calc {
                 continue;
             }
@@ -321,6 +326,7 @@ pub fn build_paste_batch(
                 let Some(&(fid, sk, is_calc)) = scalar_fields.get(start_col_idx + c_off) else {
                     break;
                 };
+                // Colunas calculadas não aceitam colagem literal em lote (F38).
                 if is_calc {
                     continue;
                 }

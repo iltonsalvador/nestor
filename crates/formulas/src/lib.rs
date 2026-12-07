@@ -16,6 +16,10 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Motor de fórmulas hierárquicas para colunas calculadas, agregações e relacionamentos.
+//!
+//! Compila expressões localizadas (`PT-BR`/`EN`) para forma canônica com UUIDs (`@F`,
+//! `@B`, `@C`), mantém DAG de dependências entre colunas e avalia sob demanda com
+//! cache incremental e índice hash O(1) (`docs/07-formulas.md`).
 
 pub mod ast;
 pub mod catalog;

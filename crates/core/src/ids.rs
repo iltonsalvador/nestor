@@ -16,6 +16,10 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Identificadores globais estáveis e endereçamento de células.
+//!
+//! Índices visuais de linha e coluna mudam com filtros, ordenação, inserções e
+//! recolhimento de blocos; por isso, schema, dados e exceções usam UUIDs encapsulados
+//! em newtypes estáveis entre sessões e undo/redo (`docs/03-modelo-e-arquitetura.md`).
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -89,6 +93,9 @@ define_id!(
 );
 
 /// Endereço canônico de uma célula na grade, independente de nome ou posição visual.
+///
+/// Usa `(RecordId, FieldId)` em vez de `(linha, coluna)` para permanecer válido após
+/// reordenação de colunas, filtragem, ordenação ou inserção/remoção de registros.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CellAddress {
     pub record_id: RecordId,

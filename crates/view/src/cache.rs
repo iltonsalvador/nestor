@@ -16,6 +16,10 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Cache incremental do pipeline de apresentação (filtros bottom-up, ordenação e agregações).
+//!
+//! Armazena `visible_children` apenas para coleções efetivamente filtradas ou
+//! ordenadas (economizando RAM em 100k+ registros) e acopla `eval_cache` para que
+//! fórmulas `*VISÍVEIS` respeitem os filtros ativos (`docs/04-grade-layout-e-desempenho.md`).
 
 use crate::aggregate::{compute_aggregations, AggResult};
 use crate::filter::distinct_key;
@@ -25,6 +29,10 @@ use nestor_core::{CellAddress, ChangeInvalidation, Document, FieldId, RecordId, 
 use nestor_formulas::{EvalCache, EvalValue, FormulaError, VisibilityScope};
 use std::collections::{HashMap, HashSet};
 
+/// Cache derivado de exibição em memória (não persistido no `.eda`).
+///
+/// Recalculado de forma completa em mudanças de schema/filtro/ordenação e de forma
+/// incremental quando apenas células ou coleções pontuais são editadas.
 #[derive(Clone, Debug, Default)]
 pub struct ViewCache {
     pub visible_roots: Vec<RecordId>,

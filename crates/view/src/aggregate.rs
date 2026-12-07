@@ -16,6 +16,9 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Agregações folha (`Σ`): contagem, soma, média, mínimo, máximo e distintos.
+//!
+//! Ignora células `Null` em todas as métricas (e valores não numéricos em soma/média)
+//! para manter consistência com planilhas (`docs/04-grade-layout-e-desempenho.md`).
 
 use nestor_core::{Decimal, Value};
 use serde::{Deserialize, Serialize};

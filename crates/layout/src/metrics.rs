@@ -16,6 +16,10 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Cálculo e cache incremental de alturas variáveis e prefixos intra-faixa.
+//!
+//! Armazena apenas alturas de nós com coleções filhas (`record_heights`) e cria índices
+//! de soma de prefixo para coleções grandes (`> PREFIX_INDEX_THRESHOLD`) visando clipping
+//! O(log k) em faixas gigantes (`docs/04-grade-layout-e-desempenho.md`).
 
 use crate::fenwick::FenwickTree;
 use nestor_core::{Document, FieldId, RecordId, TypeId};
@@ -96,6 +100,9 @@ impl LayoutMetrics {
     }
 
     /// Atualiza alturas apenas dos ancestrais de `record_id` e ajusta Fenwick Tree em O(log n).
+    ///
+    /// Interrompe a subida assim que um ancestral mantém a mesma altura, evitando
+    /// recalcular o restante da árvore após edições locais.
     pub fn update_record_ancestors(
         &mut self,
         doc: &Document,

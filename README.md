@@ -16,24 +16,34 @@ Instead of spreading relationships across multiple sheets, Nestor shows everythi
 - **Direct editing**: typing while a cell is focused overwrites its content; arrow-key navigation follows the visually aligned cell, not the logical data order.
 - **Per-column formatting**, with the option to give any cell its own formatting.
 - **Schema edited through the UI itself**: the schema/data separation is transparent to the user.
-- **Excel import** with a wizard, to create a new file or insert data into an existing structure; **export** to Excel, with each block as a separate table (child tables get a column with the parent's name to preserve the relationship).
+- **Excel, ODS, CSV/TSV & JSON interchange**:
+  - **Multi-step Import Wizard** (`New file`, `Append to current block`, and `Merge/Update` by key) with automatic type/format detection, N-level multi-sheet/table (`ListObject`) hierarchy building, formula preservation policies, orphan handling, and dirty-sheet cleanup (merged cells, offset/double headers, total rows, hidden rows/columns, leading zeros).
+  - **Column uniqueness rules** (`None`, `Warn`, `Reject`, per-block or per-parent) configurable per column and used during export preflight and merge key matching.
+  - **Reimport profiles & history** persisted inside `.eda` (v5), with pre-import backups, visual change highlights, CSV validation/diff exports, clipboard tabular import, inter-`.eda` block import, and drag-and-drop dispatching.
+  - **Excel Export** (`.xlsx`) with stylized tables, hierarchical parent link columns (`uid` / unique keys / sequential IDs), preflight checks, formula-injection sanitization, XML escaping, and constant-memory streaming mode for large workbooks.
 
 ## File format (`.eda`)
 
-Documents are saved as `.eda`, an internal JSON format that separates:
+Documents are saved as SQLite databases (`.eda` format v5) separating:
 
-- **schema**: the structure of blocks and columns;
-- **data**: the nested records;
-- **special metadata**: formatting and properties of cells that differ from what the schema defines. These cells carry a flag, and their metadata lives in a separate structure.
+- **schema**: blocks (with a single root block), columns (types, formulas, uniqueness rules), and column groups;
+- **data**: nested records with stable `uuid` / `slotmap` identities;
+- **special metadata & formatting**: sparse per-cell overrides and custom formats;
+- **importation metadata**: saved import/reimport profiles and import history logs.
 
 ## Installation and usage
-
-<!-- TODO: adjust to the current state of the repository -->
 
 ```bash
 git clone https://github.com/iltonsalvador/nestor.git
 cd nestor
-# TODO: build/run commands
+cargo build --release
+cargo run --package nestor-app -- --demo
+```
+
+Headless batch import using a saved profile:
+
+```bash
+nestor --import-profile <profile-name> --source <file.xlsx> <document.eda>
 ```
 
 Target platforms: **Linux** (first) and **Windows**. Libraries (UI toolkit, SQLite, etc.) are bundled into a single executable to avoid conflicts with system library versions.

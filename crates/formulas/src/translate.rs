@@ -17,6 +17,10 @@
 
 //! Compilação localizada → canônica, tradução canônica → exibição, inferência de tipo/formato,
 //! colorização de referências (F22) e contexto de autocompletar/assinatura (F21/F42).
+//!
+//! Fórmulas são salvas no `.eda` em forma canônica baseada em UUIDs para permanecerem
+//! imunes a renomeações de colunas/blocos e troca de idioma entre `PT-BR` e `EN`
+//! (`docs/07-formulas.md`).
 
 use crate::ast::{
     BinaryOp, CompiledExpr, FieldRef, FormulaLocale, ParsedExprKind, ParsedLiteral, ParsedNode,
@@ -90,6 +94,9 @@ pub enum BlockRelation {
 }
 
 /// Determina a relação hierárquica de `target_type` em relação a `context_type` na árvore estrita.
+///
+/// Usado para aplicar a regra F08: colunas do mesmo bloco, ancestrais ou descendentes
+/// podem ser referenciadas diretamente; blocos não relacionados exigem `TUDO(...)`.
 #[must_use]
 pub fn block_relation(schema: &Schema, context_type: TypeId, target_type: TypeId) -> BlockRelation {
     if context_type == target_type {

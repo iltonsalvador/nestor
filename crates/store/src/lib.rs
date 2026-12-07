@@ -16,6 +16,11 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Persistência local em SQLite, gravação atômica, recuperação, migrações e trava de arquivo.
+//!
+//! Serializa o modelo `nestor_core::Document` e o estado persistível de visão
+//! (`nestor_view::ViewState`) para o formato `.eda` v4. Histórico de undo/redo,
+//! caches de avaliação/visão e seleção ativa permanecem apenas em memória
+//! (`docs/05-persistencia-e-intercambio.md`, `docs/07-formulas.md`).
 
 pub mod lock;
 pub mod sqlite;
@@ -31,7 +36,7 @@ use std::path::Path;
 use thiserror::Error;
 
 pub const DOCUMENT_EXTENSION: &str = "eda";
-pub const FORMAT_VERSION: i64 = 4;
+pub const FORMAT_VERSION: i64 = 5;
 pub const DOCUMENT_MODE_LOCAL: &str = "local";
 /// Número mágico SQLite (`"EDA1"` = 0x45444131).
 pub const SQLITE_APP_ID: i32 = 0x4544_4131;
@@ -55,6 +60,9 @@ pub enum StoreError {
 }
 
 /// Interface de armazenamento (abstração para preparar futura sincronização na v2).
+///
+/// Desacopla a aplicação do backend SQLite para permitir testes e futura camada
+/// colaborativa sem reescrever o estado do editor (`docs/05-persistencia-e-intercambio.md`).
 pub trait Store {
     fn load(&self, path: &Path) -> Result<(Document, ViewState), StoreError>;
     fn save(&self, path: &Path, doc: &Document, view: &ViewState) -> Result<(), StoreError>;

@@ -16,6 +16,10 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Tipo de data de calendário independente da formatação visual.
+//!
+//! Armazena apenas `(ano, mês, dia)` sem fuso horário para evitar deslocamentos de
+//! dia ao serializar ou abrir arquivos em fusos diferentes; a apresentação visual fica
+//! a cargo de `DateFormat`.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -66,6 +70,8 @@ impl NaiveDate {
     }
 
     /// Interpreta entrada de usuário (`dd/mm/aaaa`, `d/m` usando `default_year`, ou `YYYY-MM-DD`).
+    ///
+    /// Anos com 2 dígitos são mapeados para o século XXI (`+ 2000`) por conveniência de digitação.
     pub fn parse_user_input(raw: &str, default_year: i32) -> Result<Self, DateError> {
         let s = raw.trim();
         if s.contains('-') {

@@ -16,6 +16,9 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Janela "Sobre" informativa no padrão visual dos popovers (R90–R97).
+//!
+//! Reutiliza a textura rasterizada de `app_icon::render_rgba(128)` para exibir o mesmo
+//! ícone da barra de tarefas e do executável Windows, além dos metadados gerados em `build.rs`.
 
 use crate::icons::{draw_icon, Icon};
 use crate::menu::{menu_surface_frame, primary_green_button, secondary_button};

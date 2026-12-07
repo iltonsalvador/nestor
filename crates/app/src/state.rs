@@ -16,7 +16,11 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Estado principal da aplicação e coordenação entre core, view, layout, store e IO.
+//!
+//! Orquestra `Document`, `UndoHistory`, `ViewState`, `ViewCache`, `LayoutEngine`,
+//! sessão de edição/fórmula e preferências locais sem acoplar o domínio ao `egui`.
 
+use crate::excel_ui::{ExcelExportWizardState, ExcelImportWizardState};
 use crate::fonts::UiFonts;
 use crate::formula_ui::{
     clamp_byte_to_char_boundary, FormulaEditSession, FormulaHelpState, FormulaTarget,
@@ -43,10 +47,11 @@ use nestor_formulas::{
 };
 use nestor_i18n::{fmt1, fmt2, Locale, Translations};
 use nestor_import_export::{
-    build_paste_batch, export_csv_block, export_json, import_csv_new_document_with_col_prefix,
-    import_json, inspect_csv, inspect_json_with_root_name, parse_tsv_matrix,
-    selection_to_tsv_with_locale, CsvPreview, ImportExportError, JsonImportOptions, JsonPreview,
-    MAX_IMPORT_BYTES,
+    build_import_blocks_from_eda_plan, build_paste_batch, decode_text_bytes_auto, export_csv_block,
+    export_json, import_clipboard_table_new_document, import_delimited_with_options, import_json,
+    import_profile_json, inspect_csv, inspect_excel_sources, inspect_json_with_root_name,
+    parse_tsv_matrix, selection_to_tsv_with_locale, CsvPreview, ImportExportError,
+    JsonImportOptions, JsonPreview, MAX_IMPORT_BYTES,
 };
 use nestor_layout::{
     move_visual, AnchorMemory, GridTarget, LayoutEngine, LeafKind, MoveDirection, MAX_ROW_HEIGHT,
@@ -58,8 +63,12 @@ use nestor_store::{
 };
 use nestor_view::{AggKind, CellRange, FilterOp, Selection, ViewCache, ViewState};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+/// Conjunto de destaque de parentesco hierárquico em memória.
+///
+/// Pré-computa `seed_ancestors` para identificar ancestrais e descendentes em `O(1)`
+/// por linha visível durante a pintura sem destacar irmãos colaterais.
 #[derive(Clone, Debug, Default)]
 pub struct RelatedHighlight {
     seeds: HashSet<RecordId>,
@@ -383,6 +392,8 @@ pub struct EditorApp {
     pub custom_format_popover: Option<CustomFormatPopoverState>,
     pub cell_list_dropdown: Option<(CellAddress, egui::Rect)>,
     pub dialog: Option<ActiveDialog>,
+    pub excel_import: Option<ExcelImportWizardState>,
+    pub excel_export: Option<ExcelExportWizardState>,
 
     pub show_about: bool,
     pub about_just_opened: bool,
@@ -415,6 +426,12 @@ pub struct EditorApp {
     pub clipboard: Option<arboard::Clipboard>,
     pub store: SqliteStore,
     pub last_recovery_ops: usize,
+    pub merge_highlight_cells: HashSet<CellAddress>,
+    pub merge_highlight_records: HashSet<RecordId>,
+    /// Caminho da última planilha importada apenas nesta sessão (I98: nunca gravado em disco).
+    pub last_excel_import_path: Option<PathBuf>,
+    pub show_import_history: bool,
+    pub import_history_filter: String,
 }
 
 impl EditorApp {
@@ -523,6 +540,8 @@ impl EditorApp {
             custom_format_popover: None,
             cell_list_dropdown: None,
             dialog: None,
+            excel_import: None,
+            excel_export: None,
             show_about: false,
             about_just_opened: false,
             about_subview: AboutSubView::Main,
@@ -552,6 +571,11 @@ impl EditorApp {
             clipboard,
             store: SqliteStore::new(),
             last_recovery_ops: 0,
+            merge_highlight_cells: HashSet::new(),
+            merge_highlight_records: HashSet::new(),
+            last_excel_import_path: None,
+            show_import_history: false,
+            import_history_filter: String::new(),
         };
         app.select_first_cell();
         app
@@ -714,7 +738,7 @@ impl EditorApp {
         self.save_session_state();
     }
 
-    fn new_file_dialog(&self) -> rfd::FileDialog {
+    pub(crate) fn new_file_dialog(&self) -> rfd::FileDialog {
         let mut dlg = rfd::FileDialog::new();
         if let Some(dir) = self.session_state.effective_dialog_dir().or_else(|| {
             self.current_path
@@ -799,7 +823,450 @@ impl EditorApp {
             ImportExportError::UnsupportedStructure(s) => fmt1(&e.ie_unsupported, s),
             ImportExportError::InvalidCsv(s) => fmt1(&e.ie_csv, s),
             ImportExportError::TypeNotFound => e.ie_type_not_found.clone(),
+            ImportExportError::UnsupportedXlsFormat => e.ie_xls_unsupported.clone(),
+            ImportExportError::PasswordProtected => e.ie_password_protected.clone(),
+            ImportExportError::Cancelled => e.ie_cancelled.clone(),
+            ImportExportError::Excel(s) => fmt1(&e.ie_excel, s),
+            ImportExportError::Io(ioe) => fmt1(&e.ie_io, ioe),
         }
+    }
+
+    pub fn start_excel_import(&mut self) {
+        let filter_name = self.t().excel.filter_name.clone();
+        if let Some(path) = self
+            .new_file_dialog()
+            .add_filter(&filter_name, &["xlsx", "xlsm", "xls", "ods"])
+            .pick_file()
+        {
+            self.session_state.record_dialog_path(&path);
+            self.save_session_state();
+            self.open_excel_import_path(path);
+        }
+    }
+
+    pub fn open_excel_import_path(&mut self, path: PathBuf) {
+        match inspect_excel_sources(&path) {
+            Ok(sources) => {
+                self.last_excel_import_path = Some(path.clone());
+                let selected_rec = self.active_record_id_for_excel();
+                let root_tid = self.document.schema.root_type;
+                self.excel_import = Some(ExcelImportWizardState::new(
+                    path,
+                    sources,
+                    root_tid,
+                    selected_rec,
+                ));
+                self.error_banner = None;
+            }
+            Err(e) => {
+                self.error_banner = Some(self.format_ie_error(&e));
+            }
+        }
+    }
+
+    /// Reabre o assistente usando o último arquivo importado em memória e aplica o perfil salvo (`I98`).
+    pub fn quick_reimport_last_excel(&mut self) {
+        let path = match self.last_excel_import_path.clone().filter(|p| p.exists()) {
+            Some(p) => p,
+            None => {
+                let filter_name = self.t().excel.filter_name.clone();
+                match self
+                    .new_file_dialog()
+                    .add_filter(&filter_name, &["xlsx", "xlsm", "xls", "ods"])
+                    .pick_file()
+                {
+                    Some(p) => {
+                        self.session_state.record_dialog_path(&p);
+                        self.save_session_state();
+                        p
+                    }
+                    None => return,
+                }
+            }
+        };
+        match inspect_excel_sources(&path) {
+            Ok(sources) => {
+                self.last_excel_import_path = Some(path.clone());
+                let selected_rec = self.active_record_id_for_excel();
+                let root_tid = self.document.schema.root_type;
+                let mut wiz = ExcelImportWizardState::new(path, sources, root_tid, selected_rec);
+                if let Some(prof) = self.document.import_profiles.first() {
+                    if let Ok(cfg) = import_profile_json(&prof.config_json) {
+                        let fallback_col = self.t().schema_defaults.fallback_column_prefix.clone();
+                        crate::excel_ui::apply_profile_config_to_wizard(
+                            &mut wiz,
+                            &self.document,
+                            &prof.name,
+                            &cfg,
+                            &fallback_col,
+                        );
+                    }
+                } else {
+                    self.status_message = self.t().excel.quick_reimport_no_profile.clone();
+                }
+                self.excel_import = Some(wiz);
+                self.error_banner = None;
+            }
+            Err(e) => {
+                self.error_banner = Some(self.format_ie_error(&e));
+            }
+        }
+    }
+
+    /// Importa diretamente tabela copiada da área de transferência (TSV/CSV) como novo documento (`I95`).
+    pub fn start_clipboard_import(&mut self) {
+        let raw = self
+            .clipboard
+            .as_mut()
+            .and_then(|c| c.get_text().ok())
+            .unwrap_or_default();
+        if raw.trim().is_empty() {
+            self.error_banner = Some(self.t().excel.clipboard_empty.clone());
+            return;
+        }
+        let t = self.t();
+        let decimal_comma = self.locale == Locale::PtBr;
+        match import_clipboard_table_new_document(
+            &raw,
+            &t.schema_defaults.imported_title,
+            &t.schema_defaults.root_type_name,
+            decimal_comma,
+            &t.schema_defaults.fallback_column_prefix,
+        ) {
+            Ok(rep) => {
+                let msg = fmt2(
+                    &self.t().excel.imp_summary,
+                    rep.rows_imported,
+                    rep.cols_imported,
+                );
+                self.release_current_lock();
+                self.document = rep.document;
+                self.history.clear();
+                self.view = ViewState::new();
+                self.current_path = None;
+                self.sync_warning = None;
+                self.rebuild_view_and_layout();
+                self.select_first_cell();
+                self.status_message = msg;
+                self.error_banner = None;
+            }
+            Err(e) => self.error_banner = Some(self.format_ie_error(&e)),
+        }
+    }
+
+    /// Importa blocos (e registros filhos) de outro arquivo `.eda` sob o bloco raiz atual (`I97`).
+    pub fn start_eda_blocks_import(&mut self) {
+        let Some(path) = self
+            .new_file_dialog()
+            .add_filter("Nestor (.eda)", &[DOCUMENT_EXTENSION])
+            .pick_file()
+        else {
+            return;
+        };
+        self.session_state.record_dialog_path(&path);
+        self.save_session_state();
+        match self.store.load(&path) {
+            Ok((source_doc, _)) => {
+                let type_ids: Vec<TypeId> = source_doc
+                    .schema
+                    .preorder_types()
+                    .into_iter()
+                    .map(|(tid, _)| tid)
+                    .collect();
+                let ops = build_import_blocks_from_eda_plan(&self.document, &source_doc, &type_ids);
+                if ops.is_empty() {
+                    self.status_message = fmt1(&self.t().excel.eda_blocks_none, path.display());
+                    return;
+                }
+                let block_count = ops
+                    .iter()
+                    .filter(|op| matches!(op, Operation::Schema(SchemaOp::AddRecordType { .. })))
+                    .count();
+                let lbl = self.t().excel.imp_eda_blocks.clone();
+                self.apply_op(Operation::Batch(ops), &lbl);
+                self.status_message = fmt2(
+                    &self.t().excel.eda_blocks_imported,
+                    block_count,
+                    path.display(),
+                );
+                self.error_banner = None;
+            }
+            Err(e) => self.error_banner = Some(self.format_store_error(&e)),
+        }
+    }
+
+    pub fn start_excel_export(&mut self) {
+        let filter_name = self.t().excel.filter_name.clone();
+        let suggested = format!("{}.xlsx", self.document.title);
+        if let Some(mut path) = self
+            .new_file_dialog()
+            .set_file_name(suggested)
+            .add_filter(&filter_name, &["xlsx"])
+            .save_file()
+        {
+            if path.extension().is_none() {
+                path.set_extension("xlsx");
+            }
+            self.session_state.record_dialog_path(&path);
+            self.save_session_state();
+            let is_en = self.locale == Locale::En;
+            self.excel_export = Some(ExcelExportWizardState::new(path, is_en, &self.document));
+            self.error_banner = None;
+        }
+    }
+
+    pub(crate) fn active_record_id_for_excel(&self) -> Option<RecordId> {
+        match &self.active_target {
+            Some(GridTarget::Cell(addr)) => Some(addr.record_id),
+            Some(GridTarget::AddChildSlot { parent_id, .. })
+            | Some(GridTarget::CollapsedBadge { parent_id, .. }) => Some(*parent_id),
+            None => match &self.view.selection {
+                Some(Selection::Records(rids)) => rids.first().copied(),
+                _ => self
+                    .view
+                    .selection
+                    .as_ref()
+                    .and_then(|s| s.primary_cell())
+                    .map(|a| a.record_id),
+            },
+        }
+    }
+
+    pub fn clear_merge_highlights(&mut self) {
+        self.merge_highlight_cells.clear();
+        self.merge_highlight_records.clear();
+    }
+
+    #[must_use]
+    pub fn backup_folder_path(&self) -> PathBuf {
+        if let Some(dir) = &self.prefs.backup_dir {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+        if let Some(doc_path) = &self.current_path {
+            if let Some(parent) = doc_path.parent() {
+                return parent.join("nestor-backups");
+            }
+        }
+        crate::prefs::AppPaths::detect()
+            .map(|p| p.state_dir.join("backups"))
+            .unwrap_or_else(std::env::temp_dir)
+    }
+
+    pub fn create_auto_backup(&self, mandatory: bool) -> Option<PathBuf> {
+        if !mandatory && !self.prefs.auto_backup_on_import {
+            return None;
+        }
+        let dir = self.backup_folder_path();
+        if std::fs::create_dir_all(&dir).is_err() {
+            return None;
+        }
+        let stem = self
+            .current_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.document.title);
+        let safe_stem: String = stem
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let bak_path = dir.join(format!("{safe_stem}.backup-{secs}.eda"));
+        if self
+            .store
+            .save(&bak_path, &self.document, &self.view)
+            .is_ok()
+        {
+            Some(bak_path)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn save_import_profile(
+        &mut self,
+        name: &str,
+        target_block: &str,
+        cfg: &nestor_import_export::ImportProfileConfig,
+    ) {
+        let Ok(config_json) = serde_json::to_string(cfg) else {
+            return;
+        };
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let now_str = format!("unix:{secs}");
+        let trimmed = name.trim().to_string();
+        if let Some(existing) = self
+            .document
+            .import_profiles
+            .iter_mut()
+            .find(|p| p.name.eq_ignore_ascii_case(&trimmed))
+        {
+            existing.target_block = target_block.to_string();
+            existing.updated_at = now_str;
+            existing.format_version = cfg.version;
+            existing.config_json = config_json;
+        } else {
+            self.document
+                .import_profiles
+                .push(nestor_core::ImportProfileRecord {
+                    id: format!("prof-{}-{secs}", RecordId::new().0),
+                    name: trimmed,
+                    kind: "importacao".to_string(),
+                    target_block: target_block.to_string(),
+                    created_at: now_str.clone(),
+                    updated_at: now_str,
+                    format_version: cfg.version,
+                    config_json,
+                });
+        }
+    }
+
+    pub(crate) fn apply_excel_merge(
+        &mut self,
+        source_path: &Path,
+        target_type: TypeId,
+        outcome: nestor_import_export::MergeOutcome,
+        highlight_changes: bool,
+        profile_used: Option<String>,
+        backup_path: Option<&Path>,
+    ) {
+        let lbl = self.t().excel.op_excel_merge.clone();
+        self.last_excel_import_path = Some(source_path.to_path_buf());
+        let block_name = self
+            .document
+            .schema
+            .type_def(target_type)
+            .map(|t| t.name.clone())
+            .unwrap_or_default();
+        self.document.import_history.insert(
+            0,
+            nestor_import_export::make_import_history_entry(
+                source_path,
+                "mesclar",
+                vec![block_name],
+                outcome.inserted,
+                outcome.updated,
+                outcome.deleted,
+                outcome.ignored,
+                outcome.error_count,
+                profile_used,
+                backup_path,
+            ),
+        );
+        if !outcome.operations.is_empty() {
+            self.apply_op(Operation::Batch(outcome.operations), &lbl);
+        }
+        self.clear_merge_highlights();
+        if highlight_changes {
+            self.merge_highlight_cells
+                .extend(outcome.changed_cells.iter().copied());
+            self.merge_highlight_records
+                .extend(outcome.inserted_record_ids.iter().copied());
+        }
+        if let Some(&first_rid) = outcome
+            .inserted_record_ids
+            .first()
+            .or_else(|| outcome.changed_cells.first().map(|a| &a.record_id))
+        {
+            if let Some(root_id) = self.document.root_ancestor(first_rid) {
+                if let Some(y_top) = self.layout.root_y_top(root_id) {
+                    self.ensure_visible(0.0, y_top);
+                }
+            }
+            self.update_quick_summary();
+        }
+    }
+
+    pub(crate) fn apply_excel_append(
+        &mut self,
+        target_type: TypeId,
+        outcome: nestor_import_export::AppendImportOutcome,
+    ) -> (usize, usize) {
+        let count = outcome.inserted_record_ids.len();
+        let new_cols = outcome.created_column_count;
+        let lbl = self.t().excel.op_excel_append.clone();
+        if !outcome.operations.is_empty() {
+            self.apply_op(Operation::Batch(outcome.operations), &lbl);
+        }
+        if let Some(&first_rid) = outcome.inserted_record_ids.first() {
+            self.view.selection = Some(Selection::Records(outcome.inserted_record_ids));
+            if let Some(first_fid) = self
+                .document
+                .schema
+                .type_def(target_type)
+                .and_then(|td| td.scalar_fields().next())
+                .map(|f| f.id)
+            {
+                self.active_target = Some(GridTarget::Cell(CellAddress::new(first_rid, first_fid)));
+            }
+            let block_x = self
+                .layout
+                .columns
+                .block_by_type
+                .get(&target_type)
+                .and_then(|&idx| self.layout.columns.blocks.get(idx))
+                .map(|b| b.x)
+                .unwrap_or(0.0);
+            if let Some(root_id) = self.document.root_ancestor(first_rid) {
+                if let Some(y_top) = self.layout.root_y_top(root_id) {
+                    self.ensure_visible(block_x, y_top);
+                }
+            }
+            self.update_quick_summary();
+        }
+        (count, new_cols)
+    }
+
+    pub(crate) fn apply_excel_multi_append(
+        &mut self,
+        outcome: nestor_import_export::MultiAppendOutcome,
+    ) -> (usize, usize) {
+        let count = outcome.inserted_record_ids.len();
+        let new_cols = outcome.created_column_count;
+        let lbl = self.t().excel.op_excel_append.clone();
+        if !outcome.operations.is_empty() {
+            self.apply_op(Operation::Batch(outcome.operations), &lbl);
+        }
+        if let Some(&first_rid) = outcome.inserted_record_ids.first() {
+            let first_tid = self
+                .document
+                .record(first_rid)
+                .map(|r| r.type_id)
+                .unwrap_or(self.document.schema.root_type);
+            self.view.selection = Some(Selection::Records(outcome.inserted_record_ids));
+            if let Some(first_fid) = self
+                .document
+                .schema
+                .type_def(first_tid)
+                .and_then(|td| td.scalar_fields().next())
+                .map(|f| f.id)
+            {
+                self.active_target = Some(GridTarget::Cell(CellAddress::new(first_rid, first_fid)));
+            }
+            if let Some(root_id) = self.document.root_ancestor(first_rid) {
+                if let Some(y_top) = self.layout.root_y_top(root_id) {
+                    self.ensure_visible(0.0, y_top);
+                }
+            }
+            self.update_quick_summary();
+        }
+        (count, new_cols)
     }
 
     #[must_use]
@@ -1148,7 +1615,7 @@ impl EditorApp {
         }
     }
 
-    fn release_current_lock(&mut self) {
+    pub(crate) fn release_current_lock(&mut self) {
         if let Some(path) = &self.current_path {
             let _ = self.store.clear_recovery(path);
         }
@@ -2370,23 +2837,25 @@ impl EditorApp {
         {
             self.session_state.record_dialog_path(&path);
             self.save_session_state();
-            let root_name = self.t().schema_defaults.root_type_name.clone();
-            match std::fs::read(&path) {
-                Ok(bytes) => {
-                    match inspect_json_with_root_name(&bytes, MAX_IMPORT_BYTES, &root_name) {
-                        Ok(preview) => {
-                            self.dialog = Some(ActiveDialog::JsonImportPreview {
-                                path,
-                                bytes,
-                                preview,
-                                skip_scalar_arrays: false,
-                            });
-                        }
-                        Err(e) => self.error_banner = Some(self.format_ie_error(&e)),
-                    }
+            self.open_json_import_path(path);
+        }
+    }
+
+    pub fn open_json_import_path(&mut self, path: PathBuf) {
+        let root_name = self.t().schema_defaults.root_type_name.clone();
+        match std::fs::read(&path) {
+            Ok(bytes) => match inspect_json_with_root_name(&bytes, MAX_IMPORT_BYTES, &root_name) {
+                Ok(preview) => {
+                    self.dialog = Some(ActiveDialog::JsonImportPreview {
+                        path,
+                        bytes,
+                        preview,
+                        skip_scalar_arrays: false,
+                    });
                 }
-                Err(e) => self.error_banner = Some(e.to_string()),
-            }
+                Err(e) => self.error_banner = Some(self.format_ie_error(&e)),
+            },
+            Err(e) => self.error_banner = Some(e.to_string()),
         }
     }
 
@@ -2460,13 +2929,25 @@ impl EditorApp {
     pub fn start_csv_import(&mut self) {
         if let Some(path) = self
             .new_file_dialog()
-            .add_filter("CSV", &["csv", "txt"])
+            .add_filter("CSV / TSV", &["csv", "tsv", "txt"])
             .pick_file()
         {
             self.session_state.record_dialog_path(&path);
             self.save_session_state();
-            match std::fs::read(&path) {
-                Ok(bytes) => match inspect_csv(&bytes, MAX_IMPORT_BYTES, None) {
+            self.open_csv_import_path(path);
+        }
+    }
+
+    pub fn open_csv_import_path(&mut self, path: PathBuf) {
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let (decoded, _) = decode_text_bytes_auto(&bytes);
+                let forced_sep = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("tsv"))
+                    .then_some('\t');
+                match inspect_csv(decoded.as_bytes(), MAX_IMPORT_BYTES, forced_sep) {
                     Ok(preview) => {
                         let delimiter = preview.delimiter;
                         self.dialog = Some(ActiveDialog::CsvImportPreview {
@@ -2477,9 +2958,9 @@ impl EditorApp {
                         });
                     }
                     Err(e) => self.error_banner = Some(self.format_ie_error(&e)),
-                },
-                Err(e) => self.error_banner = Some(e.to_string()),
+                }
             }
+            Err(e) => self.error_banner = Some(e.to_string()),
         }
     }
 
@@ -2490,17 +2971,19 @@ impl EditorApp {
             .and_then(|s| s.to_str())
             .unwrap_or("csv")
             .to_string();
-        match import_csv_new_document_with_col_prefix(
+        let decimal_comma = self.locale == Locale::PtBr || delimiter == ';';
+        match import_delimited_with_options(
             &bytes,
-            MAX_IMPORT_BYTES,
-            title,
+            &title,
             &t.schema_defaults.root_type_name,
-            &t.schema_defaults.fallback_column_prefix,
             Some(delimiter),
+            decimal_comma,
+            &t.schema_defaults.fallback_column_prefix,
         ) {
-            Ok((doc, count)) => {
+            Ok(rep) => {
+                let count = rep.rows_imported;
                 self.release_current_lock();
-                self.document = doc;
+                self.document = rep.document;
                 self.history.clear();
                 self.view = ViewState::new();
                 self.current_path = None;
@@ -3983,6 +4466,8 @@ impl EditorApp {
             format: src_field.format.clone(),
             list_options: src_field.list_options.clone(),
             formula: new_formula,
+            unique_policy: nestor_core::UniquePolicy::None,
+            unique_scope: nestor_core::UniqueScope::Block,
         };
         let lbl = self.t().formulas.op_duplicate_col.clone();
         self.apply_op(
@@ -4338,6 +4823,25 @@ impl EditorApp {
                 type_id,
                 field_id,
                 options,
+            }),
+            &lbl,
+        );
+    }
+
+    pub fn set_field_uniqueness(
+        &mut self,
+        type_id: TypeId,
+        field_id: FieldId,
+        unique_policy: nestor_core::UniquePolicy,
+        unique_scope: nestor_core::UniqueScope,
+    ) {
+        let lbl = self.t().messages.op_field_uniqueness.clone();
+        self.apply_op(
+            Operation::Schema(SchemaOp::SetFieldUniqueness {
+                type_id,
+                field_id,
+                unique_policy,
+                unique_scope,
             }),
             &lbl,
         );

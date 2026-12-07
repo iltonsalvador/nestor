@@ -16,12 +16,17 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Documento completo em memória indexado por arena (`SlotMap`).
+//!
+//! Combina `SlotMap<RecordKey, Record>` (armazenamento denso com reuso seguro de slots)
+//! e `id_index: HashMap<RecordId, RecordKey>` para acesso O(1) por UUID estável,
+//! evitando que índices de vetor invalidem referências (`docs/03-modelo-e-arquitetura.md`).
 
 use crate::format_model::Format;
 use crate::ids::{CellAddress, FieldId, RecordId, TypeId};
 use crate::record::{Record, RecordSubtree};
 use crate::schema::Schema;
 use crate::value::{CellOverride, Value};
+use serde::{Deserialize, Serialize};
 use slotmap::{new_key_type, SlotMap};
 use std::collections::HashMap;
 
@@ -32,6 +37,40 @@ new_key_type! {
 /// Resultado da remoção de uma subárvore (`parent`, `index`, `subtree`).
 pub type RemovedSubtree = (Option<(RecordId, FieldId)>, usize, RecordSubtree);
 
+/// Perfil de importação ou exportação persistido no `.eda` v5 (`I77`, `E38`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportProfileRecord {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub target_block: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub format_version: u32,
+    pub config_json: String,
+}
+
+/// Registro histórico de uma execução de importação persistido no `.eda` v5 (`I124`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportHistoryEntry {
+    pub id: String,
+    pub occurred_at: String,
+    pub source_file: String,
+    pub mode: String,
+    pub target_blocks: Vec<String>,
+    pub inserted: usize,
+    pub updated: usize,
+    pub deleted: usize,
+    pub ignored: usize,
+    pub errors: usize,
+    pub profile_used: Option<String>,
+    pub backup_file: Option<String>,
+}
+
+/// Documento editável em memória: título, schema, registros e metadados esparsos por célula.
+///
+/// `cell_formats` e `cell_overrides` ficam indexados por `CellAddress` fora de `Record`
+/// para que células sem exceção tenham custo zero de memória.
 #[derive(Clone, Debug)]
 pub struct Document {
     pub title: String,
@@ -41,6 +80,8 @@ pub struct Document {
     pub root_records: Vec<RecordId>,
     pub cell_formats: HashMap<CellAddress, Format>,
     pub cell_overrides: HashMap<CellAddress, CellOverride>,
+    pub import_profiles: Vec<ImportProfileRecord>,
+    pub import_history: Vec<ImportHistoryEntry>,
 }
 
 impl Document {
@@ -62,6 +103,8 @@ impl Document {
             root_records: Vec::new(),
             cell_formats: HashMap::new(),
             cell_overrides: HashMap::new(),
+            import_profiles: Vec::new(),
+            import_history: Vec::new(),
         }
     }
 
@@ -75,6 +118,8 @@ impl Document {
             root_records: Vec::new(),
             cell_formats: HashMap::new(),
             cell_overrides: HashMap::new(),
+            import_profiles: Vec::new(),
+            import_history: Vec::new(),
         }
     }
 
@@ -180,6 +225,8 @@ impl Document {
     }
 
     /// Remove um registro e todos os seus descendentes (e exceções de formato dessas células).
+    ///
+    /// Limpa também `cell_formats` e `cell_overrides` da subárvore para não deixar entradas órfãs.
     pub fn remove_subtree(&mut self, record_id: RecordId) -> Option<RemovedSubtree> {
         let snap = self.snapshot_subtree(record_id)?;
         let parent = self.record(record_id).and_then(|r| r.parent);

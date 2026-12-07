@@ -16,6 +16,9 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Carregamento de tamanhos de fonte do ambiente do usuário com fallback legível (11 e 12 pt).
+//!
+//! Lê configurações do desktop (GTK, KDE, Xfce) para respeitar a escala do sistema
+//! operacional antes de construir o primeiro frame em `egui`.
 
 pub const DEFAULT_SMALL_PT: f32 = 11.0;
 pub const DEFAULT_BODY_PT: f32 = 12.0;

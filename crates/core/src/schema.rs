@@ -16,6 +16,11 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Definição de schema em árvore estrita na v1.
+//!
+//! Separa a definição estrutural (tipos, campos, grupos de colunas e formatos
+//! personalizados) dos dados em `Document`. Na v1 cada `TypeId` filho pertence a
+//! exatamente um campo `List` sem ciclos, garantindo caminho único de blocos na grade
+//! (`docs/03-modelo-e-arquitetura.md`).
 
 use crate::format_model::Format;
 use crate::ids::{ColumnGroupId, CustomFormatId, FieldId, TypeId};
@@ -79,6 +84,25 @@ pub struct ListOption {
     pub color: Option<ColorRgba>,
 }
 
+/// Política de unicidade de valores em uma coluna escalar (`I32`, `I65`, `E30`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UniquePolicy {
+    #[default]
+    None,
+    Warn,
+    Enforce,
+}
+
+/// Escopo em que a unicidade de valores é verificada (`E30`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UniqueScope {
+    #[default]
+    Block,
+    WithinParent,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ColumnGroup {
     pub id: ColumnGroupId,
@@ -95,6 +119,10 @@ pub struct CustomFormatDef {
     pub canonical: String,
 }
 
+/// Definição de um campo pertencente a um `TypeDef` (coluna escalar ou bloco filho `List`).
+///
+/// Quando `formula` é `Some`, o campo é uma coluna calculada (`Scalar`) cujo valor
+/// padrão vem da avaliação da fórmula, podendo ter exceções em `Document::cell_overrides`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FieldDef {
     pub id: FieldId,
@@ -107,6 +135,10 @@ pub struct FieldDef {
     pub list_options: Vec<ListOption>,
     #[serde(default)]
     pub formula: Option<String>,
+    #[serde(default)]
+    pub unique_policy: UniquePolicy,
+    #[serde(default)]
+    pub unique_scope: UniqueScope,
 }
 
 impl FieldDef {
@@ -120,6 +152,8 @@ impl FieldDef {
             width: None,
             list_options: Vec::new(),
             formula: None,
+            unique_policy: UniquePolicy::None,
+            unique_scope: UniqueScope::Block,
         }
     }
 
@@ -133,6 +167,8 @@ impl FieldDef {
             width: None,
             list_options: Vec::new(),
             formula: None,
+            unique_policy: UniquePolicy::None,
+            unique_scope: UniqueScope::Block,
         }
     }
 
@@ -198,6 +234,10 @@ impl TypeDef {
     }
 }
 
+/// Schema completo do documento em memória.
+///
+/// Mantém os tipos em `HashMap<TypeId, TypeDef>` ancorados em `root_type`, além de
+/// `column_groups` (cabeçalhos hierárquicos) e `custom_formats` compartilhados.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Schema {
     pub root_type: TypeId,
@@ -369,6 +409,9 @@ impl Schema {
     }
 
     /// Garante que o schema forma uma árvore estrita sem ciclos nem compartilhamento de `TypeId`.
+    ///
+    /// Impede ambiguidade na ordem linear das faixas de colunas e recursão infinita
+    /// ao percorrer descendentes (`docs/03-modelo-e-arquitetura.md`).
     pub fn validate_strict_tree(&self) -> Result<(), SchemaError> {
         if !self.types.contains_key(&self.root_type) {
             return Err(SchemaError::TypeNotFound(self.root_type));

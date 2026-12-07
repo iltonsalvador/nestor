@@ -16,6 +16,10 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Formatação de valores, precedência coluna/célula, catálogo completo, formato personalizado e parser pt-BR / en.
+//!
+//! Opera apenas sobre `Value` e `Format` de `nestor_core`, resolvendo cada propriedade
+//! na ordem `célula -> coluna -> padrão do ScalarKind` (`docs/03-modelo-e-arquitetura.md`).
+//! Inclui `NumberLocale` para separar exibição pt-BR/en da forma canônica persistida.
 
 pub mod custom;
 
@@ -119,6 +123,9 @@ pub struct ResolvedFormat {
 }
 
 /// Resolve formato efetivo: `célula ?? coluna ?? padrão do tipo` (R117).
+///
+/// Cada atributo é resolvido individualmente para permitir que a célula altere, por
+/// exemplo, apenas a cor de fundo sem perder o formato numérico definido na coluna.
 #[must_use]
 pub fn resolve_format(
     cell: Option<&Format>,

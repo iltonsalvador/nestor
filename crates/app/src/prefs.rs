@@ -17,6 +17,11 @@
 
 //! Preferências do usuário (`settings.json`) e estado local de sessão (`state.json`),
 //! armazenados nos diretórios padrão do sistema operacional com gravação atômica.
+//!
+//! Separa preferências explícitas do usuário (`XDG_CONFIG_HOME` / `APPDATA`) do estado
+//! local transitório da máquina (`XDG_STATE_HOME` / `LOCALAPPDATA`: geometria de janela,
+//! último diretório de diálogo e arquivos recentes), migrando `prefs.json` legado
+//! automaticamente (`docs/05-persistencia-e-intercambio.md`).
 
 use crate::theme::ThemeMode;
 use nestor_core::{ColorRgba, DateFormat};
@@ -178,6 +183,8 @@ pub struct UserSettings {
     pub quick_text_color: ColorRgba,
     pub quick_fill_color: ColorRgba,
     pub quick_date_format: Option<DateFormat>,
+    pub auto_backup_on_import: bool,
+    pub backup_dir: Option<String>,
 }
 
 /// Alias mantido para compatibilidade interna com o restante da camada `app`.
@@ -199,6 +206,8 @@ impl Default for UserSettings {
             quick_text_color: DEFAULT_QUICK_TEXT_COLOR,
             quick_fill_color: DEFAULT_QUICK_FILL_COLOR,
             quick_date_format: None,
+            auto_backup_on_import: true,
+            backup_dir: None,
         }
     }
 }
@@ -588,6 +597,7 @@ mod tests {
             quick_text_color: ColorRgba::new(10, 20, 30, 255),
             quick_fill_color: ColorRgba::new(240, 241, 242, 255),
             quick_date_format: Some(DateFormat::Iso),
+            ..UserSettings::default()
         };
         assert_eq!(p.parsed_theme_mode(), ThemeMode::Dark);
         assert_eq!(p.parsed_locale(), Some(Locale::PtBr));

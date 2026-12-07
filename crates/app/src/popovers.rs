@@ -16,7 +16,12 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Popovers e menus unificados (Filtro Excel, Totais Σ, Catálogo de Formatos, Personalizado, Menu de Contexto).
+//!
+//! Todos os popovers são desenhados em `egui::Area` com `Order::Foreground` e IDs
+//! explícitos para isolar foco de teclado e fechamento por `Esc`/clique externo sem
+//! interferir nos cliques da grade (`docs/02-interface-e-interacao.md`).
 
+use crate::excel_ui::draw_excel_wizards;
 use crate::formula_ui::{draw_formula_help_popover, draw_fx_browser_popover, FormulaTarget};
 use crate::icons::{draw_icon, Icon};
 use crate::menu::{
@@ -56,6 +61,7 @@ pub fn draw_popovers_and_dialogs(ctx: &egui::Context, app: &mut EditorApp, pal: 
     draw_fx_browser_popover(ctx, app, pal);
     draw_formula_help_popover(ctx, app, pal);
     draw_active_dialog(ctx, app, pal);
+    draw_excel_wizards(ctx, app, pal);
 }
 
 fn draw_filter_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
@@ -1521,6 +1527,16 @@ fn draw_ribbon_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) 
                     menu_separator(ui, pal);
                     if menu_item(
                         ui,
+                        MenuItem::new(&t.ribbon.imp_excel).icon(Icon::ImportSheet),
+                        pal,
+                    )
+                    .1
+                    {
+                        app.start_excel_import();
+                        keep_open = false;
+                    }
+                    if menu_item(
+                        ui,
                         MenuItem::new(&t.ribbon.imp_json).icon(Icon::ImportSheet),
                         pal,
                     )
@@ -1539,7 +1555,57 @@ fn draw_ribbon_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) 
                         app.start_csv_import();
                         keep_open = false;
                     }
+                    if menu_item(
+                        ui,
+                        MenuItem::new(&t.excel.imp_clipboard).icon(Icon::Paste),
+                        pal,
+                    )
+                    .1
+                    {
+                        app.start_clipboard_import();
+                        keep_open = false;
+                    }
+                    if menu_item(
+                        ui,
+                        MenuItem::new(&t.excel.imp_eda_blocks).icon(Icon::BlocksPlus),
+                        pal,
+                    )
+                    .1
+                    {
+                        app.start_eda_blocks_import();
+                        keep_open = false;
+                    }
+                    if menu_item(
+                        ui,
+                        MenuItem::new(&t.excel.quick_reimport_last).icon(Icon::ImportSheet),
+                        pal,
+                    )
+                    .1
+                    {
+                        app.quick_reimport_last_excel();
+                        keep_open = false;
+                    }
+                    if menu_item(
+                        ui,
+                        MenuItem::new(&t.excel.history_menu_item).icon(Icon::Clock),
+                        pal,
+                    )
+                    .1
+                    {
+                        app.show_import_history = true;
+                        keep_open = false;
+                    }
                     menu_separator(ui, pal);
+                    if menu_item(
+                        ui,
+                        MenuItem::new(&t.ribbon.exp_excel).icon(Icon::ExportSheet),
+                        pal,
+                    )
+                    .1
+                    {
+                        app.start_excel_export();
+                        keep_open = false;
+                    }
                     if menu_item(
                         ui,
                         MenuItem::new(&t.ribbon.exp_json_all).icon(Icon::ExportSheet),
@@ -2416,6 +2482,8 @@ fn draw_column_config_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &Pa
     let col_fmt = fdef.format.clone();
     let list_opts = fdef.list_options.clone();
     let col_name = fdef.name.clone();
+    let cur_unique_policy = fdef.unique_policy;
+    let cur_unique_scope = fdef.unique_scope;
 
     let mut keep_open = true;
     let anchor = clamp_menu_pos(ctx, st.anchor_pos, 310.0, 380.0);
@@ -2555,6 +2623,62 @@ fn draw_column_config_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &Pa
                 });
                 if opts_changed {
                     app.set_field_list_options(st.type_id, st.field_id, next_opts);
+                }
+
+                // Unicidade (I32 / I65 / E30)
+                menu_separator(ui, pal);
+                ui.label(egui::RichText::new(&t.dialogs.col_cfg_unique).size(pal.fonts.small));
+                ui.horizontal(|ui| {
+                    for (pol, lbl) in [
+                        (
+                            nestor_core::UniquePolicy::None,
+                            &t.dialogs.col_cfg_unique_none,
+                        ),
+                        (
+                            nestor_core::UniquePolicy::Warn,
+                            &t.dialogs.col_cfg_unique_warn,
+                        ),
+                        (
+                            nestor_core::UniquePolicy::Enforce,
+                            &t.dialogs.col_cfg_unique_enforce,
+                        ),
+                    ] {
+                        if ui.selectable_label(cur_unique_policy == pol, lbl).clicked()
+                            && cur_unique_policy != pol
+                        {
+                            app.set_field_uniqueness(
+                                st.type_id,
+                                st.field_id,
+                                pol,
+                                cur_unique_scope,
+                            );
+                        }
+                    }
+                });
+                if cur_unique_policy != nestor_core::UniquePolicy::None {
+                    ui.horizontal(|ui| {
+                        for (sc, lbl) in [
+                            (
+                                nestor_core::UniqueScope::Block,
+                                &t.dialogs.col_cfg_unique_scope_block,
+                            ),
+                            (
+                                nestor_core::UniqueScope::WithinParent,
+                                &t.dialogs.col_cfg_unique_scope_parent,
+                            ),
+                        ] {
+                            if ui.selectable_label(cur_unique_scope == sc, lbl).clicked()
+                                && cur_unique_scope != sc
+                            {
+                                app.set_field_uniqueness(
+                                    st.type_id,
+                                    st.field_id,
+                                    cur_unique_policy,
+                                    sc,
+                                );
+                            }
+                        }
+                    });
                 }
 
                 menu_separator(ui, pal);
@@ -3039,5 +3163,75 @@ fn draw_active_dialog(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
 
     if keep {
         app.dialog = Some(dlg);
+    }
+
+    if app.show_import_history {
+        let mut open = true;
+        let hist_title = t.excel.history_title.clone();
+        egui::Window::new(hist_title)
+            .id(egui::Id::new("import_history_viewer_win"))
+            .open(&mut open)
+            .resizable(true)
+            .default_size([720.0, 380.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if secondary_button(ui, &t.excel.open_backups_folder, pal).clicked() {
+                        let bdir = app.backup_folder_path();
+                        let _ = std::fs::create_dir_all(&bdir);
+                        #[cfg(target_os = "windows")]
+                        let _ = std::process::Command::new("explorer").arg(&bdir).spawn();
+                        #[cfg(target_os = "macos")]
+                        let _ = std::process::Command::new("open").arg(&bdir).spawn();
+                        #[cfg(all(unix, not(target_os = "macos")))]
+                        let _ = std::process::Command::new("xdg-open").arg(&bdir).spawn();
+                    }
+                    ui.checkbox(
+                        &mut app.prefs.auto_backup_on_import,
+                        &t.excel.auto_backup_check,
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.import_history_filter)
+                            .desired_width(140.0)
+                            .hint_text("Filtrar..."),
+                    );
+                });
+                ui.separator();
+                let filter_q = app.import_history_filter.trim().to_lowercase();
+                egui::ScrollArea::both().show(ui, |ui| {
+                    egui::Grid::new("import_hist_grid")
+                        .num_columns(7)
+                        .striped(true)
+                        .spacing([12.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.strong("Arquivo");
+                            ui.strong("Modo");
+                            ui.strong("Blocos");
+                            ui.strong("+Novos");
+                            ui.strong("~Atual.");
+                            ui.strong("-Excl.");
+                            ui.strong("Backup");
+                            ui.end_row();
+                            for entry in &app.document.import_history {
+                                if !filter_q.is_empty()
+                                    && !entry.source_file.to_lowercase().contains(&filter_q)
+                                    && !entry.mode.to_lowercase().contains(&filter_q)
+                                {
+                                    continue;
+                                }
+                                ui.label(&entry.source_file);
+                                ui.label(&entry.mode);
+                                ui.label(entry.target_blocks.join(", "));
+                                ui.label(entry.inserted.to_string());
+                                ui.label(entry.updated.to_string());
+                                ui.label(entry.deleted.to_string());
+                                ui.label(entry.backup_file.as_deref().unwrap_or("-"));
+                                ui.end_row();
+                            }
+                        });
+                });
+            });
+        if !open {
+            app.show_import_history = false;
+        }
     }
 }

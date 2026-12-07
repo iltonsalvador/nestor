@@ -16,6 +16,9 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Motor de layout, geometria hierárquica, virtualização em dois eixos e navegação visual.
+//!
+//! Transforma `Document` + `ViewCache` em coordenadas 2D (`ColumnLayout` e `LayoutMetrics`)
+//! e gera apenas os elementos visíveis no `ViewportPlan` (`docs/04-grade-layout-e-desempenho.md`).
 
 pub mod columns;
 pub mod fenwick;

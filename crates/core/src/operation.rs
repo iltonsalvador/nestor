@@ -16,6 +16,9 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Operações serializáveis sobre dados, schema e formatação.
+//!
+//! Toda mutação do documento passa por `Operation` para manter histórico único de
+//! undo/redo e preparar futura replicação por log de operações (`docs/03-modelo-e-arquitetura.md`).
 
 use crate::format_model::Format;
 use crate::ids::{CellAddress, CustomFormatId, FieldId, OperationId, RecordId, TypeId};
@@ -153,6 +156,12 @@ pub enum SchemaOp {
         field_id: FieldId,
         options: Vec<ListOption>,
     },
+    SetFieldUniqueness {
+        type_id: TypeId,
+        field_id: FieldId,
+        unique_policy: crate::schema::UniquePolicy,
+        unique_scope: crate::schema::UniqueScope,
+    },
     AddCustomFormat(CustomFormatDef),
     RenameCustomFormat {
         id: CustomFormatId,
@@ -180,6 +189,9 @@ pub enum FormatOp {
 }
 
 /// Descreve o escopo mínimo afetado por uma operação aplicada ou revertida.
+///
+/// Permite que `nestor_view` e `nestor_formulas` invalidem apenas os registros e
+/// campos tocados em vez de reconstruir toda a grade a cada edição de célula.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChangeInvalidation {
     pub full_rebuild: bool,

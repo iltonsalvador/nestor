@@ -16,6 +16,9 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Códigos de erro do motor de fórmulas (F33).
+//!
+//! Mapeia códigos localizados (`#TIPO!`/`#TYPE!`, `#NOME?`/`#NAME?`, `#CICLO!`/`#CYCLE!`,
+//! `#N/D`/`#N/A`) para o mesmo enum, preservando propagação de erro na avaliação (`docs/07-formulas.md`).
 
 use serde::{Deserialize, Serialize};
 use std::fmt;

@@ -16,6 +16,11 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Trava de arquivo por documento e detecção preventiva de pastas sincronizadas/rede.
+//!
+//! O `.eda` usa SQLite com gravação em `.tmp` e rename; manter um arquivo aberto
+//! simultaneamente em duas instâncias ou em pastas sincronizadas (OneDrive/Dropbox)
+//! pode gerar conflitos ou corrupção, daí a trava cooperativa e o aviso não bloqueante
+//! (`docs/05-persistencia-e-intercambio.md`).
 
 use crate::StoreError;
 use std::fs::{self, OpenOptions};
@@ -29,6 +34,9 @@ pub struct DocumentLock {
 
 impl DocumentLock {
     /// Adquire trava exclusiva criando `<arquivo>.lock` atomicamente.
+    ///
+    /// Usa `create_new(true)` (`O_EXCL`) para evitar condição de corrida entre duas
+    /// instâncias locais; a remoção ocorre automaticamente no `Drop`.
     pub fn acquire(doc_path: &Path) -> Result<Self, StoreError> {
         let lock_path = lock_path_for(doc_path);
         match OpenOptions::new()

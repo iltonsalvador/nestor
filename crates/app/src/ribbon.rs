@@ -16,6 +16,9 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Barra de título própria estilo Excel e faixa de comandos com ícones vetoriais e cores por grupo.
+//!
+//! Suporta alternar entre decorações nativas do sistema e janela sem bordas (`title_bar_bg`)
+//! mantendo botões de janela e ações rápidas consistentes (`docs/02-interface-e-interacao.md`).
 
 use crate::icons::{draw_icon, Icon};
 use crate::state::{EditorApp, RibbonPopoverKind};

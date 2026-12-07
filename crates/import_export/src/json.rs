@@ -16,6 +16,10 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Importação com prévia/inferência e exportação hierárquica em JSON.
+//!
+//! Infere um schema em árvore estrita (cada caminho de coleção recebe um `TypeDef`
+//! próprio para evitar compartilhamento de tipos na v1) e aplica teto de 64 MiB
+//! (`docs/05-persistencia-e-intercambio.md`).
 
 use crate::ImportExportError;
 use nestor_core::{

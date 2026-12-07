@@ -43,3 +43,6 @@
 *.swo
 .DS_Store
 Thumbs.db
+
+# Tools
+rust-code-analysis-cli

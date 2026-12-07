@@ -16,6 +16,10 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Núcleo de domínio do nestor (Nested Data Editor).
+//!
+//! Concentra schema em árvore estrita, tipos de valor sem perda de precisão,
+//! documento indexado em arena (`SlotMap`) e histórico transacional de undo/redo,
+//! sem depender de interface gráfica nem de SQLite (`docs/03-modelo-e-arquitetura.md`).
 
 pub mod date;
 pub mod decimal;
@@ -31,7 +35,7 @@ pub mod value;
 
 pub use date::{DateError, NaiveDate};
 pub use decimal::{Decimal, DecimalError};
-pub use document::{Document, RecordKey};
+pub use document::{Document, ImportHistoryEntry, ImportProfileRecord, RecordKey};
 pub use format_model::{
     Alignment, BoolFormat, ColorRgba, CurrencyPosition, DateFormat, Format, NegativeStyle,
     NumberFormat, SpecialFormat,
@@ -42,7 +46,7 @@ pub use operation::{ChangeInvalidation, DataOp, FormatOp, Operation, OperationEn
 pub use record::{Record, RecordSubtree};
 pub use schema::{
     ColumnGroup, CustomFormatDef, FieldDef, FieldKind, ListOption, ScalarKind, Schema, SchemaError,
-    TypeDef,
+    TypeDef, UniquePolicy, UniqueScope,
 };
 pub use value::{
     format_duration_hms, format_time_hm, format_time_hms, parse_datetime_value,
@@ -321,5 +325,35 @@ mod tests {
             .unwrap()
             .field(dup_id)
             .is_none());
+    }
+
+    #[test]
+    fn set_field_uniqueness_undo_redo() {
+        let (mut doc, ids) = build_demo_document();
+        let mut hist = UndoHistory::new();
+        hist.apply(
+            &mut doc,
+            Operation::Schema(SchemaOp::SetFieldUniqueness {
+                type_id: ids.root_type,
+                field_id: ids.ped_cliente,
+                unique_policy: UniquePolicy::Enforce,
+                unique_scope: UniqueScope::WithinParent,
+            }),
+            "Definir unicidade",
+        )
+        .unwrap();
+        let f = doc.schema.find_field(ids.ped_cliente).unwrap().1;
+        assert_eq!(f.unique_policy, UniquePolicy::Enforce);
+        assert_eq!(f.unique_scope, UniqueScope::WithinParent);
+
+        hist.undo(&mut doc).unwrap();
+        let f_back = doc.schema.find_field(ids.ped_cliente).unwrap().1;
+        assert_eq!(f_back.unique_policy, UniquePolicy::None);
+        assert_eq!(f_back.unique_scope, UniqueScope::Block);
+
+        hist.redo(&mut doc).unwrap();
+        let f_redo = doc.schema.find_field(ids.ped_cliente).unwrap().1;
+        assert_eq!(f_redo.unique_policy, UniquePolicy::Enforce);
+        assert_eq!(f_redo.unique_scope, UniqueScope::WithinParent);
     }
 }

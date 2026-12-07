@@ -16,6 +16,10 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Lexer com preservação de spans em bytes para editor, parser e tradutor.
+//!
+//! Os `Span` em bytes permitem destacar erros e colorir referências diretamente no
+//! `TextEdit` da barra de fórmulas sem re-tokenizar por caractere. Reconhece tanto
+//! referências localizadas (`[Coluna]`) quanto tokens canônicos (`@F(uuid)`, `@B(uuid)`).
 
 use crate::ast::{FormulaLocale, Span};
 use crate::error::FormulaError;

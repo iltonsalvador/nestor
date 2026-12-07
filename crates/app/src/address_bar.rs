@@ -16,6 +16,10 @@
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Barra de endereço e edição (equivalente à barra de fórmulas do Excel).
+//!
+//! Exibe o caminho legível do alvo selecionado e mantém buffer próprio sincronizado
+//! com a célula ativa ou com `FormulaEditSession` para edição contínua sem abrir o
+//! editor inline na grade (`docs/02-interface-e-interacao.md`).
 
 use crate::formula_ui::{
     apply_completion_item, build_formula_layouter, byte_idx_to_char_idx, char_idx_to_byte_idx,
