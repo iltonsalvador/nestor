@@ -167,6 +167,68 @@ fn detect_platform_fonts() -> UiFonts {
     UiFonts::fallback()
 }
 
+/// Instala uma fonte CJK do sistema operacional como fallback em `egui` para renderizar
+/// corretamente caracteres de Chinês Simplificado (`zh-CN`) sem caixas vazias (`☐`).
+///
+/// Mantém as fontes padrão do `egui` na frente da cadeia para preservar métricas latinas.
+pub fn install_cjk_fallback_font(ctx: &egui::Context) {
+    let Some(bytes) = load_system_cjk_font_bytes() else {
+        return;
+    };
+    let mut defs = egui::FontDefinitions::default();
+    let key = "system_cjk_fallback".to_owned();
+    defs.font_data.insert(
+        key.clone(),
+        std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+    );
+    defs.families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .push(key.clone());
+    defs.families
+        .entry(egui::FontFamily::Monospace)
+        .or_default()
+        .push(key);
+    ctx.set_fonts(defs);
+}
+
+fn load_system_cjk_font_bytes() -> Option<Vec<u8>> {
+    #[cfg(target_os = "linux")]
+    const CANDIDATES: &[&str] = &[
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansSC-Regular.ttf",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+    ];
+    #[cfg(target_os = "windows")]
+    const CANDIDATES: &[&str] = &[
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\msyh.ttf",
+        r"C:\Windows\Fonts\simhei.ttf",
+        r"C:\Windows\Fonts\simsun.ttc",
+    ];
+    #[cfg(target_os = "macos")]
+    const CANDIDATES: &[&str] = &[
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/STHeiti Light.ttc",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+    ];
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    const CANDIDATES: &[&str] = &[];
+
+    for path in CANDIDATES {
+        if let Ok(bytes) = std::fs::read(path) {
+            if !bytes.is_empty() {
+                return Some(bytes);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(target_os = "linux")]
 fn read_gsettings(key: &str) -> Option<String> {
     let out = std::process::Command::new("gsettings")

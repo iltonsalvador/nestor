@@ -1635,7 +1635,11 @@ fn draw_ribbon_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) 
                     {
                         app.dialog = Some(ActiveDialog::CsvExportPick {
                             selected_type: app.document.schema.root_type,
-                            delimiter: if app.locale == Locale::PtBr { ';' } else { ',' },
+                            delimiter: if app.locale.uses_decimal_comma() {
+                                ';'
+                            } else {
+                                ','
+                            },
                             only_visible: true,
                         });
                         keep_open = false;

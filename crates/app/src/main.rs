@@ -53,6 +53,7 @@ struct NestorApplication {
     app: EditorApp,
     decorations_synced: bool,
     pending_state_save_at: Option<std::time::Instant>,
+    last_theme_pref: Option<egui::ThemePreference>,
 }
 
 impl eframe::App for NestorApplication {
@@ -167,7 +168,10 @@ impl eframe::App for NestorApplication {
             ThemeMode::Light => egui::ThemePreference::Light,
             ThemeMode::Dark => egui::ThemePreference::Dark,
         };
-        ctx.set_theme(pref);
+        if self.last_theme_pref != Some(pref) {
+            self.last_theme_pref = Some(pref);
+            ctx.set_theme(pref);
+        }
         ctx.set_zoom_factor(self.app.ui_zoom);
         let pal = self.app.palette(ctx);
 
@@ -432,6 +436,7 @@ fn main() -> eframe::Result<()> {
                 let info = rs.adapter.get_info();
                 app.gpu_backend_info = format!("wgpu ({:?} — {})", info.backend, info.name);
             }
+            fonts::install_cjk_fallback_font(&cc.egui_ctx);
             app.fonts.apply_to_context(&cc.egui_ctx);
             cc.egui_ctx.options_mut(|o| {
                 o.zoom_with_keyboard = false;
@@ -446,6 +451,7 @@ fn main() -> eframe::Result<()> {
                 app,
                 decorations_synced: false,
                 pending_state_save_at: None,
+                last_theme_pref: None,
             }))
         }),
     )

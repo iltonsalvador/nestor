@@ -34,6 +34,7 @@ use nestor_core::{
     TypeId,
 };
 use nestor_format::{apply_custom_format, localized_to_canonical, NumberLocale};
+use nestor_i18n::Locale;
 use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
 
@@ -285,7 +286,11 @@ impl EvalCache {
             .dag
             .meta
             .iter()
-            .filter(|(_, m)| m.uses_sibling_position || !m.all_blocks.is_empty())
+            .filter(|(_, m)| {
+                m.uses_sibling_position
+                    || !m.all_blocks.is_empty()
+                    || !m.same_parent_blocks.is_empty()
+            })
             .map(|(fid, _)| *fid)
             .collect();
 
@@ -448,7 +453,9 @@ fn eval_expr(
         CompiledExpr::Text(s) => EvalValue::Text(s.clone()),
         CompiledExpr::Boolean(b) => EvalValue::Boolean(*b),
         CompiledExpr::Error(e) => EvalValue::Error(*e),
-        CompiledExpr::AllUnresolved => EvalValue::Error(FormulaError::Ref),
+        CompiledExpr::AllUnresolved | CompiledExpr::SameParentUnresolved => {
+            EvalValue::Error(FormulaError::Ref)
+        }
         CompiledExpr::Ref(r) => eval_field_ref(st, doc, scope, record_id, r, is_en, false, stack),
         CompiledExpr::All {
             target_type,
@@ -468,6 +475,20 @@ fn eval_expr(
             }
             EvalValue::List(out)
         }
+        CompiledExpr::SameParent {
+            target_type,
+            field_id,
+        } => eval_same_parent(
+            st,
+            doc,
+            scope,
+            record_id,
+            *target_type,
+            *field_id,
+            is_en,
+            false,
+            stack,
+        ),
         CompiledExpr::Unary { op, expr } => {
             let v = eval_expr(st, doc, scope, record_id, expr, is_en, stack);
             match v {
@@ -1134,7 +1155,7 @@ fn eval_call(
             eval_positional_fn(st, doc, scope, record_id, func, args, is_en, stack)
         }
 
-        FuncId::All => EvalValue::Error(FormulaError::Value),
+        FuncId::All | FuncId::SameParent => EvalValue::Error(FormulaError::Value),
     }
 }
 
@@ -1152,8 +1173,129 @@ fn eval_arg_with_scope(
         CompiledExpr::Ref(r) => {
             eval_field_ref(st, doc, scope, record_id, r, is_en, visible_only, stack)
         }
+        CompiledExpr::SameParent {
+            target_type,
+            field_id,
+        } => eval_same_parent(
+            st,
+            doc,
+            scope,
+            record_id,
+            *target_type,
+            *field_id,
+            is_en,
+            visible_only,
+            stack,
+        ),
         other => eval_expr(st, doc, scope, record_id, other, is_en, stack),
     }
+}
+
+fn eval_same_parent(
+    st: &mut EvalCacheState,
+    doc: &Document,
+    scope: &dyn VisibilityScope,
+    record_id: RecordId,
+    target_type: TypeId,
+    field_id: FieldId,
+    is_en: bool,
+    visible_only: bool,
+    stack: &mut Vec<CellAddress>,
+) -> EvalValue {
+    let Some(rec) = doc.record(record_id) else {
+        return EvalValue::Error(FormulaError::Ref);
+    };
+    let mut rids = Vec::new();
+    if rec.type_id == target_type {
+        if let Some((parent_tid, _)) = doc.schema.parent_of_type(rec.type_id) {
+            let mut anchor_opt = None;
+            let mut cur = rec.parent.map(|(p, _)| p);
+            let mut guard = 0usize;
+            while let Some(pid) = cur {
+                if let Some(prec) = doc.record(pid) {
+                    if prec.type_id == parent_tid {
+                        anchor_opt = Some(pid);
+                        break;
+                    }
+                    cur = prec.parent.map(|(p, _)| p);
+                } else {
+                    break;
+                }
+                guard += 1;
+                if guard > 64 {
+                    break;
+                }
+            }
+            let Some(anchor_rid) = anchor_opt else {
+                return EvalValue::Error(FormulaError::Ref);
+            };
+            collect_descendants_of_type(
+                doc,
+                scope,
+                anchor_rid,
+                target_type,
+                visible_only,
+                &mut rids,
+            );
+        } else if visible_only {
+            rids.extend_from_slice(scope.visible_roots(doc));
+        } else {
+            rids.extend_from_slice(&doc.root_records);
+        }
+    } else {
+        let Some(lca_tid) = doc
+            .schema
+            .lowest_common_ancestor_type(rec.type_id, target_type)
+        else {
+            return EvalValue::Error(FormulaError::Ref);
+        };
+        let mut anchor_opt = None;
+        let mut cur = Some(record_id);
+        let mut guard = 0usize;
+        while let Some(cid) = cur {
+            if let Some(crec) = doc.record(cid) {
+                if crec.type_id == lca_tid {
+                    anchor_opt = Some(cid);
+                    break;
+                }
+                cur = crec.parent.map(|(p, _)| p);
+            } else {
+                break;
+            }
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+        }
+        let Some(anchor_rid) = anchor_opt else {
+            return EvalValue::Error(FormulaError::Ref);
+        };
+        if lca_tid == target_type {
+            rids.push(anchor_rid);
+        } else {
+            collect_descendants_of_type(
+                doc,
+                scope,
+                anchor_rid,
+                target_type,
+                visible_only,
+                &mut rids,
+            );
+        }
+    }
+
+    let mut out = Vec::with_capacity(rids.len());
+    for rid in rids {
+        out.push(eval_cell_inner(
+            st,
+            doc,
+            scope,
+            CellAddress::new(rid, field_id),
+            is_en,
+            stack,
+        ));
+    }
+    EvalValue::List(out)
 }
 
 fn to_bool(v: &EvalValue) -> Result<bool, FormulaError> {
@@ -2142,11 +2284,27 @@ fn parse_criteria_operand(raw: &str) -> EvalValue {
     if let Ok(dt) = NaiveDate::parse_user_input(raw, NaiveDate::current_system_year()) {
         return EvalValue::Date(dt);
     }
-    match raw.to_uppercase().as_str() {
-        "VERDADEIRO" | "TRUE" | "SIM" | "YES" => EvalValue::Boolean(true),
-        "FALSO" | "FALSE" | "NÃO" | "NAO" | "NO" => EvalValue::Boolean(false),
-        _ => EvalValue::Text(raw.to_string()),
+    let up = raw.trim().to_uppercase();
+    for &loc in Locale::all() {
+        let kw = &loc.strings().formulas.keywords;
+        if kw.bool_true.trim().to_uppercase() == up
+            || kw
+                .bool_true_aliases
+                .iter()
+                .any(|a| a.trim().to_uppercase() == up)
+        {
+            return EvalValue::Boolean(true);
+        }
+        if kw.bool_false.trim().to_uppercase() == up
+            || kw
+                .bool_false_aliases
+                .iter()
+                .any(|a| a.trim().to_uppercase() == up)
+        {
+            return EvalValue::Boolean(false);
+        }
     }
+    EvalValue::Text(raw.to_string())
 }
 
 fn wildcard_match(pattern: &str, text: &str) -> bool {

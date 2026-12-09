@@ -22,6 +22,7 @@
 
 use crate::error::FormulaError;
 use nestor_core::{format_duration_hms, format_time_hms, Decimal, NaiveDate, Value};
+use nestor_i18n::{fmt1, Locale};
 use std::cmp::Ordering;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -102,7 +103,7 @@ impl EvalValue {
     }
 
     #[must_use]
-    pub fn to_core_value_locale(&self, is_en: bool) -> Value {
+    pub fn to_core_value_for_locale(&self, locale: Locale) -> Value {
         match self {
             Self::Null => Value::Null,
             Self::Text(s) => Value::Text(s.clone()),
@@ -115,9 +116,17 @@ impl EvalValue {
                 seconds: *seconds,
             },
             Self::Duration(secs) => Value::Duration(*secs),
-            Self::Error(e) => Value::Text(e.code(is_en).to_string()),
-            Self::List(items) => Value::Text(format!("[Lista ({})]", items.len())),
+            Self::Error(e) => Value::Text(e.code_for_locale(locale).to_string()),
+            Self::List(items) => Value::Text(fmt1(
+                &locale.strings().formulas.keywords.list_display,
+                items.len(),
+            )),
         }
+    }
+
+    #[must_use]
+    pub fn to_core_value_locale(&self, is_en: bool) -> Value {
+        self.to_core_value_for_locale(if is_en { Locale::En } else { Locale::PtBr })
     }
 
     #[must_use]
@@ -140,46 +149,52 @@ impl EvalValue {
 
     /// Concatenação textual (`&` e `CONCATENAR`).
     #[must_use]
-    pub fn to_concat_string(&self, is_en: bool) -> String {
+    pub fn to_concat_string_for_locale(&self, locale: Locale) -> String {
+        let uses_comma = locale.uses_decimal_comma();
         match self {
             Self::Null => String::new(),
             Self::Text(s) => s.clone(),
             Self::Number(d) => {
-                if is_en {
-                    d.to_string_canonical()
-                } else {
+                if uses_comma {
                     d.to_string_canonical().replace('.', ",")
+                } else {
+                    d.to_string_canonical()
                 }
             }
             Self::Boolean(b) => {
-                if is_en {
-                    if *b { "TRUE" } else { "FALSE" }.to_string()
-                } else if *b {
-                    "VERDADEIRO".to_string()
+                let kw = &locale.strings().formulas.keywords;
+                if *b {
+                    kw.bool_true.clone()
                 } else {
-                    "FALSO".to_string()
+                    kw.bool_false.clone()
                 }
             }
             Self::Date(d) => {
-                if is_en {
-                    d.format_iso()
-                } else {
+                if uses_comma {
                     d.format_pt_br()
+                } else {
+                    d.format_iso()
                 }
             }
             Self::Time(s) => format_time_hms(*s),
             Self::DateTime { date, seconds } => {
-                let d_str = if is_en {
-                    date.format_iso()
-                } else {
+                let d_str = if uses_comma {
                     date.format_pt_br()
+                } else {
+                    date.format_iso()
                 };
                 format!("{d_str} {}", format_time_hms(*seconds))
             }
             Self::Duration(secs) => format_duration_hms(*secs),
-            Self::Error(e) => e.code(is_en).to_string(),
+            Self::Error(e) => e.code_for_locale(locale).to_string(),
             Self::List(items) => format!("[{}]", items.len()),
         }
+    }
+
+    /// Concatenação textual (`&` e `CONCATENAR`).
+    #[must_use]
+    pub fn to_concat_string(&self, is_en: bool) -> String {
+        self.to_concat_string_for_locale(if is_en { Locale::En } else { Locale::PtBr })
     }
 
     /// Ordenação estável: valores válidos -> erros -> `Null` sempre por último (F37).

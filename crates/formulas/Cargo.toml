@@ -11,6 +11,7 @@ repository.workspace = true
 [dependencies]
 nestor-core.workspace = true
 nestor-format.workspace = true
+nestor-i18n.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 uuid.workspace = true

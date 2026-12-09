@@ -167,14 +167,14 @@ pub fn apply_completion_item(
     session: &mut FormulaEditSession,
     ctx: &CompletionContext,
     item: &CompletionItemKind,
-    is_en: bool,
+    locale: Locale,
 ) {
     let start = clamp_byte_to_char_boundary(&session.buffer, ctx.replace_span.start);
     let end = clamp_byte_to_char_boundary(&session.buffer, ctx.replace_span.end).max(start);
 
     let (insert, new_cursor_offset) = match item {
         CompletionItemKind::Function(meta) => {
-            let txt = format!("{}(", meta.localized_name(is_en));
+            let txt = format!("{}(", meta.name_for_locale(locale));
             let len = txt.len();
             (txt, len)
         }
@@ -209,7 +209,7 @@ pub fn draw_formula_completion_and_signature_popup(
     let Some(session_snap) = app.formula_edit.clone() else {
         return;
     };
-    let is_en = app.locale == Locale::En;
+    let ui_locale = app.locale;
     let formula_locale = app.formula_locale();
     let comp = completion_context(
         &session_snap.buffer,
@@ -246,7 +246,7 @@ pub fn draw_formula_completion_and_signature_popup(
 
                 if let Some((meta, arg_idx)) = comp.active_func {
                     ui.horizontal_wrapped(|ui| {
-                        let sig = meta.signature(is_en);
+                        let sig = meta.signature_for_locale(ui_locale);
                         ui.label(
                             egui::RichText::new(sig)
                                 .font(pal.fonts.mono_font())
@@ -265,7 +265,7 @@ pub fn draw_formula_completion_and_signature_popup(
                         );
                         if ui
                             .small_button("?")
-                            .on_hover_text(meta.description(is_en))
+                            .on_hover_text(meta.description_for_locale(ui_locale))
                             .clicked()
                         {
                             help_func = Some(meta);
@@ -288,8 +288,8 @@ pub fn draw_formula_completion_and_signature_popup(
                                 let (badge, label, detail) = match item {
                                     CompletionItemKind::Function(meta) => (
                                         "fx",
-                                        meta.localized_name(is_en).to_string(),
-                                        meta.description(is_en).to_string(),
+                                        meta.name_for_locale(ui_locale).to_string(),
+                                        meta.description_for_locale(ui_locale).to_string(),
                                     ),
                                     CompletionItemKind::SameRowField { name, .. } => {
                                         ("[ ]", name.clone(), String::new())
@@ -369,7 +369,7 @@ pub fn draw_formula_completion_and_signature_popup(
 
     if let Some(item) = chosen_item {
         if let Some(session) = app.formula_edit.as_mut() {
-            apply_completion_item(session, &comp, &item, is_en);
+            apply_completion_item(session, &comp, &item, ui_locale);
         }
         app.revalidate_formula_edit();
     }
@@ -379,7 +379,7 @@ pub fn draw_fx_browser_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &P
     let Some(mut st) = app.fx_browser.take() else {
         return;
     };
-    let is_en = app.locale == Locale::En;
+    let ui_locale = app.locale;
     let t = app.t();
     let mut keep_open = true;
     let mut insert_func: Option<&'static FuncMeta> = None;
@@ -414,7 +414,10 @@ pub fn draw_fx_browser_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &P
                     }
                     for &cat in FuncCategory::all() {
                         let sel = st.category == Some(cat);
-                        if ui.selectable_label(sel, cat.label(is_en)).clicked() {
+                        if ui
+                            .selectable_label(sel, cat.label_for_locale(ui_locale))
+                            .clicked()
+                        {
                             st.category = Some(cat);
                         }
                     }
@@ -432,8 +435,8 @@ pub fn draw_fx_browser_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &P
                                     continue;
                                 }
                             }
-                            let loc_name = meta.localized_name(is_en);
-                            let desc = meta.description(is_en);
+                            let loc_name = meta.name_for_locale(ui_locale);
+                            let desc = meta.description_for_locale(ui_locale);
                             if !q.is_empty()
                                 && !loc_name.to_lowercase().contains(&q)
                                 && !meta.canonical.to_lowercase().contains(&q)
@@ -446,7 +449,7 @@ pub fn draw_fx_browser_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &P
                                 ui.vertical(|ui| {
                                     ui.set_width(345.0);
                                     ui.label(
-                                        egui::RichText::new(meta.signature(is_en))
+                                        egui::RichText::new(meta.signature_for_locale(ui_locale))
                                             .font(pal.fonts.mono_font())
                                             .size(pal.fonts.small)
                                             .strong()
@@ -512,7 +515,7 @@ pub fn draw_formula_help_popover(ctx: &egui::Context, app: &mut EditorApp, pal: 
     let Some(mut st) = app.formula_help.take() else {
         return;
     };
-    let is_en = app.locale == Locale::En;
+    let ui_locale = app.locale;
     let t = app.t();
     let mut keep_open = true;
 
@@ -528,12 +531,12 @@ pub fn draw_formula_help_popover(ctx: &egui::Context, app: &mut EditorApp, pal: 
                     &format!(
                         "{} — {}",
                         t.formulas.help_title,
-                        st.func.localized_name(is_en)
+                        st.func.name_for_locale(ui_locale)
                     ),
                     pal,
                 );
                 ui.label(
-                    egui::RichText::new(st.func.signature(is_en))
+                    egui::RichText::new(st.func.signature_for_locale(ui_locale))
                         .font(pal.fonts.mono_font())
                         .size(pal.fonts.body)
                         .strong()
@@ -541,7 +544,7 @@ pub fn draw_formula_help_popover(ctx: &egui::Context, app: &mut EditorApp, pal: 
                 );
                 ui.add_space(4.0);
                 ui.label(
-                    egui::RichText::new(st.func.description(is_en))
+                    egui::RichText::new(st.func.description_for_locale(ui_locale))
                         .size(pal.fonts.body)
                         .color(pal.text_primary),
                 );
@@ -552,7 +555,7 @@ pub fn draw_formula_help_popover(ctx: &egui::Context, app: &mut EditorApp, pal: 
                         .color(pal.text_muted),
                 );
                 ui.label(
-                    egui::RichText::new(st.func.example(is_en))
+                    egui::RichText::new(st.func.example_for_locale(ui_locale))
                         .font(pal.fonts.mono_font())
                         .size(pal.fonts.small)
                         .color(pal.text_primary),

@@ -32,6 +32,7 @@ use crate::error::FormulaError;
 use crate::lexer::{tokenize, TokenKind};
 use crate::parser::parse_formula;
 use nestor_core::{FieldId, Format, NumberFormat, ScalarKind, Schema, TypeId};
+use nestor_i18n::{fmt1, fmt2, fmt4};
 use std::collections::HashSet;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,7 +97,7 @@ pub enum BlockRelation {
 /// Determina a relação hierárquica de `target_type` em relação a `context_type` na árvore estrita.
 ///
 /// Usado para aplicar a regra F08: colunas do mesmo bloco, ancestrais ou descendentes
-/// podem ser referenciadas diretamente; blocos não relacionados exigem `TUDO(...)`.
+/// podem ser referenciadas diretamente; blocos não relacionados exigem `TUDO(...)` ou `TUDO.PAI(...)`.
 #[must_use]
 pub fn block_relation(schema: &Schema, context_type: TypeId, target_type: TypeId) -> BlockRelation {
     if context_type == target_type {
@@ -144,11 +145,13 @@ pub fn compile_user_formula(
         if dag.would_cycle(fid, &meta.deps) {
             return Err(FormulaCompileError {
                 span: Span::new(0, raw.len()),
-                message: if locale == FormulaLocale::En {
-                    "Circular reference detected (#CYCLE!)".to_string()
-                } else {
-                    "Referência circular detectada (#CICLO!)".to_string()
-                },
+                message: locale
+                    .i18n_locale()
+                    .strings()
+                    .formulas
+                    .compile
+                    .circular_reference
+                    .clone(),
                 code: Some(FormulaError::Cycle),
             });
         }
@@ -178,7 +181,8 @@ fn compile_user_node(
     locale: FormulaLocale,
     allow_unresolved_canonical: bool,
 ) -> Result<CompiledExpr, FormulaCompileError> {
-    let is_en = locale == FormulaLocale::En;
+    let i18n_loc = locale.i18n_locale();
+    let cmp = &i18n_loc.strings().formulas.compile;
     match &node.kind {
         ParsedExprKind::Literal(lit) => Ok(match lit {
             ParsedLiteral::Number(d) => CompiledExpr::Number(*d),
@@ -198,7 +202,7 @@ fn compile_user_node(
             } else {
                 Err(FormulaCompileError {
                     span: node.span,
-                    message: "Referência de coluna inválida".into(),
+                    message: cmp.invalid_column_ref.clone(),
                     code: Some(FormulaError::Ref),
                 })
             }
@@ -215,7 +219,7 @@ fn compile_user_node(
             } else {
                 Err(FormulaCompileError {
                     span: node.span,
-                    message: "Referência de coleção inválida".into(),
+                    message: cmp.invalid_collection_ref.clone(),
                     code: Some(FormulaError::Ref),
                 })
             }
@@ -235,7 +239,7 @@ fn compile_user_node(
             } else {
                 Err(FormulaCompileError {
                     span: node.span,
-                    message: "Referência de bloco inválida".into(),
+                    message: cmp.invalid_block_ref.clone(),
                     code: Some(FormulaError::Ref),
                 })
             }
@@ -253,11 +257,7 @@ fn compile_user_node(
                 Some(fid) => Ok(CompiledExpr::Ref(FieldRef::SameRow(fid))),
                 None => Err(FormulaCompileError {
                     span: node.span,
-                    message: if is_en {
-                        format!("Unknown column '[{col_name}]'")
-                    } else {
-                        format!("Coluna '[{col_name}]' não encontrada neste bloco")
-                    },
+                    message: fmt1(&cmp.unknown_column_in_this_block, col_name),
                     code: Some(FormulaError::Name),
                 }),
             }
@@ -268,7 +268,7 @@ fn compile_user_node(
             node.span,
             context_type,
             schema,
-            is_en,
+            locale,
             false,
         ),
         ParsedExprKind::BareIdent(name) => {
@@ -283,11 +283,7 @@ fn compile_user_node(
             }
             Err(FormulaCompileError {
                 span: node.span,
-                message: if is_en {
-                    format!("Unknown name '{name}'")
-                } else {
-                    format!("Nome desconhecido '{name}'")
-                },
+                message: fmt1(&cmp.unknown_name, name),
                 code: Some(FormulaError::Name),
             })
         }
@@ -340,29 +336,16 @@ fn compile_user_node(
             let Some(meta) = lookup_func_by_name(name) else {
                 return Err(FormulaCompileError {
                     span: *name_span,
-                    message: if is_en {
-                        format!("Unknown function '{name}'")
-                    } else {
-                        format!("Função '{name}' desconhecida")
-                    },
+                    message: fmt1(&cmp.unknown_function, name),
                     code: Some(FormulaError::Name),
                 });
             };
 
+            let loc_fn_name = meta.name_for_locale(i18n_loc);
             if args.len() < meta.min_args {
                 return Err(FormulaCompileError {
                     span: node.span,
-                    message: if is_en {
-                        format!(
-                            "Function '{}' expects at least {} argument(s)",
-                            meta.en, meta.min_args
-                        )
-                    } else {
-                        format!(
-                            "Função '{}' espera pelo menos {} argumento(s)",
-                            meta.pt_br, meta.min_args
-                        )
-                    },
+                    message: fmt2(&cmp.func_min_args, loc_fn_name, meta.min_args),
                     code: None,
                 });
             }
@@ -370,27 +353,21 @@ fn compile_user_node(
                 if args.len() > max {
                     return Err(FormulaCompileError {
                         span: node.span,
-                        message: if is_en {
-                            format!("Function '{}' accepts at most {max} argument(s)", meta.en)
-                        } else {
-                            format!(
-                                "Função '{}' aceita no máximo {max} argumento(s)",
-                                meta.pt_br
-                            )
-                        },
+                        message: fmt2(&cmp.func_max_args, loc_fn_name, max),
                         code: None,
                     });
                 }
             }
 
-            if meta.id == FuncId::All {
+            if matches!(meta.id, FuncId::All | FuncId::SameParent) {
                 let arg = &args[0];
-                return compile_all_arg(
+                return compile_scope_wrapper_arg(
                     arg,
                     context_type,
                     schema,
-                    is_en,
+                    locale,
                     allow_unresolved_canonical,
+                    meta.id == FuncId::SameParent,
                 );
             }
 
@@ -412,13 +389,48 @@ fn compile_user_node(
     }
 }
 
-fn compile_all_arg(
+fn compile_scope_wrapper_arg(
     arg: &ParsedNode,
     context_type: TypeId,
     schema: &Schema,
-    is_en: bool,
+    locale: FormulaLocale,
     allow_unresolved_canonical: bool,
+    is_same_parent: bool,
 ) -> Result<CompiledExpr, FormulaCompileError> {
+    let i18n_loc = locale.i18n_locale();
+    let cmp = &i18n_loc.strings().formulas.compile;
+    let wrapper_id = if is_same_parent {
+        FuncId::SameParent
+    } else {
+        FuncId::All
+    };
+    let fn_label = func_meta(wrapper_id).name_for_locale(i18n_loc);
+    let make_ok = |target_type: TypeId, field_id: FieldId| {
+        if is_same_parent {
+            CompiledExpr::SameParent {
+                target_type,
+                field_id,
+            }
+        } else {
+            CompiledExpr::All {
+                target_type,
+                field_id,
+            }
+        }
+    };
+    let make_unresolved = || {
+        if is_same_parent {
+            CompiledExpr::SameParentUnresolved
+        } else {
+            CompiledExpr::AllUnresolved
+        }
+    };
+    let invalid_ref_err = |span: Span| FormulaCompileError {
+        span,
+        message: fmt1(&cmp.invalid_scope_ref, fn_label),
+        code: Some(FormulaError::Ref),
+    };
+
     match &arg.kind {
         ParsedExprKind::CanonicalScoped { type_id, field_id } => {
             if schema
@@ -426,18 +438,11 @@ fn compile_all_arg(
                 .and_then(|td| td.field(*field_id))
                 .is_some_and(|f| f.is_scalar())
             {
-                Ok(CompiledExpr::All {
-                    target_type: *type_id,
-                    field_id: *field_id,
-                })
+                Ok(make_ok(*type_id, *field_id))
             } else if allow_unresolved_canonical {
-                Ok(CompiledExpr::AllUnresolved)
+                Ok(make_unresolved())
             } else {
-                Err(FormulaCompileError {
-                    span: arg.span,
-                    message: "Referência inválida em TUDO(...)".into(),
-                    code: Some(FormulaError::Ref),
-                })
+                Err(invalid_ref_err(arg.span))
             }
         }
         ParsedExprKind::CanonicalField(fid) => {
@@ -446,18 +451,11 @@ fn compile_all_arg(
                 .and_then(|td| td.field(*fid))
                 .is_some_and(|f| f.is_scalar())
             {
-                Ok(CompiledExpr::All {
-                    target_type: context_type,
-                    field_id: *fid,
-                })
+                Ok(make_ok(context_type, *fid))
             } else if allow_unresolved_canonical {
-                Ok(CompiledExpr::AllUnresolved)
+                Ok(make_unresolved())
             } else {
-                Err(FormulaCompileError {
-                    span: arg.span,
-                    message: "Referência inválida em TUDO(...)".into(),
-                    code: Some(FormulaError::Ref),
-                })
+                Err(invalid_ref_err(arg.span))
             }
         }
         ParsedExprKind::ScopedField { block_path, column } => {
@@ -467,17 +465,14 @@ fn compile_all_arg(
                 arg.span,
                 context_type,
                 schema,
-                is_en,
+                locale,
                 true,
             )?;
             match compiled {
                 CompiledExpr::Ref(FieldRef::Scoped {
                     target_type,
                     field_id,
-                }) => Ok(CompiledExpr::All {
-                    target_type,
-                    field_id,
-                }),
+                }) => Ok(make_ok(target_type, field_id)),
                 _ => unreachable!(),
             }
         }
@@ -491,28 +486,17 @@ fn compile_all_arg(
                 })
                 .map(|f| f.id);
             match fid {
-                Some(field_id) => Ok(CompiledExpr::All {
-                    target_type: context_type,
-                    field_id,
-                }),
+                Some(field_id) => Ok(make_ok(context_type, field_id)),
                 None => Err(FormulaCompileError {
                     span: arg.span,
-                    message: if is_en {
-                        format!("Unknown column '[{col_name}]'")
-                    } else {
-                        format!("Coluna '[{col_name}]' não encontrada")
-                    },
+                    message: fmt1(&cmp.unknown_column, col_name),
                     code: Some(FormulaError::Name),
                 }),
             }
         }
         _ => Err(FormulaCompileError {
             span: arg.span,
-            message: if is_en {
-                "ALL(...) expects a block[column] reference".to_string()
-            } else {
-                "TUDO(...) espera uma referência do tipo Bloco[Coluna]".to_string()
-            },
+            message: fmt1(&cmp.scope_expects_block_col, fn_label),
             code: None,
         }),
     }
@@ -524,15 +508,18 @@ fn resolve_scoped_node(
     span: Span,
     context_type: TypeId,
     schema: &Schema,
-    is_en: bool,
+    locale: FormulaLocale,
     inside_all: bool,
 ) -> Result<CompiledExpr, FormulaCompileError> {
-    let target_tid = resolve_block_path(block_path, context_type, schema, inside_all, span, is_en)?;
+    let i18n_loc = locale.i18n_locale();
+    let cmp = &i18n_loc.strings().formulas.compile;
+    let target_tid =
+        resolve_block_path(block_path, context_type, schema, inside_all, span, locale)?;
     let col_norm = column.trim().to_lowercase();
     let Some(td) = schema.type_def(target_tid) else {
         return Err(FormulaCompileError {
             span,
-            message: "Bloco não encontrado".into(),
+            message: cmp.block_not_found.clone(),
             code: Some(FormulaError::Ref),
         });
     };
@@ -542,11 +529,7 @@ fn resolve_scoped_node(
     else {
         return Err(FormulaCompileError {
             span,
-            message: if is_en {
-                format!("Column '[{column}]' not found in block '{}'", td.name)
-            } else {
-                format!("Coluna '[{column}]' não encontrada no bloco '{}'", td.name)
-            },
+            message: fmt2(&cmp.column_not_found_in_block, column, &td.name),
             code: Some(FormulaError::Name),
         });
     };
@@ -554,19 +537,17 @@ fn resolve_scoped_node(
     if !inside_all {
         let rel = block_relation(schema, context_type, target_tid);
         if rel == BlockRelation::Unrelated {
+            let blk_disp = minimal_unique_block_display(target_tid, schema);
+            let same_parent_name = func_meta(FuncId::SameParent).name_for_locale(i18n_loc);
             return Err(FormulaCompileError {
                 span,
-                message: if is_en {
-                    format!(
-                        "Block '{}' is not an ancestor or descendant; wrap with ALL(...)",
-                        td.name
-                    )
-                } else {
-                    format!(
-                        "Bloco '{}' não é ancestral nem descendente; use TUDO({}[{}])",
-                        td.name, td.name, field.name
-                    )
-                },
+                message: fmt4(
+                    &cmp.unrelated_block_use_scope,
+                    &td.name,
+                    same_parent_name,
+                    &blk_disp,
+                    &field.name,
+                ),
                 code: Some(FormulaError::Ref),
             });
         }
@@ -584,8 +565,9 @@ fn resolve_block_path(
     schema: &Schema,
     inside_all: bool,
     span: Span,
-    is_en: bool,
+    locale: FormulaLocale,
 ) -> Result<TypeId, FormulaCompileError> {
+    let cmp = &locale.i18n_locale().strings().formulas.compile;
     // Suporta também `Pai.Filho[Col]` caso digitado com ponto em bloco simples.
     let expanded: Vec<String> = if block_path.len() == 1 && block_path[0].contains('.') {
         let exact_exists = schema
@@ -623,11 +605,7 @@ fn resolve_block_path(
         let joined = expanded.join(" › ");
         return Err(FormulaCompileError {
             span,
-            message: if is_en {
-                format!("Unknown block '{joined}'")
-            } else {
-                format!("Bloco '{joined}' não encontrado")
-            },
+            message: fmt1(&cmp.unknown_block, joined),
             code: Some(FormulaError::Name),
         });
     }
@@ -651,13 +629,7 @@ fn resolve_block_path(
     let joined = expanded.join(" › ");
     Err(FormulaCompileError {
         span,
-        message: if is_en {
-            format!("Ambiguous block '{joined}'; qualify with parent path")
-        } else {
-            format!(
-                "Bloco '{joined}' ambíguo; qualifique com o caminho do pai (ex.: Pai › {joined})"
-            )
-        },
+        message: fmt1(&cmp.ambiguous_block, joined),
         code: Some(FormulaError::Name),
     })
 }
@@ -716,44 +688,40 @@ fn format_inner(
     locale: FormulaLocale,
     parent_prec: u8,
 ) -> String {
+    let i18n_loc = locale.i18n_locale();
+    let fn_name_for = |fm: &'static FuncMeta| -> &'static str {
+        if locale == FormulaLocale::Canonical {
+            fm.canonical
+        } else {
+            fm.name_for_locale(i18n_loc)
+        }
+    };
     let prec = precedence(expr);
     let body = match expr {
         CompiledExpr::Number(d) => {
             let s = d.to_string_canonical();
-            if locale == FormulaLocale::PtBr {
+            if locale.uses_decimal_comma() {
                 s.replace('.', ",")
             } else {
                 s
             }
         }
         CompiledExpr::Text(s) => format!("\"{}\"", s.replace('"', "\"\"")),
-        CompiledExpr::Boolean(b) => match locale {
-            FormulaLocale::PtBr => {
-                if *b {
-                    "VERDADEIRO"
-                } else {
-                    "FALSO"
-                }
-            }
-            FormulaLocale::En | FormulaLocale::Canonical => {
-                if *b {
-                    "TRUE"
-                } else {
-                    "FALSE"
-                }
+        CompiledExpr::Boolean(b) => {
+            let kw = &i18n_loc.strings().formulas.keywords;
+            if *b {
+                kw.bool_true.clone()
+            } else {
+                kw.bool_false.clone()
             }
         }
-        .to_string(),
-        CompiledExpr::Error(e) => e.code(locale == FormulaLocale::En).to_string(),
+        CompiledExpr::Error(e) => e.code_for_locale(i18n_loc).to_string(),
         CompiledExpr::Ref(r) => format_field_ref(r, context_type, schema, locale),
         CompiledExpr::All {
             target_type,
             field_id,
         } => {
-            let fn_name = match locale {
-                FormulaLocale::PtBr => "TUDO",
-                FormulaLocale::En | FormulaLocale::Canonical => "ALL",
-            };
+            let fn_name = fn_name_for(func_meta(FuncId::All));
             let inner = format_field_ref(
                 &FieldRef::Scoped {
                     target_type: *target_type,
@@ -766,11 +734,30 @@ fn format_inner(
             format!("{fn_name}({inner})")
         }
         CompiledExpr::AllUnresolved => {
-            let fn_name = match locale {
-                FormulaLocale::PtBr => "TUDO",
-                FormulaLocale::En | FormulaLocale::Canonical => "ALL",
-            };
-            format!("{fn_name}(#REF!)")
+            let fn_name = fn_name_for(func_meta(FuncId::All));
+            let ref_err = FormulaError::Ref.code_for_locale(i18n_loc);
+            format!("{fn_name}({ref_err})")
+        }
+        CompiledExpr::SameParent {
+            target_type,
+            field_id,
+        } => {
+            let fn_name = fn_name_for(func_meta(FuncId::SameParent));
+            let inner = format_field_ref(
+                &FieldRef::Scoped {
+                    target_type: *target_type,
+                    field_id: *field_id,
+                },
+                context_type,
+                schema,
+                locale,
+            );
+            format!("{fn_name}({inner})")
+        }
+        CompiledExpr::SameParentUnresolved => {
+            let fn_name = fn_name_for(func_meta(FuncId::SameParent));
+            let ref_err = FormulaError::Ref.code_for_locale(i18n_loc);
+            format!("{fn_name}({ref_err})")
         }
         CompiledExpr::Unary { op, expr } => {
             let sym = match op {
@@ -817,16 +804,13 @@ fn format_inner(
             }
         }
         CompiledExpr::Call { func, args } => {
-            let fm = func_meta(*func);
-            let fn_name = match locale {
-                FormulaLocale::Canonical => fm.canonical,
-                FormulaLocale::PtBr => fm.pt_br,
-                FormulaLocale::En => fm.en,
-            };
-            let sep = match locale {
-                FormulaLocale::PtBr => "; ",
-                FormulaLocale::En => ", ",
-                FormulaLocale::Canonical => ",",
+            let fn_name = fn_name_for(func_meta(*func));
+            let sep = if locale == FormulaLocale::Canonical {
+                ","
+            } else if locale.uses_decimal_comma() {
+                "; "
+            } else {
+                ", "
             };
             let formatted_args: Vec<String> = args
                 .iter()
@@ -848,15 +832,16 @@ fn format_field_ref(
     schema: &Schema,
     locale: FormulaLocale,
 ) -> String {
+    let ref_err = FormulaError::Ref.code_for_locale(locale.i18n_locale());
     match r {
-        FieldRef::UnresolvedRef => "#REF!".to_string(),
+        FieldRef::UnresolvedRef => ref_err.to_string(),
         FieldRef::SameRow(fid) => {
             if locale == FormulaLocale::Canonical {
                 format!("@F({})", fid.0)
             } else if let Some((_, f)) = schema.find_field(*fid) {
                 format!("[{}]", f.name)
             } else {
-                "#REF!".to_string()
+                ref_err.to_string()
             }
         }
         FieldRef::Collection(fid) => {
@@ -865,7 +850,7 @@ fn format_field_ref(
             } else if let Some((_, f)) = schema.find_field(*fid) {
                 format_block_segment(&f.name)
             } else {
-                "#REF!".to_string()
+                ref_err.to_string()
             }
         }
         FieldRef::Scoped {
@@ -876,10 +861,10 @@ fn format_field_ref(
                 format!("@B({}, {})", target_type.0, field_id.0)
             } else {
                 let Some(td) = schema.type_def(*target_type) else {
-                    return "#REF!".to_string();
+                    return ref_err.to_string();
                 };
                 let Some(f) = td.field(*field_id) else {
-                    return "#REF!".to_string();
+                    return ref_err.to_string();
                 };
                 let block_str = minimal_unique_block_display(*target_type, schema);
                 format!("{block_str}[{}]", f.name)
@@ -893,7 +878,7 @@ fn format_field_ref(
 pub fn minimal_unique_block_display(target_type: TypeId, schema: &Schema) -> String {
     let full = schema.block_path(target_type);
     if full.is_empty() {
-        return "#REF!".to_string();
+        return FormulaError::Ref.code(true).to_string();
     }
     let all_paths: Vec<(TypeId, Vec<String>)> = schema
         .preorder_types()
@@ -973,10 +958,11 @@ pub fn format_click_reference(
         }
         BlockRelation::Unrelated => {
             let blk = minimal_unique_block_display(clicked_type, schema);
-            let fn_name = if locale == FormulaLocale::En {
-                "ALL"
+            let fm = func_meta(FuncId::SameParent);
+            let fn_name = if locale == FormulaLocale::Canonical {
+                fm.canonical
             } else {
-                "TUDO"
+                fm.name_for_locale(locale.i18n_locale())
             };
             format!("{fn_name}({blk}[{}])", f.name)
         }
@@ -1009,7 +995,11 @@ fn remap_expr(expr: &mut CompiledExpr, old_fid: FieldId, new_fid: FieldId) {
         CompiledExpr::Ref(FieldRef::Scoped { field_id, .. }) if *field_id == old_fid => {
             *field_id = new_fid;
         }
-        CompiledExpr::All { field_id, .. } if *field_id == old_fid => *field_id = new_fid,
+        CompiledExpr::All { field_id, .. } | CompiledExpr::SameParent { field_id, .. }
+            if *field_id == old_fid =>
+        {
+            *field_id = new_fid;
+        }
         CompiledExpr::Unary { expr, .. } | CompiledExpr::Percent(expr) => {
             remap_expr(expr, old_fid, new_fid);
         }
@@ -1039,7 +1029,9 @@ pub fn infer_formula_kind_and_format(
         }
         CompiledExpr::Text(_) => (ScalarKind::Text, None),
         CompiledExpr::Boolean(_) => (ScalarKind::Boolean, None),
-        CompiledExpr::Error(_) | CompiledExpr::AllUnresolved => (ScalarKind::Text, None),
+        CompiledExpr::Error(_)
+        | CompiledExpr::AllUnresolved
+        | CompiledExpr::SameParentUnresolved => (ScalarKind::Text, None),
         CompiledExpr::Ref(r) => match r {
             FieldRef::SameRow(fid) | FieldRef::Scoped { field_id: fid, .. } => {
                 if let Some((_, f)) = schema.find_field(*fid) {
@@ -1053,7 +1045,7 @@ pub fn infer_formula_kind_and_format(
             }
             FieldRef::Collection(_) | FieldRef::UnresolvedRef => (ScalarKind::Number, None),
         },
-        CompiledExpr::All { field_id, .. } => {
+        CompiledExpr::All { field_id, .. } | CompiledExpr::SameParent { field_id, .. } => {
             if let Some((_, f)) = schema.find_field(*field_id) {
                 (
                     f.scalar_kind().unwrap_or(ScalarKind::Text),
@@ -1162,7 +1154,7 @@ pub fn infer_formula_kind_and_format(
                 .get(2)
                 .map(|a| infer_formula_kind_and_format(a, _context_type, schema))
                 .unwrap_or((ScalarKind::Text, None)),
-            FuncId::Filter | FuncId::All => args
+            FuncId::Filter | FuncId::All | FuncId::SameParent => args
                 .first()
                 .map(|a| infer_formula_kind_and_format(a, _context_type, schema))
                 .unwrap_or((ScalarKind::Text, None)),
@@ -1241,9 +1233,14 @@ pub fn extract_formula_references(
                 if valid_chain && j < tokens.len() {
                     if let TokenKind::BracketRef(col) = &tokens[j].kind {
                         let span = Span::new(start, tokens[j].span.end);
-                        if let Ok(tid) =
-                            resolve_block_path(&segs, context_type, schema, true, span, false)
-                        {
+                        if let Ok(tid) = resolve_block_path(
+                            &segs,
+                            context_type,
+                            schema,
+                            true,
+                            span,
+                            FormulaLocale::PtBr,
+                        ) {
                             let fid = schema.type_def(tid).and_then(|td| {
                                 td.scalar_fields()
                                     .find(|f| f.name.trim().eq_ignore_ascii_case(col.trim()))
@@ -1282,8 +1279,12 @@ pub fn completion_context(
 ) -> CompletionContext {
     let cursor = cursor_byte.min(raw.len());
     let prefix = &raw[..cursor];
-    let is_en = locale == FormulaLocale::En;
-    let sep_char = if is_en { ',' } else { ';' };
+    let i18n_loc = locale.i18n_locale();
+    let sep_char = if locale.uses_decimal_comma() {
+        ';'
+    } else {
+        ','
+    };
 
     // Determinar função ativa (parêntese aberto mais interno) e índice do argumento.
     let active_func = find_active_func_at_cursor(prefix, sep_char);
@@ -1310,6 +1311,10 @@ pub fn completion_context(
     let replace_span = Span::new(frag_start, cursor);
     let mut items = Vec::new();
 
+    let inside_scope_wrapper = active_func.is_some_and(|(m, arg_idx)| {
+        arg_idx == 0 && matches!(m.id, FuncId::All | FuncId::SameParent)
+    });
+
     if in_bracket {
         if let Some(td) = schema.type_def(context_type) {
             for f in td.scalar_fields() {
@@ -1322,39 +1327,36 @@ pub fn completion_context(
                 }
             }
         }
-    } else if !norm_frag.is_empty() {
-        for m in FUNCTION_CATALOG {
-            let fname = m.localized_name(is_en);
-            let matched = fname.to_lowercase().starts_with(&norm_frag)
-                || (!is_en
-                    && m.aliases_pt
+    } else if !norm_frag.is_empty() || inside_scope_wrapper {
+        if !norm_frag.is_empty() {
+            for m in FUNCTION_CATALOG {
+                let fname = m.name_for_locale(i18n_loc);
+                let matched = fname.to_lowercase().starts_with(&norm_frag)
+                    || m.aliases_for_locale(i18n_loc)
                         .iter()
-                        .any(|a| a.to_lowercase().starts_with(&norm_frag)))
-                || (is_en
-                    && m.aliases_en
-                        .iter()
-                        .any(|a| a.to_lowercase().starts_with(&norm_frag)));
-            if matched {
-                items.push(CompletionItemKind::Function(m));
-            }
-        }
-        if let Some(td) = schema.type_def(context_type) {
-            for f in td.scalar_fields() {
-                if f.name.to_lowercase().contains(&norm_frag) {
-                    items.push(CompletionItemKind::SameRowField {
-                        field_id: f.id,
-                        name: f.name.clone(),
-                        insert_text: format!("[{}]", f.name),
-                    });
+                        .any(|a| a.to_lowercase().starts_with(&norm_frag));
+                if matched {
+                    items.push(CompletionItemKind::Function(m));
                 }
             }
-            for f in td.list_fields() {
-                if f.name.to_lowercase().contains(&norm_frag) {
-                    items.push(CompletionItemKind::Collection {
-                        field_id: f.id,
-                        name: f.name.clone(),
-                        insert_text: format_block_segment(&f.name),
-                    });
+            if let Some(td) = schema.type_def(context_type) {
+                for f in td.scalar_fields() {
+                    if f.name.to_lowercase().contains(&norm_frag) {
+                        items.push(CompletionItemKind::SameRowField {
+                            field_id: f.id,
+                            name: f.name.clone(),
+                            insert_text: format!("[{}]", f.name),
+                        });
+                    }
+                }
+                for f in td.list_fields() {
+                    if f.name.to_lowercase().contains(&norm_frag) {
+                        items.push(CompletionItemKind::Collection {
+                            field_id: f.id,
+                            name: f.name.clone(),
+                            insert_text: format_block_segment(&f.name),
+                        });
+                    }
                 }
             }
         }
@@ -1363,14 +1365,14 @@ pub fn completion_context(
                 continue;
             }
             let rel = block_relation(schema, context_type, tid);
-            if rel == BlockRelation::Unrelated {
+            if !inside_scope_wrapper && rel == BlockRelation::Unrelated {
                 continue;
             }
             let blk = minimal_unique_block_display(tid, schema);
             if let Some(td) = schema.type_def(tid) {
                 for f in td.scalar_fields() {
                     let label = format!("{blk}[{}]", f.name);
-                    if label.to_lowercase().contains(&norm_frag) {
+                    if norm_frag.is_empty() || label.to_lowercase().contains(&norm_frag) {
                         items.push(CompletionItemKind::ScopedField {
                             type_id: tid,
                             field_id: f.id,

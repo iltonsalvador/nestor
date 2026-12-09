@@ -20,6 +20,7 @@
 //! Mapeia códigos localizados (`#TIPO!`/`#TYPE!`, `#NOME?`/`#NAME?`, `#CICLO!`/`#CYCLE!`,
 //! `#N/D`/`#N/A`) para o mesmo enum, preservando propagação de erro na avaliação (`docs/07-formulas.md`).
 
+use nestor_i18n::{FormulaErrorEntry, Locale};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -36,93 +37,82 @@ pub enum FormulaError {
 }
 
 impl FormulaError {
-    #[must_use]
-    pub const fn code_pt_br(self) -> &'static str {
+    const ALL: [Self; 8] = [
+        Self::DivZero,
+        Self::Ref,
+        Self::Type,
+        Self::Name,
+        Self::NotFound,
+        Self::Cycle,
+        Self::Value,
+        Self::Num,
+    ];
+
+    fn entry(self, locale: Locale) -> &'static FormulaErrorEntry {
+        let errs = &locale.strings().formulas.errors;
         match self {
-            Self::DivZero => "#DIV/0!",
-            Self::Ref => "#REF!",
-            Self::Type => "#TIPO!",
-            Self::Name => "#NOME?",
-            Self::NotFound => "#N/D",
-            Self::Cycle => "#CICLO!",
-            Self::Value => "#VALOR!",
-            Self::Num => "#NUM!",
+            Self::DivZero => &errs.div_zero,
+            Self::Ref => &errs.r#ref,
+            Self::Type => &errs.r#type,
+            Self::Name => &errs.name,
+            Self::NotFound => &errs.not_found,
+            Self::Cycle => &errs.cycle,
+            Self::Value => &errs.value,
+            Self::Num => &errs.num,
         }
     }
 
     #[must_use]
-    pub const fn code_en(self) -> &'static str {
-        match self {
-            Self::DivZero => "#DIV/0!",
-            Self::Ref => "#REF!",
-            Self::Type => "#TYPE!",
-            Self::Name => "#NAME?",
-            Self::NotFound => "#N/A",
-            Self::Cycle => "#CYCLE!",
-            Self::Value => "#VALUE!",
-            Self::Num => "#NUM!",
-        }
+    pub fn code_pt_br(self) -> &'static str {
+        self.entry(Locale::PtBr).code.as_str()
     }
 
     #[must_use]
-    pub const fn code(self, is_en: bool) -> &'static str {
-        if is_en {
-            self.code_en()
-        } else {
-            self.code_pt_br()
-        }
+    pub fn code_en(self) -> &'static str {
+        self.entry(Locale::En).code.as_str()
     }
 
     #[must_use]
-    pub const fn description_pt_br(self) -> &'static str {
-        match self {
-            Self::DivZero => "Divisão por zero.",
-            Self::Ref => "Referência a coluna ou bloco excluído ou inválido.",
-            Self::Type => "Tipo de dado incompatível com a operação ou função.",
-            Self::Name => "Nome de função, coluna ou bloco não reconhecido.",
-            Self::NotFound => "Valor procurado não encontrado.",
-            Self::Cycle => "Referência circular detectada entre fórmulas.",
-            Self::Value => "Argumento ou valor inválido na expressão.",
-            Self::Num => "Resultado numérico fora do domínio ou dos limites suportados.",
-        }
+    pub fn code_for_locale(self, locale: Locale) -> &'static str {
+        self.entry(locale).code.as_str()
     }
 
     #[must_use]
-    pub const fn description_en(self) -> &'static str {
-        match self {
-            Self::DivZero => "Division by zero.",
-            Self::Ref => "Reference to a deleted or invalid column or block.",
-            Self::Type => "Incompatible data type for this operation or function.",
-            Self::Name => "Unrecognized function, column, or block name.",
-            Self::NotFound => "Lookup value not found.",
-            Self::Cycle => "Circular reference detected between formulas.",
-            Self::Value => "Invalid argument or value in expression.",
-            Self::Num => "Numeric result out of domain or supported bounds.",
-        }
+    pub fn code(self, is_en: bool) -> &'static str {
+        self.code_for_locale(if is_en { Locale::En } else { Locale::PtBr })
     }
 
     #[must_use]
-    pub const fn description(self, is_en: bool) -> &'static str {
-        if is_en {
-            self.description_en()
-        } else {
-            self.description_pt_br()
-        }
+    pub fn description_pt_br(self) -> &'static str {
+        self.entry(Locale::PtBr).description.as_str()
+    }
+
+    #[must_use]
+    pub fn description_en(self) -> &'static str {
+        self.entry(Locale::En).description.as_str()
+    }
+
+    #[must_use]
+    pub fn description_for_locale(self, locale: Locale) -> &'static str {
+        self.entry(locale).description.as_str()
+    }
+
+    #[must_use]
+    pub fn description(self, is_en: bool) -> &'static str {
+        self.description_for_locale(if is_en { Locale::En } else { Locale::PtBr })
     }
 
     #[must_use]
     pub fn from_code_str(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_uppercase().as_str() {
-            "#DIV/0!" => Some(Self::DivZero),
-            "#REF!" => Some(Self::Ref),
-            "#TIPO!" | "#TYPE!" => Some(Self::Type),
-            "#NOME?" | "#NAME?" => Some(Self::Name),
-            "#N/D" | "#N/A" => Some(Self::NotFound),
-            "#CICLO!" | "#CYCLE!" => Some(Self::Cycle),
-            "#VALOR!" | "#VALUE!" => Some(Self::Value),
-            "#NUM!" => Some(Self::Num),
-            _ => None,
+        let norm = raw.trim().to_uppercase();
+        for err in Self::ALL {
+            for &loc in Locale::all() {
+                if err.entry(loc).code.trim().to_uppercase() == norm {
+                    return Some(err);
+                }
+            }
         }
+        None
     }
 }
 

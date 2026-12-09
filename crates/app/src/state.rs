@@ -41,9 +41,9 @@ use nestor_format::{
     NumberLocale,
 };
 use nestor_formulas::{
-    canonical_to_display, compile_user_formula, extract_formula_references, format_click_reference,
-    infer_formula_kind_and_format, remap_formula_field_id, DependencyGraph, FormulaLocale,
-    FuncMeta,
+    canonical_to_display, compile_user_formula, completion_context, extract_formula_references,
+    format_click_reference, infer_formula_kind_and_format, minimal_unique_block_display,
+    remap_formula_field_id, DependencyGraph, FormulaLocale, FuncId, FuncMeta,
 };
 use nestor_i18n::{fmt1, fmt2, Locale, Translations};
 use nestor_import_export::{
@@ -448,7 +448,7 @@ impl EditorApp {
         let (document, title_msg, active_level_filter) = if start_with_demo {
             let (d, ids) = match locale {
                 Locale::PtBr => build_demo_document(),
-                Locale::En => build_demo_document_en(),
+                Locale::En | Locale::Es | Locale::Fr | Locale::ZhCn => build_demo_document_en(),
             };
             view.collapsed_blocks.insert(ids.ped_anexos);
             view.aggregations.insert(ids.item_qtde, vec![AggKind::Sum]);
@@ -487,8 +487,8 @@ impl EditorApp {
         let last_text_color = prefs.quick_text_color;
         let last_fill_color = prefs.quick_fill_color;
         let last_date_format = prefs.quick_date_format.clone().unwrap_or(match locale {
-            Locale::PtBr => DateFormat::PtBr,
-            Locale::En => DateFormat::Iso,
+            Locale::PtBr | Locale::Es | Locale::Fr => DateFormat::PtBr,
+            Locale::En | Locale::ZhCn => DateFormat::Iso,
         });
 
         let mut app = Self {
@@ -591,9 +591,10 @@ impl EditorApp {
         if self.number_locale_follow_system {
             NumberLocale::from_system()
         } else {
-            match self.locale {
-                Locale::PtBr => NumberLocale::PT_BR,
-                Locale::En => NumberLocale::EN,
+            if self.locale.uses_decimal_comma() {
+                NumberLocale::PT_BR
+            } else {
+                NumberLocale::EN
             }
         }
     }
@@ -925,7 +926,7 @@ impl EditorApp {
             return;
         }
         let t = self.t();
-        let decimal_comma = self.locale == Locale::PtBr;
+        let decimal_comma = self.locale.uses_decimal_comma();
         match import_clipboard_table_new_document(
             &raw,
             &t.schema_defaults.imported_title,
@@ -1450,7 +1451,7 @@ impl EditorApp {
         self.release_current_lock();
         let (doc, ids) = match self.locale {
             Locale::PtBr => build_demo_document(),
-            Locale::En => build_demo_document_en(),
+            Locale::En | Locale::Es | Locale::Fr | Locale::ZhCn => build_demo_document_en(),
         };
         self.document = doc;
         self.history.clear();
@@ -2665,13 +2666,13 @@ impl EditorApp {
         let mut sum = nestor_core::Decimal::ZERO;
         let mut num_count = 0usize;
         let mut common_currency: Option<Option<NumberFormat>> = None;
-        let is_en = self.locale == Locale::En;
+        let is_en = !self.locale.uses_decimal_comma();
         for addr in addrs {
             let ev = self
                 .view_cache
                 .eval_cell_locale(&self.document, addr, is_en);
             let is_err = ev.as_error().is_some();
-            let v = ev.to_core_value_locale(is_en);
+            let v = ev.to_core_value_for_locale(self.locale);
             if v.is_null() {
                 continue;
             }
@@ -2971,7 +2972,7 @@ impl EditorApp {
             .and_then(|s| s.to_str())
             .unwrap_or("csv")
             .to_string();
-        let decimal_comma = self.locale == Locale::PtBr || delimiter == ';';
+        let decimal_comma = self.locale.uses_decimal_comma() || delimiter == ';';
         match import_delimited_with_options(
             &bytes,
             &title,
@@ -4037,10 +4038,7 @@ impl EditorApp {
 
     #[must_use]
     pub fn formula_locale(&self) -> FormulaLocale {
-        match self.locale {
-            Locale::PtBr => FormulaLocale::PtBr,
-            Locale::En => FormulaLocale::En,
-        }
+        FormulaLocale::from_i18n(self.locale)
     }
 
     #[must_use]
@@ -4295,13 +4293,40 @@ impl EditorApp {
         let Some(mut session) = self.formula_edit.take() else {
             return;
         };
-        let Some(ref_str) = format_click_reference(
+        let comp = completion_context(
+            &session.buffer,
+            session.cursor_byte,
             session.target.context_type(),
-            clicked_type,
-            clicked_field,
             &self.document.schema,
             loc,
-        ) else {
+        );
+        let inside_scope_wrapper = comp.active_func.is_some_and(|(m, arg_idx)| {
+            arg_idx == 0 && matches!(m.id, FuncId::All | FuncId::SameParent)
+        });
+        let ref_str_opt = if inside_scope_wrapper {
+            self.document
+                .schema
+                .type_def(clicked_type)
+                .and_then(|td| td.field(clicked_field))
+                .filter(|f| f.is_scalar())
+                .map(|f| {
+                    if clicked_type == session.target.context_type() {
+                        format!("[{}]", f.name)
+                    } else {
+                        let blk = minimal_unique_block_display(clicked_type, &self.document.schema);
+                        format!("{blk}[{}]", f.name)
+                    }
+                })
+        } else {
+            format_click_reference(
+                session.target.context_type(),
+                clicked_type,
+                clicked_field,
+                &self.document.schema,
+                loc,
+            )
+        };
+        let Some(ref_str) = ref_str_opt else {
             self.formula_edit = Some(session);
             return;
         };
@@ -4323,8 +4348,7 @@ impl EditorApp {
     }
 
     pub fn insert_function_into_formula(&mut self, meta: &'static FuncMeta) {
-        let is_en = self.locale == Locale::En;
-        let call_prefix = format!("{}(", meta.localized_name(is_en));
+        let call_prefix = format!("{}(", meta.name_for_locale(self.locale));
         if let Some(mut session) = self.formula_edit.take() {
             let cpos = clamp_byte_to_char_boundary(&session.buffer, session.cursor_byte);
             let mut updated = String::with_capacity(session.buffer.len() + call_prefix.len());
@@ -4381,7 +4405,7 @@ impl EditorApp {
         field_id: FieldId,
         freeze_values: bool,
     ) {
-        let is_en = self.locale == Locale::En;
+        let is_en = !self.locale.uses_decimal_comma();
         let frozen_values = if freeze_values {
             self.document
                 .iter_records()
@@ -4391,7 +4415,7 @@ impl EditorApp {
                     let v = self
                         .view_cache
                         .eval_cell_locale(&self.document, addr, is_en)
-                        .to_core_value_locale(is_en);
+                        .to_core_value_for_locale(self.locale);
                     (r.id, v)
                 })
                 .filter(|(_, v)| !v.is_null())

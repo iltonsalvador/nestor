@@ -340,6 +340,41 @@ impl Schema {
         depth
     }
 
+    /// Retorna o ancestral comum mais próximo (LCA) entre dois blocos na árvore do schema.
+    #[must_use]
+    pub fn lowest_common_ancestor_type(&self, a: TypeId, b: TypeId) -> Option<TypeId> {
+        if !self.types.contains_key(&a) || !self.types.contains_key(&b) {
+            return None;
+        }
+        let max_steps = self.types.len() + 1;
+        let mut ancestors_a = HashSet::new();
+        let mut cur = a;
+        ancestors_a.insert(cur);
+        let mut guard = 0usize;
+        while let Some((parent, _)) = self.parent_of_type(cur) {
+            ancestors_a.insert(parent);
+            cur = parent;
+            guard += 1;
+            if guard > max_steps {
+                break;
+            }
+        }
+
+        let mut cur_b = b;
+        guard = 0;
+        loop {
+            if ancestors_a.contains(&cur_b) {
+                return Some(cur_b);
+            }
+            let (parent, _) = self.parent_of_type(cur_b)?;
+            cur_b = parent;
+            guard += 1;
+            if guard > max_steps {
+                return None;
+            }
+        }
+    }
+
     /// Caminho legível dos blocos até o tipo informado (ex.: `["Pedido", "Itens", "Lotes"]`).
     #[must_use]
     pub fn block_path(&self, mut type_id: TypeId) -> Vec<String> {

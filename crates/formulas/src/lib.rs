@@ -532,4 +532,486 @@ mod tests {
             assert_eq!(got, expected, "mismatch in {name}");
         }
     }
+
+    #[test]
+    fn same_parent_sums_only_sibling_branch_records_under_shared_parent() {
+        // Hierarquia: Raiz -> pa -> { fc, fd }
+        let pa_tid = TypeId::from_u128(101);
+        let fc_tid = TypeId::from_u128(102);
+        let fd_tid = TypeId::from_u128(103);
+
+        let mut fc_val_f = FieldDef::scalar("Valor", ScalarKind::Number);
+        fc_val_f.id = FieldId::from_u128(201);
+        let mut fc_sum_fd_f = FieldDef::scalar("SomaFd", ScalarKind::Number);
+        fc_sum_fd_f.id = FieldId::from_u128(202);
+        let mut fc_sum_all_f = FieldDef::scalar("SomaFdTudo", ScalarKind::Number);
+        fc_sum_all_f.id = FieldId::from_u128(203);
+        let mut fc_sum_sibs_f = FieldDef::scalar("SomaIrmaosFc", ScalarKind::Number);
+        fc_sum_sibs_f.id = FieldId::from_u128(204);
+
+        let mut fd_val_f = FieldDef::scalar("Valor", ScalarKind::Number);
+        fd_val_f.id = FieldId::from_u128(301);
+
+        let fc_td = TypeDef {
+            id: fc_tid,
+            name: "fc".to_string(),
+            fields: vec![
+                fc_val_f.clone(),
+                fc_sum_fd_f.clone(),
+                fc_sum_all_f.clone(),
+                fc_sum_sibs_f.clone(),
+            ],
+        };
+        let fd_td = TypeDef {
+            id: fd_tid,
+            name: "fd".to_string(),
+            fields: vec![fd_val_f.clone()],
+        };
+
+        let mut pa_fc_list = FieldDef::list("fc", fc_tid);
+        pa_fc_list.id = FieldId::from_u128(401);
+        let mut pa_fd_list = FieldDef::list("fd", fd_tid);
+        pa_fd_list.id = FieldId::from_u128(402);
+        let pa_name_f = FieldDef::scalar("Nome", ScalarKind::Text);
+        let pa_td = TypeDef {
+            id: pa_tid,
+            name: "pa".to_string(),
+            fields: vec![pa_name_f.clone(), pa_fc_list.clone(), pa_fd_list.clone()],
+        };
+
+        let mut schema = Schema::new_empty_with_root_name("Raiz");
+        let root_tid = schema.root_type;
+        let pa_list = FieldDef::list("pa", pa_tid);
+        let pa_list_fid = pa_list.id;
+        schema.type_def_mut(root_tid).unwrap().fields.push(pa_list);
+        schema.types.insert(pa_tid, pa_td);
+        schema.types.insert(fc_tid, fc_td);
+        schema.types.insert(fd_tid, fd_td);
+
+        assert_eq!(
+            schema.lowest_common_ancestor_type(fc_tid, fd_tid),
+            Some(pa_tid)
+        );
+
+        // Sem wrapper, referenciar fd a partir de fc falha sugerindo TUDO.PAI (e não TUDO).
+        let dag = DependencyGraph::from_schema(&schema);
+        let err_pt = compile_user_formula(
+            "=SOMA(fd[Valor])",
+            fc_tid,
+            Some(fc_sum_fd_f.id),
+            &schema,
+            &dag,
+            FormulaLocale::PtBr,
+        )
+        .unwrap_err();
+        assert_eq!(err_pt.code, Some(FormulaError::Ref));
+        assert!(err_pt.message.contains("TUDO.PAI(fd[Valor])"));
+        assert!(!err_pt.message.contains("TUDO(fd[Valor])"));
+
+        let err_en = compile_user_formula(
+            "=SUM(fd[Valor])",
+            fc_tid,
+            Some(fc_sum_fd_f.id),
+            &schema,
+            &dag,
+            FormulaLocale::En,
+        )
+        .unwrap_err();
+        assert_eq!(err_en.code, Some(FormulaError::Ref));
+        assert!(err_en.message.contains("ALL_PARENT(fd[Valor])"));
+        assert!(!err_en.message.contains("ALL(fd[Valor])"));
+
+        // Clique em cabeçalho de bloco irmão sugere TUDO.PAI / ALL_PARENT.
+        assert_eq!(
+            format_click_reference(fc_tid, fd_tid, fd_val_f.id, &schema, FormulaLocale::PtBr),
+            Some("TUDO.PAI(fd[Valor])".to_string())
+        );
+        assert_eq!(
+            format_click_reference(fc_tid, fd_tid, fd_val_f.id, &schema, FormulaLocale::En),
+            Some("ALL_PARENT(fd[Valor])".to_string())
+        );
+
+        // Compila =SOMA(TUDO.PAI(fd[Valor])) e aliases.
+        let comp_same_parent = compile_user_formula(
+            "=SOMA(TUDO.PAI(fd[Valor]))",
+            fc_tid,
+            Some(fc_sum_fd_f.id),
+            &schema,
+            &dag,
+            FormulaLocale::PtBr,
+        )
+        .unwrap();
+        assert_eq!(
+            comp_same_parent.canonical,
+            format!("=SUM(ALL_PARENT(@B({}, {})))", fd_tid.0, fd_val_f.id.0)
+        );
+        assert_eq!(
+            canonical_to_display(
+                &comp_same_parent.canonical,
+                fc_tid,
+                &schema,
+                FormulaLocale::PtBr
+            ),
+            "=SOMA(TUDO.PAI(fd[Valor]))"
+        );
+        assert_eq!(
+            canonical_to_display(
+                &comp_same_parent.canonical,
+                fc_tid,
+                &schema,
+                FormulaLocale::En
+            ),
+            "=SUM(ALL_PARENT(fd[Valor]))"
+        );
+
+        let comp_alias_pt = compile_user_formula(
+            "=SOMA(MESMO.PAI(fd[Valor]))",
+            fc_tid,
+            Some(fc_sum_fd_f.id),
+            &schema,
+            &dag,
+            FormulaLocale::PtBr,
+        )
+        .unwrap();
+        assert_eq!(comp_alias_pt.canonical, comp_same_parent.canonical);
+
+        let comp_alias_en = compile_user_formula(
+            "=SUM(SAME.PARENT(fd[Valor]))",
+            fc_tid,
+            Some(fc_sum_fd_f.id),
+            &schema,
+            &dag,
+            FormulaLocale::En,
+        )
+        .unwrap();
+        assert_eq!(comp_alias_en.canonical, comp_same_parent.canonical);
+
+        let comp_all = compile_user_formula(
+            "=SOMA(TUDO(fd[Valor]))",
+            fc_tid,
+            Some(fc_sum_all_f.id),
+            &schema,
+            &dag,
+            FormulaLocale::PtBr,
+        )
+        .unwrap();
+
+        let comp_sibs = compile_user_formula(
+            "=SOMA(TUDO.PAI([Valor]))",
+            fc_tid,
+            Some(fc_sum_sibs_f.id),
+            &schema,
+            &dag,
+            FormulaLocale::PtBr,
+        )
+        .unwrap();
+
+        schema
+            .type_def_mut(fc_tid)
+            .unwrap()
+            .field_mut(fc_sum_fd_f.id)
+            .unwrap()
+            .formula = Some(comp_same_parent.canonical);
+        schema
+            .type_def_mut(fc_tid)
+            .unwrap()
+            .field_mut(fc_sum_all_f.id)
+            .unwrap()
+            .formula = Some(comp_all.canonical);
+        schema
+            .type_def_mut(fc_tid)
+            .unwrap()
+            .field_mut(fc_sum_sibs_f.id)
+            .unwrap()
+            .formula = Some(comp_sibs.canonical);
+
+        let mut doc = Document::from_parts("SameParentTest", schema);
+
+        let make_fc = |v: i64| {
+            let mut r = RecordSubtree::new_empty(RecordId::new(), fc_tid);
+            r.scalar_values
+                .insert(fc_val_f.id, Value::Number(Decimal::from_i64(v)));
+            r
+        };
+        let make_fd = |v: i64| {
+            let mut r = RecordSubtree::new_empty(RecordId::new(), fd_tid);
+            r.scalar_values
+                .insert(fd_val_f.id, Value::Number(Decimal::from_i64(v)));
+            r
+        };
+
+        // Dois registros em pa sob a raiz 0, e um terceiro pa sob a raiz 1:
+        // pa1: fc=[1, 2], fd=[10, 20] -> soma fd = 30, soma fc irmãos = 3
+        // pa2: fc=[5],    fd=[100]    -> soma fd = 100, soma fc irmãos = 5
+        // pa3 (outra raiz): fc=[9], fd=[200] -> soma fd = 200, soma fc irmãos = 9
+        let fc1a = make_fc(1);
+        let fc1a_id = fc1a.id;
+        let fc1b = make_fc(2);
+        let fc1b_id = fc1b.id;
+        let fd1a = make_fd(10);
+        let fd1a_id = fd1a.id;
+        let fd1b = make_fd(20);
+        let mut pa1 = RecordSubtree::new_empty(RecordId::new(), pa_tid);
+        let pa1_id = pa1.id;
+        pa1.children.insert(pa_fc_list.id, vec![fc1a, fc1b]);
+        pa1.children.insert(pa_fd_list.id, vec![fd1a, fd1b]);
+
+        let fc2a = make_fc(5);
+        let fc2a_id = fc2a.id;
+        let fd2a = make_fd(100);
+        let mut pa2 = RecordSubtree::new_empty(RecordId::new(), pa_tid);
+        pa2.children.insert(pa_fc_list.id, vec![fc2a]);
+        pa2.children.insert(pa_fd_list.id, vec![fd2a]);
+
+        let mut root1 = RecordSubtree::new_empty(RecordId::new(), root_tid);
+        root1.children.insert(pa_list_fid, vec![pa1, pa2]);
+        doc.insert_subtree_at(None, 0, root1);
+
+        let fc3a = make_fc(9);
+        let fc3a_id = fc3a.id;
+        let fd3a = make_fd(200);
+        let mut pa3 = RecordSubtree::new_empty(RecordId::new(), pa_tid);
+        pa3.children.insert(pa_fc_list.id, vec![fc3a]);
+        pa3.children.insert(pa_fd_list.id, vec![fd3a]);
+
+        let mut root2 = RecordSubtree::new_empty(RecordId::new(), root_tid);
+        root2.children.insert(pa_list_fid, vec![pa3]);
+        doc.insert_subtree_at(None, 1, root2);
+
+        let cache = EvalCache::new(&doc);
+        let scope = AllRecordsScope;
+
+        assert_eq!(
+            cache.eval_cell(
+                &doc,
+                &scope,
+                CellAddress::new(fc1a_id, fc_sum_fd_f.id),
+                false
+            ),
+            EvalValue::Number(Decimal::from_i64(30))
+        );
+        assert_eq!(
+            cache.eval_cell(
+                &doc,
+                &scope,
+                CellAddress::new(fc1b_id, fc_sum_fd_f.id),
+                false
+            ),
+            EvalValue::Number(Decimal::from_i64(30))
+        );
+        assert_eq!(
+            cache.eval_cell(
+                &doc,
+                &scope,
+                CellAddress::new(fc2a_id, fc_sum_fd_f.id),
+                false
+            ),
+            EvalValue::Number(Decimal::from_i64(100))
+        );
+        assert_eq!(
+            cache.eval_cell(
+                &doc,
+                &scope,
+                CellAddress::new(fc3a_id, fc_sum_fd_f.id),
+                false
+            ),
+            EvalValue::Number(Decimal::from_i64(200))
+        );
+
+        // TUDO soma o documento inteiro (10 + 20 + 100 + 200 = 330).
+        assert_eq!(
+            cache.eval_cell(
+                &doc,
+                &scope,
+                CellAddress::new(fc1a_id, fc_sum_all_f.id),
+                false
+            ),
+            EvalValue::Number(Decimal::from_i64(330))
+        );
+        // TUDO.PAI([Valor]) dentro de fc soma apenas irmãos de fc no mesmo pa.
+        assert_eq!(
+            cache.eval_cell(
+                &doc,
+                &scope,
+                CellAddress::new(fc1a_id, fc_sum_sibs_f.id),
+                false
+            ),
+            EvalValue::Number(Decimal::from_i64(3))
+        );
+        assert_eq!(
+            cache.eval_cell(
+                &doc,
+                &scope,
+                CellAddress::new(fc2a_id, fc_sum_sibs_f.id),
+                false
+            ),
+            EvalValue::Number(Decimal::from_i64(5))
+        );
+
+        // Edição de célula em fd1a invalida e atualiza pa1 sem afetar pa2.
+        let mut hist = UndoHistory::new();
+        let inv_edit = hist
+            .apply(
+                &mut doc,
+                Operation::Data(DataOp::SetCellValue {
+                    address: CellAddress::new(fd1a_id, fd_val_f.id),
+                    value: Value::Number(Decimal::from_i64(15)),
+                }),
+                "Editar fd1a",
+            )
+            .unwrap();
+        let affected_edit = cache.invalidate_on_change(&doc, &inv_edit);
+        assert!(affected_edit.contains(&fc_sum_fd_f.id));
+        assert_eq!(
+            cache.eval_cell(
+                &doc,
+                &scope,
+                CellAddress::new(fc1a_id, fc_sum_fd_f.id),
+                false
+            ),
+            EvalValue::Number(Decimal::from_i64(35))
+        );
+        assert_eq!(
+            cache.eval_cell(
+                &doc,
+                &scope,
+                CellAddress::new(fc2a_id, fc_sum_fd_f.id),
+                false
+            ),
+            EvalValue::Number(Decimal::from_i64(100))
+        );
+
+        // Inserção de novo filho fd em pa1 atualiza a soma em fc1a.
+        let fd1c = make_fd(40);
+        let fd1c_id = fd1c.id;
+        let inv_ins = hist
+            .apply(
+                &mut doc,
+                Operation::Data(DataOp::InsertChildRecord {
+                    parent_id: pa1_id,
+                    collection_field: pa_fd_list.id,
+                    record: fd1c,
+                    index: 2,
+                }),
+                "Inserir fd1c",
+            )
+            .unwrap();
+        let affected_ins = cache.invalidate_on_change(&doc, &inv_ins);
+        assert!(affected_ins.contains(&fc_sum_fd_f.id));
+        assert_eq!(
+            cache.eval_cell(
+                &doc,
+                &scope,
+                CellAddress::new(fc1a_id, fc_sum_fd_f.id),
+                false
+            ),
+            EvalValue::Number(Decimal::from_i64(75))
+        );
+
+        // Exclusão do filho fd1c restaura a soma em fc1a.
+        let inv_del = hist
+            .apply(
+                &mut doc,
+                Operation::Data(DataOp::DeleteChildRecord {
+                    parent_id: pa1_id,
+                    collection_field: pa_fd_list.id,
+                    record_id: fd1c_id,
+                }),
+                "Excluir fd1c",
+            )
+            .unwrap();
+        let affected_del = cache.invalidate_on_change(&doc, &inv_del);
+        assert!(affected_del.contains(&fc_sum_fd_f.id));
+        assert_eq!(
+            cache.eval_cell(
+                &doc,
+                &scope,
+                CellAddress::new(fc1a_id, fc_sum_fd_f.id),
+                false
+            ),
+            EvalValue::Number(Decimal::from_i64(35))
+        );
+    }
+
+    #[test]
+    fn all_catalog_functions_have_complete_i18n_entries() {
+        use std::collections::{HashMap, HashSet};
+
+        let catalog_keys: HashSet<&str> = FUNCTION_CATALOG.iter().map(|m| m.canonical).collect();
+        assert_eq!(catalog_keys.len(), FUNCTION_CATALOG.len());
+
+        let mut seen_names: HashMap<String, FuncId> = HashMap::new();
+        for &loc in nestor_i18n::Locale::all() {
+            let funcs = &loc.strings().formulas.functions;
+            assert_eq!(
+                funcs.len(),
+                FUNCTION_CATALOG.len(),
+                "divergência na contagem de funções em '{}'",
+                loc.code()
+            );
+            for meta in FUNCTION_CATALOG {
+                let entry = funcs.get(meta.canonical).unwrap_or_else(|| {
+                    panic!("função '{}' ausente em '{}'", meta.canonical, loc.code())
+                });
+                assert!(!entry.name.trim().is_empty());
+                assert!(!entry.description.trim().is_empty());
+                assert!(!entry.example.trim().is_empty());
+
+                for token in std::iter::once(meta.canonical)
+                    .chain(std::iter::once(entry.name.as_str()))
+                    .chain(entry.aliases.iter().map(String::as_str))
+                {
+                    let norm = token.trim().to_uppercase();
+                    if let Some(&prev_id) = seen_names.get(&norm) {
+                        assert_eq!(
+                            prev_id, meta.id,
+                            "colisão de nome/alias '{norm}' entre funções distintas"
+                        );
+                    } else {
+                        seen_names.insert(norm, meta.id);
+                    }
+                    let found = lookup_func_by_name(token)
+                        .unwrap_or_else(|| panic!("lookup_func_by_name falhou para '{token}'"));
+                    assert_eq!(found.id, meta.id);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn es_fr_zh_cn_formula_compile_and_display_roundtrip() {
+        let mut schema = Schema::new_empty_with_root_name("Pedido");
+        let root_tid = schema.root_type;
+        let qty_f = FieldDef::scalar("Qty", ScalarKind::Number);
+        let total_f = FieldDef::scalar("Total", ScalarKind::Number);
+        let total_fid = total_f.id;
+        schema.type_def_mut(root_tid).unwrap().fields.push(qty_f);
+        schema.type_def_mut(root_tid).unwrap().fields.push(total_f);
+        let dag = DependencyGraph::from_schema(&schema);
+
+        // Español: decimales con ',', argumentos con ';', NO(...) como función
+        let c_es = compile_user_formula(
+            "=SI(NO(ESBLANCO([Qty])); REDONDEAR([Qty] * 1,5; 2); 0)",
+            root_tid,
+            Some(total_fid),
+            &schema,
+            &dag,
+            FormulaLocale::Es,
+        )
+        .unwrap();
+        assert_eq!(
+            canonical_to_display(&c_es.canonical, root_tid, &schema, FormulaLocale::Es),
+            "=SI(NO(ESBLANCO([Qty])); REDONDEAR([Qty] * 1,5; 2); 0)"
+        );
+        // Mesmo canônico exibido em Francês
+        assert_eq!(
+            canonical_to_display(&c_es.canonical, root_tid, &schema, FormulaLocale::Fr),
+            "=SI(NON(ESTVIDE([Qty])); ARRONDI([Qty] * 1,5; 2); 0)"
+        );
+        // Mesmo canônico exibido em Chinês Simplificado (padrão Excel zh-CN: nomes EN, '.' e ',')
+        assert_eq!(
+            canonical_to_display(&c_es.canonical, root_tid, &schema, FormulaLocale::ZhCn),
+            "=IF(NOT(ISBLANK([Qty])), ROUND([Qty] * 1.5, 2), 0)"
+        );
+    }
 }

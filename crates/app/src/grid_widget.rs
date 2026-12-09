@@ -1310,10 +1310,17 @@ fn draw_header(
         }
     }
 
-    let cols_header_clip = painter.with_clip_rect(egui::Rect::from_min_max(
+    let cols_header_rect = egui::Rect::from_min_max(
         egui::pos2(body_rect.left(), header_rect.top()),
-        egui::pos2(header_rect.right(), header_rect.bottom()),
-    ));
+        header_rect.max,
+    );
+    let cols_header_clip = painter.with_clip_rect(cols_header_rect);
+    let scrollbar_dragged = ui.ctx().is_being_dragged(egui::Id::new("h_scroll"))
+        || ui.ctx().is_being_dragged(egui::Id::new("v_scroll"));
+    if scrollbar_dragged {
+        app.dragging_block = None;
+        app.dragging_col = None;
+    }
 
     // Faixa 0 (opcional): Colchetes e níveis de agrupamento de colunas (R64–R67)
     if group_band_h > 1.0 {
@@ -1595,9 +1602,11 @@ fn draw_header(
         }
 
         // Arrastar bloco irmão ou redimensionar bloco / largura recolhida (R57–R61)
-        if !overlay_open && ui.input(|i| i.pointer.primary_pressed()) {
+        if !overlay_open && !scrollbar_dragged && ui.input(|i| i.pointer.primary_pressed()) {
             if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-                if pointer_hits_grid_layer(ui.ctx(), grid_layer_id, pos) {
+                if cols_header_rect.contains(pos)
+                    && pointer_hits_grid_layer(ui.ctx(), grid_layer_id, pos)
+                {
                     if let Some(br_rect) = block_resize_rect.filter(|r| r.contains(pos)) {
                         let _ = br_rect;
                         if block.collapsed {
@@ -1630,6 +1639,7 @@ fn draw_header(
                             }
                         }
                     } else if !block.collapsed
+                        && b_rect.contains(pos)
                         && !chev_rect.contains(pos)
                         && !plus_rect_opt.is_some_and(|r| r.contains(pos))
                         && !menu_rect_opt.is_some_and(|r| r.contains(pos))
@@ -2390,9 +2400,13 @@ fn draw_header(
                     }
 
                     // Redimensionamento, seleção de coluna e drag-and-drop para reordenar
-                    if ui.input(|i| i.pointer.primary_pressed()) && app.formula_edit.is_none() {
+                    if !scrollbar_dragged
+                        && ui.input(|i| i.pointer.primary_pressed())
+                        && app.formula_edit.is_none()
+                    {
                         if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-                            if pointer_hits_grid_layer(ui.ctx(), grid_layer_id, pos)
+                            if cols_header_rect.contains(pos)
+                                && pointer_hits_grid_layer(ui.ctx(), grid_layer_id, pos)
                                 && !border_plus_zone.contains(pos)
                             {
                                 if resize_rect.contains(pos) {
@@ -2698,6 +2712,12 @@ fn draw_scrollbars(
         painter.rect_filled(thumb, egui::CornerRadius::same(4), pal.block_sep);
 
         let v_resp = ui.interact(v_track, egui::Id::new("v_scroll"), egui::Sense::drag());
+        if v_resp.drag_started() || v_resp.dragged() {
+            app.dragging_block = None;
+            app.dragging_col = None;
+            app.drag_select_anchor = None;
+            app.drag_select_record_anchor = None;
+        }
         if v_resp.dragged() {
             let delta = v_resp.drag_delta().y;
             let travel = (v_track.height() - thumb_h).max(1.0);
@@ -2737,6 +2757,12 @@ fn draw_scrollbars(
         painter.rect_filled(thumb, egui::CornerRadius::same(4), pal.block_sep);
 
         let h_resp = ui.interact(h_track, egui::Id::new("h_scroll"), egui::Sense::drag());
+        if h_resp.drag_started() || h_resp.dragged() {
+            app.dragging_block = None;
+            app.dragging_col = None;
+            app.drag_select_anchor = None;
+            app.drag_select_record_anchor = None;
+        }
         if h_resp.dragged() {
             let delta = h_resp.drag_delta().x;
             let travel = (h_track.width() - thumb_w).max(1.0);

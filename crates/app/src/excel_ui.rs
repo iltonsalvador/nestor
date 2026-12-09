@@ -21,7 +21,6 @@
 //! progresso e cancelamento cooperativo (`AtomicBool`), mantendo a janela responsiva
 //! (`T07`, `T08`, `I16`–`I33`, `I107`–`I118`, `E14`–`E29`).
 
-use crate::menu::{primary_green_button, secondary_button};
 use crate::state::EditorApp;
 use crate::theme::Palette;
 use nestor_core::{Document, FieldId, RecordId, TypeId};
@@ -31,18 +30,19 @@ use nestor_import_export::{
     build_merge_column_configs, build_merge_import_plan, build_multi_append_import_plan,
     count_append_key_duplicates, export_document_to_xlsx, export_profile_json,
     import_excel_multi_new_document, import_excel_new_document, import_profile_json,
-    inspect_target_field_formula_kind, merge_diffs_to_csv, preflight_excel_export,
-    preview_excel_sheet_dirty, preview_excel_source, reconcile_profile_with_sheet,
-    suggest_merge_keys, suggest_multi_source_relations, validate_multi_source_link,
-    validation_errors_to_csv, AppendColumnAction, AppendDuplicateCheck, AppendImportColumn,
-    AppendImportOutcome, AppendImportSpec, DirtySheetOptions, ExcelColumnTypeChoice,
-    ExcelExportOptions, ExcelExportResult, ExcelImportReport, ExcelSheetPreview, ExcelSourceInfo,
-    ExcelSourceKind, FormulaImportPolicy, ImportErrorPolicy, ImportExportError,
-    ImportProfileConfig, InsertPosition, MergeColumnConfig, MergeDuplicateDocPolicy,
+    inspect_target_field_formula_kind, load_multi_source_previews_and_index, merge_diffs_to_csv,
+    preflight_excel_export, preview_excel_sheet_dirty, preview_excel_source,
+    reconcile_profile_with_sheet, suggest_merge_keys, suggest_multi_source_relations_with_index,
+    validate_multi_source_link_with_index, validation_errors_to_csv, AppendColumnAction,
+    AppendDuplicateCheck, AppendImportColumn, AppendImportOutcome, AppendImportSpec,
+    DirtySheetOptions, ExcelColumnTypeChoice, ExcelExportOptions, ExcelExportPreflight,
+    ExcelExportResult, ExcelImportReport, ExcelSheetPreview, ExcelSourceInfo, ExcelSourceKind,
+    ExcelSourceRef, FormulaImportPolicy, ImportErrorPolicy, ImportExportError, ImportProfileConfig,
+    InsertPosition, LinkValidationSummary, MergeColumnConfig, MergeDuplicateDocPolicy,
     MergeDuplicateSheetPolicy, MergeExistingPolicy, MergeKeyColumn, MergeMissingPolicy,
-    MergeNewPolicy, MergeOutcome, MergeSourceSpec, MultiAppendOutcome, MultiSourceRole,
-    MultiSourceSpec, OrphanPolicy, ParentKeyFallback, ProfileColumnConfig, ProfileReconcileReport,
-    ProfileSourceConfig,
+    MergeNewPolicy, MergeOutcome, MergeSourceSpec, MultiAppendOutcome, MultiSourceLinkIndex,
+    MultiSourceRole, MultiSourceSpec, OrphanPolicy, ParentKeyFallback, ProfileColumnConfig,
+    ProfileReconcileReport, ProfileSourceConfig,
 };
 use nestor_view::ViewState;
 use std::collections::{HashMap, HashSet};
@@ -67,13 +67,25 @@ pub enum ExcelImportStep {
     Done,
 }
 
+pub struct PreparedOriginData {
+    pub single_preview: Option<ExcelSheetPreview>,
+    pub dirty_notes: Vec<String>,
+    pub first_preview: Option<ExcelSheetPreview>,
+    pub multi_previews: Vec<ExcelSheetPreview>,
+    pub multi_specs: Vec<MultiSourceSpec>,
+    pub multi_link_index: MultiSourceLinkIndex,
+}
+
 pub enum ExcelImportWorkerMsg {
+    OriginLoaded(Box<Result<PreparedOriginData, String>>),
     Progress(usize, usize),
     FinishedNew(Box<Result<ExcelImportReport, ImportExportError>>),
     FinishedAppend(Box<Result<AppendImportOutcome, ImportExportError>>),
     FinishedMultiAppend(Box<Result<MultiAppendOutcome, ImportExportError>>),
     FinishedMerge(Box<Result<MergeOutcome, ImportExportError>>),
 }
+
+pub type TargetFieldMeta = (FieldId, String, bool, bool);
 
 pub struct ExcelImportWizardState {
     pub step: ExcelImportStep,
@@ -102,6 +114,7 @@ pub struct ExcelImportWizardState {
     pub merge_dup_sheet: MergeDuplicateSheetPolicy,
     pub merge_dup_doc: MergeDuplicateDocPolicy,
     pub merge_delete_confirmed: bool,
+    pub merge_keys_seeded: bool,
     pub merge_preview_cache: Option<MergeOutcome>,
     pub highlight_merge_changes: bool,
     pub error_policy: ImportErrorPolicy,
@@ -111,7 +124,15 @@ pub struct ExcelImportWizardState {
     pub selected_profile_name: Option<String>,
     pub reconcile_report: Option<ProfileReconcileReport>,
     pub multi_specs: Vec<MultiSourceSpec>,
+    pub multi_previews: Vec<ExcelSheetPreview>,
     pub active_multi_col_tab: usize,
+    pub active_multi_preview_tab: usize,
+    pub origin_loading: bool,
+    pub multi_link_index: MultiSourceLinkIndex,
+    pub multi_link_summaries: Vec<LinkValidationSummary>,
+    pub multi_col_options: Vec<Vec<(usize, String)>>,
+    pub doc_block_options: Vec<(TypeId, String)>,
+    pub cached_target_fields: Option<(TypeId, Vec<TargetFieldMeta>)>,
     pub replace_all_formulas: bool,
     pub dup_check_col_idx: Option<usize>,
     pub dup_check_count: usize,
@@ -200,6 +221,7 @@ impl ExcelImportWizardState {
             merge_dup_sheet: MergeDuplicateSheetPolicy::UseFirst,
             merge_dup_doc: MergeDuplicateDocPolicy::UpdateFirst,
             merge_delete_confirmed: false,
+            merge_keys_seeded: false,
             merge_preview_cache: None,
             highlight_merge_changes: true,
             error_policy: ImportErrorPolicy::AbortAll,
@@ -209,7 +231,15 @@ impl ExcelImportWizardState {
             selected_profile_name: None,
             reconcile_report: None,
             multi_specs: Vec::new(),
+            multi_previews: Vec::new(),
             active_multi_col_tab: 0,
+            active_multi_preview_tab: 0,
+            origin_loading: false,
+            multi_link_index: MultiSourceLinkIndex::default(),
+            multi_link_summaries: Vec::new(),
+            multi_col_options: Vec::new(),
+            doc_block_options: Vec::new(),
+            cached_target_fields: None,
             replace_all_formulas: false,
             dup_check_col_idx: None,
             dup_check_count: 0,
@@ -243,6 +273,88 @@ impl ExcelImportWizardState {
             .ok()
             .filter(|&n| n >= 1)
     }
+
+    fn clear_origin_caches(&mut self) {
+        self.preview = None;
+        self.append_mappings.clear();
+        self.merge_cols.clear();
+        self.merge_keys.clear();
+        self.merge_keys_seeded = false;
+        self.merge_preview_cache = None;
+        self.multi_specs.clear();
+        self.multi_previews.clear();
+        self.active_multi_col_tab = 0;
+        self.active_multi_preview_tab = 0;
+        self.multi_link_index.clear();
+        self.multi_link_summaries.clear();
+        self.multi_col_options.clear();
+    }
+
+    fn refresh_doc_caches(&mut self, doc: &Document) {
+        if self.doc_block_options.is_empty() {
+            self.doc_block_options = doc
+                .schema
+                .preorder_types()
+                .into_iter()
+                .map(|(tid, _)| (tid, doc.schema.block_path(tid).join(" › ")))
+                .collect();
+        }
+        let need_fields = self
+            .cached_target_fields
+            .as_ref()
+            .is_none_or(|(tid, _)| *tid != self.target_type);
+        if need_fields {
+            let fields = doc
+                .schema
+                .type_def(self.target_type)
+                .map(|td| {
+                    td.scalar_fields()
+                        .map(|f| {
+                            let (is_c, is_m) = inspect_target_field_formula_kind(doc, f.id);
+                            (f.id, f.name.clone(), is_c, is_m)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            self.cached_target_fields = Some((self.target_type, fields));
+        }
+    }
+
+    fn rebuild_multi_col_options(&mut self) {
+        self.multi_col_options = self
+            .multi_specs
+            .iter()
+            .map(|sp| {
+                sp.columns
+                    .iter()
+                    .map(|c| (c.source_index, c.target_name.clone()))
+                    .collect()
+            })
+            .collect();
+    }
+
+    fn recompute_multi_link_summaries(&mut self) {
+        let len = self.multi_specs.len();
+        self.multi_link_summaries.clear();
+        self.multi_link_summaries
+            .resize_with(len, LinkValidationSummary::default);
+        for idx in 0..len {
+            if let MultiSourceRole::ChildOfImported { parent_source_idx } =
+                self.multi_specs[idx].role
+            {
+                let p_idx = parent_source_idx.min(len.saturating_sub(1));
+                if p_idx != idx {
+                    self.multi_link_summaries[idx] = validate_multi_source_link_with_index(
+                        &mut self.multi_link_index,
+                        idx,
+                        &self.multi_specs[idx],
+                        p_idx,
+                        &self.multi_specs[p_idx],
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -271,6 +383,7 @@ pub struct ExcelExportWizardState {
     pub worker_rx: Option<mpsc::Receiver<ExcelExportWorkerMsg>>,
     pub result: Option<ExcelExportResult>,
     pub error: Option<String>,
+    pub cached_preflight: Option<ExcelExportPreflight>,
 }
 
 impl ExcelExportWizardState {
@@ -314,6 +427,7 @@ impl ExcelExportWizardState {
             worker_rx: None,
             result: None,
             error: None,
+            cached_preflight: None,
         }
     }
 
@@ -377,7 +491,9 @@ fn draw_import_wizard(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
     let Some(mut wiz) = app.excel_import.take() else {
         return;
     };
+    wiz.refresh_doc_caches(&app.document);
 
+    let mut origin_loaded: Option<Result<PreparedOriginData, String>> = None;
     let mut finished_new: Option<Result<ExcelImportReport, ImportExportError>> = None;
     let mut finished_append: Option<Result<AppendImportOutcome, ImportExportError>> = None;
     let mut finished_multi_append: Option<Result<MultiAppendOutcome, ImportExportError>> = None;
@@ -385,6 +501,7 @@ fn draw_import_wizard(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
     if let Some(rx) = &wiz.worker_rx {
         while let Ok(msg) = rx.try_recv() {
             match msg {
+                ExcelImportWorkerMsg::OriginLoaded(res) => origin_loaded = Some(*res),
                 ExcelImportWorkerMsg::Progress(done, total) => {
                     wiz.progress = (done, total.max(1));
                 }
@@ -396,7 +513,27 @@ fn draw_import_wizard(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
                 ExcelImportWorkerMsg::FinishedMerge(res) => finished_merge = Some(*res),
             }
         }
-        ctx.request_repaint();
+        if origin_loaded.is_none()
+            && finished_new.is_none()
+            && finished_append.is_none()
+            && finished_multi_append.is_none()
+            && finished_merge.is_none()
+        {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+    }
+    if let Some(res) = origin_loaded {
+        wiz.worker_rx = None;
+        wiz.origin_loading = false;
+        match res {
+            Ok(data) => {
+                apply_prepared_origin_data(&mut wiz, data);
+                wiz.step = ExcelImportStep::Destination;
+            }
+            Err(err) => {
+                wiz.preview_error = Some(err);
+            }
+        }
     }
     if let Some(res) = finished_merge {
         wiz.worker_rx = None;
@@ -503,1896 +640,488 @@ fn draw_import_wizard(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
         }
     }
 
+    if wiz.step == ExcelImportStep::Destination
+        && wiz.mode == ExcelImportMode::Merge
+        && !wiz.merge_keys_seeded
+    {
+        if let Some(prev) = &wiz.preview {
+            if wiz.merge_keys.is_empty() {
+                wiz.merge_keys = suggest_merge_keys(&app.document, wiz.target_type, &prev.columns);
+            }
+            wiz.merge_keys_seeded = true;
+        }
+    }
+    if wiz.step == ExcelImportStep::Preview
+        && wiz.mode == ExcelImportMode::Merge
+        && wiz.merge_preview_cache.is_none()
+    {
+        wiz.merge_preview_cache =
+            build_single_merge_outcome(&wiz, &app.document, &currency_sym, is_en).ok();
+    }
+
+    let wt = WizardTheme::from_palette(pal);
+    let safe_screen = ctx.screen_rect().shrink2(egui::vec2(16.0, 16.0));
+    let max_win_w = safe_screen.width().max(360.0);
+    let max_win_h = (safe_screen.height() - 38.0).max(260.0);
+    let min_win_w = 560.0_f32.min(max_win_w);
+    let min_win_h = 380.0_f32.min(max_win_h);
+    let default_w = 920.0_f32.min(max_win_w);
+    let default_h = 650.0_f32.min(max_win_h);
+    let default_pos = egui::pos2(
+        (safe_screen.center().x - default_w * 0.5).max(safe_screen.left()),
+        (safe_screen.center().y - (default_h + 36.0) * 0.5).max(safe_screen.top()),
+    );
     let title = ex.imp_title.clone();
+    let win_frame = egui::Frame::window(&ctx.style())
+        .fill(wt.canvas_bg)
+        .stroke(egui::Stroke::new(1.0_f32, wt.border))
+        .corner_radius(egui::CornerRadius::same(10))
+        .inner_margin(egui::Margin::ZERO);
+
+    let (footer_back_label, footer_cancel_label, footer_primary_label, footer_primary_enabled) =
+        compute_import_footer_state(&wiz, &app.document, ex, has_dirty);
+
+    let mut footer_back = false;
+    let mut footer_cancel = false;
+    let mut footer_primary = false;
+
     egui::Window::new(title)
-        .id(egui::Id::new("excel_import_wizard_win"))
+        .id(egui::Id::new("excel_import_wizard_v2"))
         .order(egui::Order::Foreground)
         .collapsible(false)
         .resizable(true)
-        .default_size([740.0, 520.0])
-        .min_width(560.0)
-        .min_height(420.0)
+        .constrain_to(safe_screen)
+        .default_pos(default_pos)
+        .default_size([default_w, default_h])
+        .min_width(min_win_w)
+        .min_height(min_win_h)
+        .max_size([max_win_w, max_win_h])
+        .frame(win_frame)
         .show(ctx, |ui| {
-            ui.label(
-                egui::RichText::new(wiz.file_path.display().to_string())
-                    .size(pal.fonts.small)
-                    .color(pal.text_muted),
+            ui.set_max_size(egui::vec2(max_win_w, max_win_h));
+            ui.spacing_mut().item_spacing.y = 0.0;
+
+            let active_step_idx = match wiz.step {
+                ExcelImportStep::Origin => 0,
+                ExcelImportStep::Destination => 1,
+                ExcelImportStep::Columns => 2,
+                ExcelImportStep::Preview | ExcelImportStep::Running => 3,
+                ExcelImportStep::Done => 4,
+            };
+
+            // 1. Faixa superior fixa (arquivo + stepper)
+            let hdr_resp = egui::TopBottomPanel::top("xl_imp_header_panel")
+                .frame(
+                    egui::Frame::new()
+                        .fill(wt.surface_bg)
+                        .inner_margin(egui::Margin::symmetric(20, 12)),
+                )
+                .show_separator_line(false)
+                .show_inside(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 10.0;
+                    draw_file_badge(ui, &wiz.file_path, &wt, pal);
+                    draw_step_strip(
+                        ui,
+                        &[
+                            ex.step_origin.as_str(),
+                            ex.step_destination.as_str(),
+                            ex.step_columns.as_str(),
+                            ex.step_preview.as_str(),
+                            ex.step_done.as_str(),
+                        ],
+                        active_step_idx,
+                        &wt,
+                        pal,
+                    );
+                });
+            let hdr_rect = hdr_resp.response.rect;
+            ui.painter().line_segment(
+                [hdr_rect.left_bottom(), hdr_rect.right_bottom()],
+                egui::Stroke::new(1.0_f32, wt.border),
             );
-            ui.add_space(4.0);
-            draw_step_strip(
-                ui,
-                &[
-                    (ex.step_origin.as_str(), wiz.step == ExcelImportStep::Origin),
-                    (
-                        ex.step_destination.as_str(),
-                        wiz.step == ExcelImportStep::Destination,
-                    ),
-                    (
-                        ex.step_columns.as_str(),
-                        wiz.step == ExcelImportStep::Columns,
-                    ),
-                    (
-                        ex.step_preview.as_str(),
-                        wiz.step == ExcelImportStep::Preview
-                            || wiz.step == ExcelImportStep::Running,
-                    ),
-                    (ex.step_done.as_str(), wiz.step == ExcelImportStep::Done),
-                ],
-                pal,
-            );
-            ui.separator();
 
-            if let Some(err) = &wiz.error {
-                ui.colored_label(pal.invalid_fg, err);
-                ui.add_space(4.0);
-            }
+            // 2. Rodapé fixo antes do corpo central (sempre visível na janela)
+            egui::TopBottomPanel::bottom("xl_imp_footer_panel")
+                .frame(
+                    egui::Frame::new()
+                        .fill(wt.surface_bg)
+                        .inner_margin(egui::Margin::ZERO),
+                )
+                .show_separator_line(false)
+                .show_inside(ui, |ui| {
+                    draw_wizard_footer(
+                        ui,
+                        footer_back_label,
+                        footer_cancel_label,
+                        footer_primary_label,
+                        footer_primary_enabled,
+                        &wt,
+                        &mut footer_back,
+                        &mut footer_cancel,
+                        &mut footer_primary,
+                    );
+                });
 
-            match wiz.step {
-                ExcelImportStep::Origin => {
-                    let selected_cnt = wiz.source_checked.iter().filter(|&&c| c).count();
-                    ui.strong(fmt1(&ex.multi_source_title, selected_cnt));
-                    ui.add_space(4.0);
-                    egui::ScrollArea::vertical()
-                        .max_height(210.0)
-                        .show(ui, |ui| {
-                            let mut current_sheet: Option<String> = None;
-                            for idx in 0..wiz.sources.len() {
-                                let info = &wiz.sources[idx];
-                                let is_table = info.source.kind == ExcelSourceKind::Table;
-                                if current_sheet.as_deref() != Some(&info.source.sheet_name) {
-                                    current_sheet = Some(info.source.sheet_name.clone());
-                                }
-                                let kind_badge = if is_table {
-                                    &ex.source_kind_table
-                                } else {
-                                    &ex.source_kind_sheet
-                                };
-                                let label = format!(
-                                    "[{}] {} ({}×{})",
-                                    kind_badge,
-                                    info.source.display_name,
-                                    info.used_rows,
-                                    info.used_cols
-                                );
-                                ui.horizontal(|ui| {
-                                    if is_table {
-                                        ui.add_space(18.0);
-                                    }
-                                    if ui.checkbox(&mut wiz.source_checked[idx], label).changed() {
-                                        if let Some(first_checked) =
-                                            wiz.source_checked.iter().position(|&c| c)
-                                        {
-                                            wiz.selected_sheet_idx = first_checked;
-                                            let first_info = &wiz.sources[first_checked];
-                                            wiz.root_block_name = first_info
-                                                .source
-                                                .table_name
-                                                .as_deref()
-                                                .and_then(|t| t.strip_prefix("tb"))
-                                                .unwrap_or(&first_info.source.display_name)
-                                                .to_string();
-                                            wiz.header_row_text =
-                                                first_info.first_row_1based.to_string();
-                                        }
-                                        wiz.preview = None;
-                                        wiz.append_mappings.clear();
-                                        wiz.multi_specs.clear();
-                                    }
-                                });
-                            }
-                        });
-                    ui.add_space(6.0);
-                    if ui.checkbox(&mut wiz.has_header, &ex.has_header).changed() {
-                        wiz.preview = None;
-                        wiz.append_mappings.clear();
-                        wiz.multi_specs.clear();
-                    }
-                    ui.add_enabled_ui(wiz.has_header, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(&ex.header_row_label);
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut wiz.header_row_text)
-                                        .desired_width(64.0),
-                                )
-                                .changed()
-                            {
-                                wiz.preview = None;
-                                wiz.append_mappings.clear();
-                                wiz.multi_specs.clear();
-                            }
-                        });
-                    });
-                    ui.add_space(4.0);
-                    ui.label(egui::RichText::new(&ex.dirty_opts_label).size(pal.fonts.small));
-                    ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(&mut wiz.dirty_opts.expand_merged_cells, &ex.dirty_merged);
-                        ui.checkbox(
-                            &mut wiz.dirty_opts.merge_double_header,
-                            &ex.dirty_double_header,
-                        );
-                        ui.checkbox(&mut wiz.dirty_opts.ignore_total_rows, &ex.dirty_totals);
-                        ui.checkbox(&mut wiz.dirty_opts.ignore_hidden_rows, &ex.dirty_hidden);
-                        ui.checkbox(
-                            &mut wiz.dirty_opts.preserve_leading_zeros_text,
-                            &ex.dirty_leading_zeros,
-                        );
-                    });
-
-                    // Perfis salvos no .eda + JSON portátil (`I78`, `I104`)
-                    if !app.document.import_profiles.is_empty() || true {
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(&ex.profile_load_label);
-                            let cur_p = wiz
-                                .selected_profile_name
-                                .as_deref()
-                                .unwrap_or("-");
-                            let saved_profiles = app.document.import_profiles.clone();
-                            egui::ComboBox::from_id_salt("xl_saved_profile_pick")
-                                .selected_text(cur_p)
-                                .show_ui(ui, |ui| {
-                                    for p in &saved_profiles {
-                                        if ui
-                                            .selectable_label(
-                                                wiz.selected_profile_name.as_deref()
-                                                    == Some(p.name.as_str()),
-                                                &p.name,
-                                            )
-                                            .clicked()
-                                        {
-                                            if let Ok(cfg) = import_profile_json(&p.config_json) {
-                                                apply_profile_config_to_wizard(
-                                                    &mut wiz,
-                                                    &app.document,
-                                                    &p.name,
-                                                    &cfg,
-                                                    &fallback_col,
-                                                );
-                                            }
-                                        }
-                                    }
-                                });
-                            if secondary_button(ui, &ex.profile_import_json, pal).clicked() {
-                                if let Some(jp) = app
-                                    .new_file_dialog()
-                                    .add_filter("JSON", &["json"])
-                                    .pick_file()
-                                {
-                                    if let Ok(raw) = std::fs::read_to_string(&jp) {
-                                        match import_profile_json(&raw) {
-                                            Ok(cfg) => {
-                                                let nm = jp
-                                                    .file_stem()
-                                                    .and_then(|s| s.to_str())
-                                                    .unwrap_or("Perfil");
-                                                apply_profile_config_to_wizard(
-                                                    &mut wiz,
-                                                    &app.document,
-                                                    nm,
-                                                    &cfg,
-                                                    &fallback_col,
-                                                );
-                                            }
-                                            Err(e) => wiz.error = Some(app.format_ie_error(&e)),
-                                        }
-                                    }
-                                }
-                            }
-                        });
-                    }
-                    if let Some(rec_rep) = &wiz.reconcile_report {
-                        if !rec_rep.new_sheet_columns.is_empty()
-                            || !rec_rep.missing_sheet_columns.is_empty()
-                            || !rec_rep.missing_schema_targets.is_empty()
-                        {
-                            ui.colored_label(
-                                pal.text_muted,
-                                format!(
-                                    "Reconciliação: +{} nova(s), -{} ausente(s), {} alvo(s) removido(s).",
-                                    rec_rep.new_sheet_columns.len(),
-                                    rec_rep.missing_sheet_columns.len(),
-                                    rec_rep.missing_schema_targets.len()
-                                ),
-                            );
+            // 3. Subfaixa fixa da etapa atual (controle segmentado + aviso em Destino, ou abas em Colunas)
+            let is_multi_tree = wiz.is_multi() && wiz.mode != ExcelImportMode::Merge;
+            if wiz.step == ExcelImportStep::Destination {
+                egui::TopBottomPanel::top("xl_imp_dest_bar")
+                    .frame(
+                        egui::Frame::new()
+                            .fill(wt.canvas_bg)
+                            .inner_margin(egui::Margin {
+                                left: 20,
+                                right: 20,
+                                top: 12,
+                                bottom: 6,
+                            }),
+                    )
+                    .show_separator_line(false)
+                    .show_inside(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 8.0;
+                        draw_mode_segmented_control(ui, &mut wiz.mode, ex, &wt, pal);
+                        if is_multi_tree {
+                            let has_root = wiz
+                                .multi_specs
+                                .iter()
+                                .any(|s| matches!(s.role, MultiSourceRole::Root));
+                            draw_info_banner(ui, &ex.single_root_hint, !has_root, &wt, pal);
                         }
-                    }
-
-                    ui.add_space(8.0);
-                    ui.separator();
-                    let can_origin_next = wiz.source_checked.iter().any(|&c| c);
-                    ui.horizontal(|ui| {
-                        if secondary_button(ui, &ex.cancel, pal).clicked() {
-                            keep_open = false;
-                        }
-                        ui.add_enabled_ui(can_origin_next, |ui| {
-                            if primary_green_button(ui, &ex.next, pal).clicked() {
-                                load_origin_previews(&mut wiz, &app.document, &fallback_col);
-                                if wiz.preview_error.is_none() {
-                                    wiz.step = ExcelImportStep::Destination;
-                                }
-                            }
-                        });
                     });
-                    if let Some(perr) = &wiz.preview_error {
-                        ui.colored_label(pal.invalid_fg, perr);
-                    }
-                }
-                ExcelImportStep::Destination => {
-                    ui.horizontal(|ui| {
-                        ui.radio_value(&mut wiz.mode, ExcelImportMode::NewFile, &ex.mode_new_file);
-                        ui.radio_value(
-                            &mut wiz.mode,
-                            ExcelImportMode::AppendCurrent,
-                            &ex.mode_append,
-                        );
-                        ui.radio_value(&mut wiz.mode, ExcelImportMode::Merge, &ex.mode_merge);
-                    });
-                    ui.add_space(8.0);
-
-                    let mut can_next = true;
-                    match wiz.mode {
-                        ExcelImportMode::NewFile => {
-                            if !wiz.is_multi() {
-                                ui.horizontal(|ui| {
-                                    ui.label(&ex.block_name_label);
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut wiz.root_block_name)
-                                            .desired_width(240.0),
-                                    );
-                                });
-                            }
-                        }
-                        ExcelImportMode::AppendCurrent => {
-                            if !wiz.is_multi() {
-                                let ordered = app.document.schema.preorder_types();
-                                let cur_label = app
-                                    .document
-                                    .schema
-                                    .block_path(wiz.target_type)
-                                    .join(" › ");
-                                ui.horizontal(|ui| {
-                                    ui.label(&ex.target_block_label);
-                                    egui::ComboBox::from_id_salt("xl_append_target_block")
-                                        .selected_text(cur_label)
-                                        .show_ui(ui, |ui| {
-                                            for (tid, _) in &ordered {
-                                                let path_lbl =
-                                                    app.document.schema.block_path(*tid).join(" › ");
-                                                if ui
-                                                    .selectable_value(
-                                                        &mut wiz.target_type,
-                                                        *tid,
-                                                        path_lbl,
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    wiz.append_mappings.clear();
-                                                    wiz.dup_check_col_idx = None;
-                                                    wiz.dup_check_count = 0;
-                                                }
-                                            }
-                                        });
-                                });
-
-                                if let Some((parent_tid, _)) =
-                                    app.document.schema.parent_of_type(wiz.target_type)
-                                {
-                                    let parent_rec_opt = resolve_parent_for_child_block(
-                                        &app.document,
-                                        wiz.selected_grid_record,
-                                        parent_tid,
-                                    );
-                                    if let Some(pid) = parent_rec_opt {
-                                        let p_label = app.document.readable_record_address(pid);
-                                        ui.label(
-                                            egui::RichText::new(fmt1(
-                                                &ex.under_selected_parent,
-                                                p_label,
-                                            ))
-                                            .color(pal.text_accent),
-                                        );
+            } else if wiz.step == ExcelImportStep::Columns
+                && wiz.is_multi()
+                && wiz.mode != ExcelImportMode::Merge
+                && !wiz.multi_specs.is_empty()
+            {
+                egui::TopBottomPanel::top("xl_imp_cols_tabs")
+                    .frame(
+                        egui::Frame::new()
+                            .fill(wt.canvas_bg)
+                            .inner_margin(egui::Margin {
+                                left: 20,
+                                right: 20,
+                                top: 12,
+                                bottom: 6,
+                            }),
+                    )
+                    .show_separator_line(false)
+                    .show_inside(ui, |ui| {
+                        let tree_order = compute_multi_tree_order(&wiz.multi_specs);
+                        let tab_labels: Vec<String> = tree_order
+                            .iter()
+                            .map(|&(spec_idx, depth, _)| {
+                                let sp = &wiz.multi_specs[spec_idx];
+                                let cnt = if wiz.mode == ExcelImportMode::NewFile {
+                                    let link_idx = if matches!(
+                                        sp.role,
+                                        MultiSourceRole::ChildOfImported { .. }
+                                    ) && !sp.keep_unmatched_link_as_data
+                                    {
+                                        sp.link_source_col_idx
                                     } else {
-                                        can_next = false;
-                                        let pname = app
-                                            .document
-                                            .schema
-                                            .type_def(parent_tid)
-                                            .map(|t| t.name.clone())
-                                            .unwrap_or_default();
-                                        ui.colored_label(
-                                            pal.invalid_fg,
-                                            fmt1(&ex.missing_parent_warn, pname),
-                                        );
-                                    }
-                                }
-
-                                ui.add_space(4.0);
-                                let selected_same_block = wiz.selected_grid_record.filter(|&rid| {
-                                    app.document
-                                        .record(rid)
-                                        .is_some_and(|r| r.type_id == wiz.target_type)
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label(&ex.insert_pos_label);
-                                    if ui
-                                        .radio(
-                                            matches!(wiz.position, InsertPosition::EndOfBlock),
-                                            &ex.insert_at_end,
-                                        )
-                                        .clicked()
-                                    {
-                                        wiz.position = InsertPosition::EndOfBlock;
-                                    }
-                                    if let Some(srid) = selected_same_block {
-                                        if ui
-                                            .radio(
-                                                matches!(
-                                                    wiz.position,
-                                                    InsertPosition::AfterRecord(_)
-                                                ),
-                                                &ex.insert_after_sel,
-                                            )
-                                            .clicked()
-                                        {
-                                            wiz.position = InsertPosition::AfterRecord(srid);
-                                        }
-                                    }
-                                });
-                            }
-                        }
-                        ExcelImportMode::Merge => {
-                            let ordered = app.document.schema.preorder_types();
-                            let cur_label =
-                                app.document.schema.block_path(wiz.target_type).join(" › ");
-                            ui.horizontal(|ui| {
-                                ui.label(&ex.target_block_label);
-                                egui::ComboBox::from_id_salt("xl_merge_target_block")
-                                    .selected_text(cur_label)
-                                    .show_ui(ui, |ui| {
-                                        for (tid, _) in &ordered {
-                                            let path_lbl =
-                                                app.document.schema.block_path(*tid).join(" › ");
-                                            if ui
-                                                .selectable_value(
-                                                    &mut wiz.target_type,
-                                                    *tid,
-                                                    path_lbl,
-                                                )
-                                                .clicked()
-                                            {
-                                                wiz.merge_cols.clear();
-                                                wiz.merge_keys.clear();
-                                                wiz.merge_preview_cache = None;
-                                            }
-                                        }
-                                    });
-                            });
-                            ui.add_space(4.0);
-                            if let Some(prev) = &wiz.preview {
-                                if wiz.merge_keys.is_empty() {
-                                    wiz.merge_keys = suggest_merge_keys(
-                                        &app.document,
-                                        wiz.target_type,
-                                        &prev.columns,
-                                    );
-                                }
-                                let target_fields: Vec<(FieldId, String)> = app
-                                    .document
-                                    .schema
-                                    .type_def(wiz.target_type)
-                                    .map(|td| {
-                                        td.scalar_fields()
-                                            .map(|f| (f.id, f.name.clone()))
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
-                                ui.label(&ex.match_keys_label);
-                                ui.horizontal_wrapped(|ui| {
-                                    for c in &prev.columns {
-                                        let active_pos = wiz
-                                            .merge_keys
-                                            .iter()
-                                            .position(|k| k.source_index == c.source_index);
-                                        let mut checked = active_pos.is_some();
-                                        if ui.checkbox(&mut checked, &c.source_name).changed() {
-                                            wiz.merge_preview_cache = None;
-                                            if checked {
-                                                let matched_fid = if c
-                                                    .source_name
-                                                    .trim()
-                                                    .eq_ignore_ascii_case("uid")
-                                                {
-                                                    None
-                                                } else {
-                                                    target_fields
-                                                        .iter()
-                                                        .find(|(_, nm)| {
-                                                            nm.eq_ignore_ascii_case(
-                                                                c.source_name.trim(),
-                                                            )
-                                                        })
-                                                        .map(|(fid, _)| *fid)
-                                                        .or_else(|| {
-                                                            target_fields
-                                                                .first()
-                                                                .map(|(fid, _)| *fid)
-                                                        })
-                                                };
-                                                wiz.merge_keys.push(MergeKeyColumn {
-                                                    source_index: c.source_index,
-                                                    target_field: matched_fid,
-                                                });
-                                            } else if let Some(pi) = active_pos {
-                                                wiz.merge_keys.remove(pi);
-                                            }
-                                        }
-                                        if let Some(pi) = active_pos {
-                                            if !c.source_name.trim().eq_ignore_ascii_case("uid") {
-                                                let cur_tf = wiz.merge_keys[pi]
-                                                    .target_field
-                                                    .and_then(|fid| {
-                                                        target_fields
-                                                            .iter()
-                                                            .find(|(id, _)| *id == fid)
-                                                            .map(|(_, nm)| nm.as_str())
-                                                    })
-                                                    .unwrap_or(ex.match_key_uid.as_str());
-                                                egui::ComboBox::from_id_salt(("mk_tf", pi))
-                                                    .selected_text(cur_tf)
-                                                    .show_ui(ui, |ui| {
-                                                        ui.selectable_value(
-                                                            &mut wiz.merge_keys[pi].target_field,
-                                                            None,
-                                                            &ex.match_key_uid,
-                                                        );
-                                                        for (fid, nm) in &target_fields {
-                                                            ui.selectable_value(
-                                                                &mut wiz.merge_keys[pi].target_field,
-                                                                Some(*fid),
-                                                                nm,
-                                                            );
-                                                        }
-                                                    });
-                                            }
-                                        }
-                                    }
-                                });
-                                if wiz.merge_keys.is_empty() {
-                                    can_next = false;
-                                }
-                            }
-                            ui.add_space(4.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(&ex.merge_existing_label);
-                                for (pol, lbl) in [
-                                    (MergeExistingPolicy::OverwriteAll, &ex.merge_ex_overwrite_all),
-                                    (
-                                        MergeExistingPolicy::OverwriteNonEmpty,
-                                        &ex.merge_ex_overwrite_non_empty,
-                                    ),
-                                    (MergeExistingPolicy::FillEmptyOnly, &ex.merge_ex_fill_empty),
-                                    (MergeExistingPolicy::DoNotChange, &ex.merge_ex_keep),
-                                ] {
-                                    if ui
-                                        .radio(wiz.merge_existing_policy == pol, lbl)
-                                        .clicked()
-                                    {
-                                        wiz.merge_existing_policy = pol;
-                                        wiz.merge_preview_cache = None;
-                                    }
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label(&ex.merge_new_label);
-                                if ui
-                                    .radio(
-                                        wiz.merge_new_policy == MergeNewPolicy::Create,
-                                        &ex.merge_new_create,
-                                    )
-                                    .clicked()
-                                {
-                                    wiz.merge_new_policy = MergeNewPolicy::Create;
-                                    wiz.merge_preview_cache = None;
-                                }
-                                if ui
-                                    .radio(
-                                        wiz.merge_new_policy == MergeNewPolicy::Ignore,
-                                        &ex.merge_new_ignore,
-                                    )
-                                    .clicked()
-                                {
-                                    wiz.merge_new_policy = MergeNewPolicy::Ignore;
-                                    wiz.merge_preview_cache = None;
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label(&ex.merge_missing_label);
-                                if ui
-                                    .radio(
-                                        wiz.merge_missing_policy == MergeMissingPolicy::Keep,
-                                        &ex.merge_miss_keep,
-                                    )
-                                    .clicked()
-                                {
-                                    wiz.merge_missing_policy = MergeMissingPolicy::Keep;
-                                    wiz.merge_preview_cache = None;
-                                }
-                                if ui
-                                    .radio(
-                                        wiz.merge_missing_policy == MergeMissingPolicy::Delete,
-                                        &ex.merge_miss_delete,
-                                    )
-                                    .clicked()
-                                {
-                                    wiz.merge_missing_policy = MergeMissingPolicy::Delete;
-                                    wiz.create_backup = true;
-                                    wiz.merge_delete_confirmed = false;
-                                    wiz.merge_preview_cache = None;
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label(&ex.error_policy_label);
-                                ui.radio_value(
-                                    &mut wiz.error_policy,
-                                    ImportErrorPolicy::AbortAll,
-                                    &ex.err_pol_abort,
-                                );
-                                ui.radio_value(
-                                    &mut wiz.error_policy,
-                                    ImportErrorPolicy::ImportValidOnly,
-                                    &ex.err_pol_valid,
-                                );
-                            });
-                            let force_bak = wiz.merge_missing_policy == MergeMissingPolicy::Delete;
-                            if force_bak {
-                                wiz.create_backup = true;
-                            }
-                            ui.add_enabled(
-                                !force_bak,
-                                egui::Checkbox::new(&mut wiz.create_backup, &ex.auto_backup_check),
-                            );
-                        }
-                    }
-
-                    if wiz.is_multi() {
-                        ui.label(
-                            egui::RichText::new(&ex.single_root_hint)
-                                .size(pal.fonts.small)
-                                .color(pal.text_muted),
-                        );
-                        ui.add_space(4.0);
-                        let src_names: Vec<String> = wiz
-                            .multi_specs
-                            .iter()
-                            .map(|s| s.block_name.clone())
-                            .collect();
-                        let doc_types = app.document.schema.preorder_types();
-                        let len = wiz.multi_specs.len();
-                        let mut new_root_idx: Option<usize> = None;
-                        egui::ScrollArea::vertical()
-                            .max_height(240.0)
-                            .show(ui, |ui| {
-                                for idx in 0..len {
-                                    ui.group(|ui| {
-                                        let disp = wiz.multi_specs[idx]
-                                            .source
-                                            .display_name
-                                            .clone();
-                                        ui.horizontal(|ui| {
-                                            ui.strong(&disp);
-                                            if wiz.mode == ExcelImportMode::NewFile {
-                                                ui.label(&ex.block_name_label);
-                                                ui.add(
-                                                    egui::TextEdit::singleline(
-                                                        &mut wiz.multi_specs[idx].block_name,
-                                                    )
-                                                    .desired_width(140.0),
-                                                );
-                                            } else {
-                                                let cur_tid = wiz.multi_specs[idx]
-                                                    .existing_target_type
-                                                    .unwrap_or(app.document.schema.root_type);
-                                                let lbl = app
-                                                    .document
-                                                    .schema
-                                                    .block_path(cur_tid)
-                                                    .join(" › ");
-                                                egui::ComboBox::from_id_salt((
-                                                    "xl_multi_dst",
-                                                    idx,
-                                                ))
-                                                .selected_text(lbl)
-                                                .show_ui(ui, |ui| {
-                                                    for (tid, _) in &doc_types {
-                                                        let path_lbl = app
-                                                            .document
-                                                            .schema
-                                                            .block_path(*tid)
-                                                            .join(" › ");
-                                                        let mut sel = cur_tid;
-                                                        if ui
-                                                            .selectable_value(
-                                                                &mut sel,
-                                                                *tid,
-                                                                path_lbl,
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            wiz.multi_specs[idx]
-                                                                .existing_target_type = Some(*tid);
-                                                            wiz.multi_specs[idx]
-                                                                .append_columns =
-                                                                build_append_mappings(
-                                                                    &app.document,
-                                                                    *tid,
-                                                                    &wiz.multi_specs[idx].columns,
-                                                                );
-                                                        }
-                                                    }
-                                                });
-                                            }
-                                            ui.label(&ex.role_label);
-                                            let is_root = matches!(
-                                                wiz.multi_specs[idx].role,
-                                                MultiSourceRole::Root
-                                            );
-                                            let role_lbl = if is_root {
-                                                fmt1(
-                                                    &ex.role_root,
-                                                    wiz.multi_specs[idx].block_name.as_str(),
-                                                )
-                                            } else {
-                                                ex.role_child_of.clone()
-                                            };
-                                            egui::ComboBox::from_id_salt(("xl_multi_role", idx))
-                                                .selected_text(role_lbl)
-                                                .show_ui(ui, |ui| {
-                                                    if ui
-                                                        .selectable_label(
-                                                            is_root,
-                                                            fmt1(
-                                                                &ex.role_root,
-                                                                wiz.multi_specs[idx]
-                                                                    .block_name
-                                                                    .as_str(),
-                                                            ),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        new_root_idx = Some(idx);
-                                                    }
-                                                    if ui
-                                                        .selectable_label(
-                                                            !is_root,
-                                                            &ex.role_child_of,
-                                                        )
-                                                        .clicked()
-                                                        && is_root
-                                                        && len > 1
-                                                    {
-                                                        let other = usize::from(idx == 0);
-                                                        wiz.multi_specs[idx].role =
-                                                            MultiSourceRole::ChildOfImported {
-                                                                parent_source_idx: other,
-                                                            };
-                                                    }
-                                                });
-                                        });
-
-                                        if let MultiSourceRole::ChildOfImported {
-                                            parent_source_idx,
-                                        } = wiz.multi_specs[idx].role
-                                        {
-                                            let p_idx = parent_source_idx.min(len - 1);
-                                            let link_col_names: Vec<(usize, String)> = wiz
-                                                .multi_specs[idx]
-                                                .columns
-                                                .iter()
-                                                .map(|c| (c.source_index, c.target_name.clone()))
-                                                .collect();
-                                            let pkey_col_names: Vec<(usize, String)> = wiz
-                                                .multi_specs[p_idx]
-                                                .columns
-                                                .iter()
-                                                .map(|c| (c.source_index, c.target_name.clone()))
-                                                .collect();
-                                            ui.horizontal_wrapped(|ui| {
-                                                ui.label(&ex.parent_source_label);
-                                                let mut next_parent = p_idx;
-                                                egui::ComboBox::from_id_salt((
-                                                    "xl_multi_par",
-                                                    idx,
-                                                ))
-                                                .selected_text(&src_names[p_idx])
-                                                .show_ui(ui, |ui| {
-                                                    for (pi, pnm) in
-                                                        src_names.iter().enumerate()
-                                                    {
-                                                        if pi != idx {
-                                                            ui.selectable_value(
-                                                                &mut next_parent,
-                                                                pi,
-                                                                pnm,
-                                                            );
-                                                        }
-                                                    }
-                                                });
-                                                if next_parent != p_idx {
-                                                    wiz.multi_specs[idx].role =
-                                                        MultiSourceRole::ChildOfImported {
-                                                            parent_source_idx: next_parent,
-                                                        };
-                                                }
-
-                                                ui.label(&ex.link_col_source);
-                                                let cur_l = wiz.multi_specs[idx]
-                                                    .link_source_col_idx
-                                                    .and_then(|si| {
-                                                        link_col_names
-                                                            .iter()
-                                                            .find(|(c, _)| *c == si)
-                                                            .map(|(_, n)| n.as_str())
-                                                    })
-                                                    .unwrap_or("-");
-                                                egui::ComboBox::from_id_salt((
-                                                    "xl_multi_lcol",
-                                                    idx,
-                                                ))
-                                                .selected_text(cur_l)
-                                                .show_ui(ui, |ui| {
-                                                    for (si, nm) in &link_col_names {
-                                                        ui.selectable_value(
-                                                            &mut wiz.multi_specs[idx]
-                                                                .link_source_col_idx,
-                                                            Some(*si),
-                                                            nm,
-                                                        );
-                                                    }
-                                                });
-
-                                                ui.label(&ex.link_col_parent);
-                                                let cur_pk = wiz.multi_specs[idx]
-                                                    .parent_key_col_idx
-                                                    .and_then(|si| {
-                                                        pkey_col_names
-                                                            .iter()
-                                                            .find(|(c, _)| *c == si)
-                                                            .map(|(_, n)| n.as_str())
-                                                    })
-                                                    .unwrap_or("-");
-                                                egui::ComboBox::from_id_salt((
-                                                    "xl_multi_pcol",
-                                                    idx,
-                                                ))
-                                                .selected_text(cur_pk)
-                                                .show_ui(ui, |ui| {
-                                                    for (si, nm) in &pkey_col_names {
-                                                        ui.selectable_value(
-                                                            &mut wiz.multi_specs[idx]
-                                                                .parent_key_col_idx,
-                                                            Some(*si),
-                                                            nm,
-                                                        );
-                                                    }
-                                                });
-                                            });
-                                            let val_sum = validate_multi_source_link(
-                                                &wiz.file_path,
-                                                &wiz.multi_specs[idx],
-                                                &wiz.multi_specs[p_idx],
-                                            );
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    egui::RichText::new(fmt2(
-                                                        &ex.link_match_stats,
-                                                        val_sum.matched_rows,
-                                                        val_sum.total_child_rows,
-                                                    ))
-                                                    .size(pal.fonts.small)
-                                                    .color(if val_sum.orphan_rows == 0 {
-                                                        pal.text_accent
-                                                    } else {
-                                                        pal.text_muted
-                                                    }),
-                                                );
-                                                ui.label(&ex.orphan_policy_label);
-                                                let o_lbl = match wiz.multi_specs[idx]
-                                                    .orphan_policy
-                                                {
-                                                    OrphanPolicy::CreateEmptyParent => {
-                                                        &ex.orphan_create
-                                                    }
-                                                    OrphanPolicy::Ignore => &ex.orphan_ignore,
-                                                    OrphanPolicy::Error => &ex.orphan_error,
-                                                };
-                                                egui::ComboBox::from_id_salt((
-                                                    "xl_multi_orph",
-                                                    idx,
-                                                ))
-                                                .selected_text(o_lbl)
-                                                .show_ui(ui, |ui| {
-                                                    ui.selectable_value(
-                                                        &mut wiz.multi_specs[idx].orphan_policy,
-                                                        OrphanPolicy::CreateEmptyParent,
-                                                        &ex.orphan_create,
-                                                    );
-                                                    ui.selectable_value(
-                                                        &mut wiz.multi_specs[idx].orphan_policy,
-                                                        OrphanPolicy::Ignore,
-                                                        &ex.orphan_ignore,
-                                                    );
-                                                    ui.selectable_value(
-                                                        &mut wiz.multi_specs[idx].orphan_policy,
-                                                        OrphanPolicy::Error,
-                                                        &ex.orphan_error,
-                                                    );
-                                                });
-                                            });
-                                        }
-                                    });
-                                }
-                            });
-                        if let Some(nr) = new_root_idx {
-                            for (i, sp) in wiz.multi_specs.iter_mut().enumerate() {
-                                if i == nr {
-                                    sp.role = MultiSourceRole::Root;
-                                } else if matches!(sp.role, MultiSourceRole::Root) {
-                                    sp.role = MultiSourceRole::ChildOfImported {
-                                        parent_source_idx: nr,
+                                        None
                                     };
-                                }
-                            }
-                        }
-                        if !wiz
-                            .multi_specs
-                            .iter()
-                            .any(|s| matches!(s.role, MultiSourceRole::Root))
-                        {
-                            can_next = false;
-                        }
-                    }
-
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        if secondary_button(ui, &ex.back, pal).clicked() {
-                            wiz.step = ExcelImportStep::Origin;
-                        }
-                        ui.add_enabled_ui(can_next, |ui| {
-                            if primary_green_button(ui, &ex.next, pal).clicked() {
-                                if !wiz.is_multi()
-                                    && wiz.mode == ExcelImportMode::AppendCurrent
-                                    && wiz.append_mappings.is_empty()
-                                {
-                                    if let Some(prev) = &wiz.preview {
-                                        wiz.append_mappings = build_append_mappings(
-                                            &app.document,
-                                            wiz.target_type,
-                                            &prev.columns,
-                                        );
-                                    }
-                                } else if !wiz.is_multi() && wiz.mode == ExcelImportMode::Merge {
-                                    if wiz.merge_cols.is_empty() {
-                                        if let Some(prev) = &wiz.preview {
-                                            wiz.merge_cols = build_merge_column_configs(
-                                                &app.document,
-                                                wiz.target_type,
-                                                &prev.columns,
-                                                None,
-                                            );
-                                        }
-                                    }
-                                    wiz.merge_preview_cache = None;
-                                } else if wiz.is_multi()
-                                    && wiz.mode == ExcelImportMode::AppendCurrent
-                                {
-                                    for sp in &mut wiz.multi_specs {
-                                        if sp.append_columns.is_empty() {
-                                            let tid = sp
-                                                .existing_target_type
-                                                .unwrap_or(app.document.schema.root_type);
-                                            sp.existing_target_type = Some(tid);
-                                            sp.append_columns = build_append_mappings(
-                                                &app.document,
-                                                tid,
-                                                &sp.columns,
-                                            );
-                                        }
-                                    }
-                                }
-                                wiz.step = ExcelImportStep::Columns;
-                            }
-                        });
-                        if secondary_button(ui, &ex.cancel, pal).clicked() {
-                            keep_open = false;
-                        }
-                    });
-                }
-                ExcelImportStep::Columns => {
-                    if wiz.is_multi() && !wiz.multi_specs.is_empty() {
-                        ui.horizontal_wrapped(|ui| {
-                            for (mi, sp) in wiz.multi_specs.iter().enumerate() {
-                                if ui
-                                    .selectable_label(
-                                        wiz.active_multi_col_tab == mi,
-                                        &sp.block_name,
-                                    )
-                                    .clicked()
-                                {
-                                    wiz.active_multi_col_tab = mi;
-                                }
-                            }
-                        });
-                        ui.separator();
-                    }
-                    match (wiz.is_multi(), wiz.mode) {
-                        (_, ExcelImportMode::Merge) => {
-                            let target_fields: Vec<(FieldId, String)> = app
-                                .document
-                                .schema
-                                .type_def(wiz.target_type)
-                                .map(|td| {
-                                    td.scalar_fields()
-                                        .map(|f| (f.id, f.name.clone()))
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            egui::ScrollArea::vertical()
-                                .max_height(280.0)
-                                .show(ui, |ui| {
-                                    egui::Grid::new("xl_merge_cols_grid")
-                                        .num_columns(5)
-                                        .striped(true)
-                                        .spacing([10.0, 6.0])
-                                        .show(ui, |ui| {
-                                            ui.strong(&ex.import_check);
-                                            ui.strong(&ex.allow_update_col);
-                                            ui.strong(&ex.source_col);
-                                            ui.strong(&ex.action_col);
-                                            ui.strong(&ex.col_type);
-                                            ui.end_row();
-                                            for (ci, col) in wiz.merge_cols.iter_mut().enumerate() {
-                                                let is_key = wiz
-                                                    .merge_keys
-                                                    .iter()
-                                                    .any(|k| k.source_index == col.source_index);
-                                                ui.add_enabled(
-                                                    !is_key,
-                                                    egui::Checkbox::new(&mut col.include, ""),
-                                                );
-                                                ui.add_enabled(
-                                                    col.include,
-                                                    egui::Checkbox::new(&mut col.allow_update, ""),
-                                                );
-                                                ui.label(if is_key {
-                                                    format!("{} [🔑]", col.source_name)
-                                                } else {
-                                                    col.source_name.clone()
-                                                });
-                                                ui.add_enabled_ui(col.include, |ui| {
-                                                    let act_lbl = match col.action {
-                                                        AppendColumnAction::MapToExisting(fid) => {
-                                                            target_fields
-                                                                .iter()
-                                                                .find(|(id, _)| *id == fid)
-                                                                .map(|(_, n)| n.clone())
-                                                                .unwrap_or_else(|| {
-                                                                    ex.action_create_new.clone()
-                                                                })
-                                                        }
-                                                        AppendColumnAction::CreateNewColumn => {
-                                                            ex.action_create_new.clone()
-                                                        }
-                                                        AppendColumnAction::Ignore => {
-                                                            ex.action_ignore.clone()
-                                                        }
-                                                    };
-                                                    egui::ComboBox::from_id_salt(("xl_mg_act", ci))
-                                                        .selected_text(act_lbl)
-                                                        .show_ui(ui, |ui| {
-                                                            for (fid, nm) in &target_fields {
-                                                                ui.selectable_value(
-                                                                    &mut col.action,
-                                                                    AppendColumnAction::MapToExisting(
-                                                                        *fid,
-                                                                    ),
-                                                                    nm,
-                                                                );
-                                                            }
-                                                            ui.selectable_value(
-                                                                &mut col.action,
-                                                                AppendColumnAction::CreateNewColumn,
-                                                                &ex.action_create_new,
-                                                            );
-                                                            ui.selectable_value(
-                                                                &mut col.action,
-                                                                AppendColumnAction::Ignore,
-                                                                &ex.action_ignore,
-                                                            );
-                                                        });
-                                                });
-                                                if let AppendColumnAction::MapToExisting(fid) =
-                                                    col.action
-                                                {
-                                                    let (is_c, _) = inspect_target_field_formula_kind(
-                                                        &app.document,
-                                                        fid,
-                                                    );
-                                                    if is_c && col.include {
-                                                        let pol_lbl = match col.formula_policy {
-                                                            FormulaImportPolicy::KeepFormula => {
-                                                                &ex.formula_keep
-                                                            }
-                                                            FormulaImportPolicy::ReplaceWithValue => {
-                                                                &ex.formula_replace
-                                                            }
-                                                        };
-                                                        egui::ComboBox::from_id_salt(("xl_mg_f", ci))
-                                                            .selected_text(pol_lbl)
-                                                            .show_ui(ui, |ui| {
-                                                                ui.selectable_value(
-                                                                    &mut col.formula_policy,
-                                                                    FormulaImportPolicy::KeepFormula,
-                                                                    &ex.formula_keep,
-                                                                );
-                                                                ui.selectable_value(
-                                                                    &mut col.formula_policy,
-                                                                    FormulaImportPolicy::ReplaceWithValue,
-                                                                    &ex.formula_replace,
-                                                                );
-                                                            });
-                                                    } else {
-                                                        ui.label("-");
-                                                    }
-                                                } else {
-                                                    ui.label("-");
-                                                }
-                                                ui.end_row();
-                                            }
-                                        });
-                                });
-                        }
-                        (true, ExcelImportMode::NewFile) => {
-                            let tab = wiz.active_multi_col_tab.min(wiz.multi_specs.len().saturating_sub(1));
-                            if let Some(sp) = wiz.multi_specs.get_mut(tab) {
-                                let link_idx = if matches!(sp.role, MultiSourceRole::ChildOfImported { .. }) && !sp.keep_unmatched_link_as_data {
-                                    sp.link_source_col_idx
+                                    sp.columns
+                                        .iter()
+                                        .filter(|c| c.include && link_idx != Some(c.source_index))
+                                        .count()
                                 } else {
-                                    None
-                                };
-                                egui::ScrollArea::vertical()
-                                    .max_height(280.0)
-                                    .show(ui, |ui| {
-                                        egui::Grid::new(("xl_multi_cols_grid", tab))
-                                            .num_columns(4)
-                                            .striped(true)
-                                            .spacing([12.0, 6.0])
-                                            .show(ui, |ui| {
-                                                ui.strong(&ex.import_check);
-                                                ui.strong(&ex.source_col);
-                                                ui.strong(&ex.target_col);
-                                                ui.strong(&ex.col_type);
-                                                ui.end_row();
-                                                for (ci, col) in sp.columns.iter_mut().enumerate() {
-                                                    let is_link = link_idx == Some(col.source_index);
-                                                    ui.add_enabled(!is_link, egui::Checkbox::new(&mut col.include, ""));
-                                                    ui.label(if col.source_name.trim().is_empty() {
-                                                        format!("({})", col.source_index + 1)
-                                                    } else if is_link {
-                                                        format!("{} [🔗]", col.source_name)
-                                                    } else {
-                                                        col.source_name.clone()
-                                                    });
-                                                    ui.add_enabled_ui(!is_link && col.include, |ui| {
-                                                        ui.add(
-                                                            egui::TextEdit::singleline(&mut col.target_name)
-                                                                .desired_width(160.0),
-                                                        );
-                                                    });
-                                                    ui.add_enabled_ui(!is_link && col.include, |ui| {
-                                                        egui::ComboBox::from_id_salt(("xl_mcol_type", tab, ci))
-                                                            .selected_text(type_choice_label(col.choice, ex))
-                                                            .show_ui(ui, |ui| {
-                                                                for &choice in ExcelColumnTypeChoice::all() {
-                                                                    ui.selectable_value(
-                                                                        &mut col.choice,
-                                                                        choice,
-                                                                        type_choice_label(choice, ex),
-                                                                    );
-                                                                }
-                                                            });
-                                                    });
-                                                    ui.end_row();
-                                                }
-                                            });
-                                    });
-                            }
-                        }
-                        (true, ExcelImportMode::AppendCurrent) => {
-                            let tab = wiz.active_multi_col_tab.min(wiz.multi_specs.len().saturating_sub(1));
-                            if let Some(sp) = wiz.multi_specs.get_mut(tab) {
-                                let target_tid = sp
-                                    .existing_target_type
-                                    .unwrap_or(app.document.schema.root_type);
-                                let target_fields: Vec<(FieldId, String)> = app
-                                    .document
-                                    .schema
-                                    .type_def(target_tid)
-                                    .map(|td| {
-                                        td.scalar_fields()
-                                            .map(|f| (f.id, f.name.clone()))
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
-                                let link_idx = sp.link_source_col_idx;
-                                egui::ScrollArea::vertical()
-                                    .max_height(280.0)
-                                    .show(ui, |ui| {
-                                        egui::Grid::new(("xl_mapp_cols_grid", tab))
-                                            .num_columns(3)
-                                            .striped(true)
-                                            .spacing([10.0, 6.0])
-                                            .show(ui, |ui| {
-                                                ui.strong(&ex.import_check);
-                                                ui.strong(&ex.source_col);
-                                                ui.strong(&ex.action_col);
-                                                ui.end_row();
-                                                for (ci, col) in sp.append_columns.iter_mut().enumerate() {
-                                                    let is_link = link_idx == Some(col.source_index);
-                                                    ui.add_enabled(!is_link, egui::Checkbox::new(&mut col.include, ""));
-                                                    ui.label(if is_link {
-                                                        format!("{} [🔗]", col.source_name)
-                                                    } else {
-                                                        col.source_name.clone()
-                                                    });
-                                                    ui.add_enabled_ui(!is_link && col.include, |ui| {
-                                                        let lbl = match col.action {
-                                                            AppendColumnAction::MapToExisting(fid) => target_fields
-                                                                .iter()
-                                                                .find(|(id, _)| *id == fid)
-                                                                .map(|(_, n)| n.clone())
-                                                                .unwrap_or_else(|| ex.action_create_new.clone()),
-                                                            AppendColumnAction::CreateNewColumn => ex.action_create_new.clone(),
-                                                            AppendColumnAction::Ignore => ex.action_ignore.clone(),
-                                                        };
-                                                        egui::ComboBox::from_id_salt(("xl_mact", tab, ci))
-                                                            .selected_text(lbl)
-                                                            .show_ui(ui, |ui| {
-                                                                for (fid, nm) in &target_fields {
-                                                                    ui.selectable_value(
-                                                                        &mut col.action,
-                                                                        AppendColumnAction::MapToExisting(*fid),
-                                                                        nm,
-                                                                    );
-                                                                }
-                                                                ui.selectable_value(
-                                                                    &mut col.action,
-                                                                    AppendColumnAction::CreateNewColumn,
-                                                                    &ex.action_create_new,
-                                                                );
-                                                                ui.selectable_value(
-                                                                    &mut col.action,
-                                                                    AppendColumnAction::Ignore,
-                                                                    &ex.action_ignore,
-                                                                );
-                                                            });
-                                                    });
-                                                    ui.end_row();
-                                                }
-                                            });
-                                    });
-                            }
-                        }
-                        (false, ExcelImportMode::NewFile) => {
-                            if let Some(prev) = &mut wiz.preview {
-                                egui::ScrollArea::vertical()
-                                    .max_height(310.0)
-                                    .show(ui, |ui| {
-                                        egui::Grid::new("xl_cols_grid")
-                                            .num_columns(3)
-                                            .striped(true)
-                                            .spacing([12.0, 6.0])
-                                            .show(ui, |ui| {
-                                                ui.strong(&ex.source_col);
-                                                ui.strong(&ex.target_col);
-                                                ui.strong(&ex.col_type);
-                                                ui.end_row();
-
-                                                for (ci, col) in prev.columns.iter_mut().enumerate() {
-                                                    ui.label(if col.source_name.trim().is_empty() {
-                                                        format!("({})", col.source_index + 1)
-                                                    } else {
-                                                        col.source_name.clone()
-                                                    });
-                                                    ui.add(
-                                                        egui::TextEdit::singleline(
-                                                            &mut col.target_name,
-                                                        )
-                                                        .desired_width(180.0),
-                                                    );
-                                                    egui::ComboBox::from_id_salt(("xl_col_type", ci))
-                                                        .selected_text(type_choice_label(
-                                                            col.choice, ex,
-                                                        ))
-                                                        .show_ui(ui, |ui| {
-                                                            for &choice in
-                                                                ExcelColumnTypeChoice::all()
-                                                            {
-                                                                ui.selectable_value(
-                                                                    &mut col.choice,
-                                                                    choice,
-                                                                    type_choice_label(choice, ex),
-                                                                );
-                                                            }
-                                                        });
-                                                    ui.end_row();
-                                                }
-                                            });
-                                    });
-                            }
-                        }
-                        (false, ExcelImportMode::AppendCurrent) => {
-                            ui.horizontal(|ui| {
-                                if secondary_button(ui, &ex.select_all_cols, pal).clicked() {
-                                    for c in &mut wiz.append_mappings {
-                                        c.include = true;
-                                        if c.action == AppendColumnAction::Ignore {
-                                            c.action = AppendColumnAction::CreateNewColumn;
-                                        }
-                                    }
-                                }
-                                if secondary_button(ui, &ex.deselect_all_cols, pal).clicked() {
-                                    for c in &mut wiz.append_mappings {
-                                        c.include = false;
-                                    }
-                                }
-                            });
-                            let formula_col_count = wiz
-                                .append_mappings
-                                .iter()
-                                .filter(|c| {
-                                    c.include
-                                        && matches!(
-                                            c.action,
-                                            AppendColumnAction::MapToExisting(fid)
-                                                if inspect_target_field_formula_kind(&app.document, fid).0
-                                        )
-                                })
-                                .count();
-                            if formula_col_count > 0 {
-                                ui.checkbox(
-                                    &mut wiz.replace_all_formulas,
-                                    fmt1(&ex.replace_all_formulas, formula_col_count),
-                                );
-                            }
-                            let target_fields: Vec<(FieldId, String, bool, bool)> = app
-                                .document
-                                .schema
-                                .type_def(wiz.target_type)
-                                .map(|td| {
-                                    td.scalar_fields()
-                                        .map(|f| {
-                                            let (is_c, is_m) = inspect_target_field_formula_kind(
-                                                &app.document,
-                                                f.id,
-                                            );
-                                            (f.id, f.name.clone(), is_c, is_m)
+                                    sp.append_columns
+                                        .iter()
+                                        .filter(|c| {
+                                            c.include
+                                                && sp.link_source_col_idx != Some(c.source_index)
                                         })
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-
-                            egui::ScrollArea::vertical()
-                                .max_height(280.0)
-                                .show(ui, |ui| {
-                                    egui::Grid::new("xl_append_cols_grid")
-                                        .num_columns(4)
-                                        .striped(true)
-                                        .spacing([10.0, 6.0])
-                                        .show(ui, |ui| {
-                                            ui.strong(&ex.import_check);
-                                            ui.strong(&ex.source_col);
-                                            ui.strong(&ex.action_col);
-                                            ui.strong(&ex.col_type);
-                                            ui.end_row();
-
-                                            for (ci, col) in
-                                                wiz.append_mappings.iter_mut().enumerate()
-                                            {
-                                                ui.checkbox(&mut col.include, "");
-                                                ui.label(if col.source_name.trim().is_empty() {
-                                                    format!("({})", col.source_index + 1)
-                                                } else {
-                                                    col.source_name.clone()
-                                                });
-                                                ui.add_enabled_ui(col.include, |ui| {
-                                                    let cur_action_lbl = match col.action {
-                                                        AppendColumnAction::MapToExisting(fid) => {
-                                                            target_fields
-                                                                .iter()
-                                                                .find(|(id, _, _, _)| *id == fid)
-                                                                .map(|(_, nm, is_c, is_m)| {
-                                                                    if *is_c {
-                                                                        format!("{nm} [{}]", ex.formula_col_badge)
-                                                                    } else if *is_m {
-                                                                        format!("{nm} [{}]", ex.mixed_col_badge)
-                                                                    } else {
-                                                                        nm.clone()
-                                                                    }
-                                                                })
-                                                                .unwrap_or_else(|| {
-                                                                    ex.action_create_new.clone()
-                                                                })
-                                                        }
-                                                        AppendColumnAction::CreateNewColumn => {
-                                                            ex.action_create_new.clone()
-                                                        }
-                                                        AppendColumnAction::Ignore => {
-                                                            ex.action_ignore.clone()
-                                                        }
-                                                    };
-                                                    egui::ComboBox::from_id_salt(("xl_act", ci))
-                                                        .selected_text(cur_action_lbl)
-                                                        .show_ui(ui, |ui| {
-                                                            for (fid, nm, is_c, is_m) in
-                                                                &target_fields
-                                                            {
-                                                                let lbl = if *is_c {
-                                                                    format!("{nm} [{}]", ex.formula_col_badge)
-                                                                } else if *is_m {
-                                                                    format!("{nm} [{}]", ex.mixed_col_badge)
-                                                                } else {
-                                                                    nm.clone()
-                                                                };
-                                                                ui.selectable_value(
-                                                                    &mut col.action,
-                                                                    AppendColumnAction::MapToExisting(
-                                                                        *fid,
-                                                                    ),
-                                                                    lbl,
-                                                                );
-                                                            }
-                                                            ui.selectable_value(
-                                                                &mut col.action,
-                                                                AppendColumnAction::CreateNewColumn,
-                                                                &ex.action_create_new,
-                                                            );
-                                                            ui.selectable_value(
-                                                                &mut col.action,
-                                                                AppendColumnAction::Ignore,
-                                                                &ex.action_ignore,
-                                                            );
-                                                        });
-                                                });
-
-                                                if let AppendColumnAction::MapToExisting(fid) =
-                                                    col.action
-                                                {
-                                                    let (is_c, _) = inspect_target_field_formula_kind(
-                                                        &app.document,
-                                                        fid,
-                                                    );
-                                                    if is_c && col.include && !wiz.replace_all_formulas {
-                                                        let pol_lbl = match col.formula_policy {
-                                                            FormulaImportPolicy::KeepFormula => {
-                                                                &ex.formula_keep
-                                                            }
-                                                            FormulaImportPolicy::ReplaceWithValue => {
-                                                                &ex.formula_replace
-                                                            }
-                                                        };
-                                                        egui::ComboBox::from_id_salt(("xl_fpol", ci))
-                                                            .selected_text(pol_lbl)
-                                                            .show_ui(ui, |ui| {
-                                                                ui.selectable_value(
-                                                                    &mut col.formula_policy,
-                                                                    FormulaImportPolicy::KeepFormula,
-                                                                    &ex.formula_keep,
-                                                                );
-                                                                ui.selectable_value(
-                                                                    &mut col.formula_policy,
-                                                                    FormulaImportPolicy::ReplaceWithValue,
-                                                                    &ex.formula_replace,
-                                                                );
-                                                            });
-                                                    } else {
-                                                        ui.label("-");
-                                                    }
-                                                } else if col.include
-                                                    && col.action
-                                                        == AppendColumnAction::CreateNewColumn
-                                                {
-                                                    egui::ComboBox::from_id_salt(("xl_ntype", ci))
-                                                        .selected_text(type_choice_label(
-                                                            col.choice, ex,
-                                                        ))
-                                                        .show_ui(ui, |ui| {
-                                                            for &choice in
-                                                                ExcelColumnTypeChoice::all()
-                                                            {
-                                                                ui.selectable_value(
-                                                                    &mut col.choice,
-                                                                    choice,
-                                                                    type_choice_label(choice, ex),
-                                                                );
-                                                            }
-                                                        });
-                                                } else {
-                                                    ui.label("-");
-                                                }
-                                                ui.end_row();
-                                            }
-                                        });
-                                });
-                        }
-                    }
-
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        if secondary_button(ui, &ex.back, pal).clicked() {
-                            wiz.step = ExcelImportStep::Destination;
-                        }
-                        if primary_green_button(ui, &ex.next, pal).clicked() {
-                            wiz.step = ExcelImportStep::Preview;
-                        }
-                        if secondary_button(ui, &ex.cancel, pal).clicked() {
-                            keep_open = false;
-                        }
-                    });
-                }
-                ExcelImportStep::Preview => {
-                    if wiz.is_multi() && !wiz.multi_specs.is_empty() {
-                        let root_cnt = wiz
-                            .multi_specs
-                            .iter()
-                            .filter(|s| matches!(s.role, MultiSourceRole::Root))
-                            .count();
-                        let child_cnt = wiz.multi_specs.len().saturating_sub(root_cnt);
-                        ui.strong(fmt2(&ex.tree_preview_label, root_cnt, child_cnt));
-                        ui.add_space(4.0);
-                        egui::ScrollArea::vertical()
-                            .max_height(210.0)
-                            .show(ui, |ui| {
-                                draw_multi_tree_preview(ui, &wiz.multi_specs, pal);
-                            });
-                    } else if let Some(prev) = &wiz.preview {
-                        ui.label(fmt1(&ex.preview_rows_info, prev.total_data_rows));
-                        ui.add_space(4.0);
-                        egui::ScrollArea::both()
-                            .max_height(220.0)
-                            .show(ui, |ui| {
-                                egui::Grid::new("xl_sample_grid")
-                                    .num_columns(prev.columns.len().max(1))
-                                    .striped(true)
-                                    .show(ui, |ui| {
-                                        for col in &prev.columns {
-                                            ui.strong(&col.target_name);
-                                        }
-                                        ui.end_row();
-                                        for row in &prev.sample_rows {
-                                            for cell in row {
-                                                ui.label(cell);
-                                            }
-                                            ui.end_row();
-                                        }
-                                    });
-                            });
-                    }
-
-                    if !wiz.is_multi() && wiz.mode == ExcelImportMode::AppendCurrent {
-                        ui.add_space(6.0);
-                        let mapped_candidates: Vec<(usize, String, FieldId, ExcelColumnTypeChoice)> =
-                            wiz.append_mappings
-                                .iter()
-                                .enumerate()
-                                .filter_map(|(idx, c)| match c.action {
-                                    AppendColumnAction::MapToExisting(fid) if c.include => {
-                                        Some((idx, c.target_name.clone(), fid, c.choice))
-                                    }
-                                    _ => None,
-                                })
-                                .collect();
-                        if !mapped_candidates.is_empty() {
-                            let cur_dup_lbl = wiz
-                                .dup_check_col_idx
-                                .and_then(|i| mapped_candidates.iter().find(|(mi, _, _, _)| *mi == i))
-                                .map(|(_, nm, _, _)| nm.as_str())
-                                .unwrap_or(ex.dup_check_none.as_str());
-                            ui.horizontal(|ui| {
-                                ui.label(&ex.dup_check_label);
-                                egui::ComboBox::from_id_salt("xl_dup_check_col")
-                                    .selected_text(cur_dup_lbl)
-                                    .show_ui(ui, |ui| {
-                                        if ui
-                                            .selectable_value(
-                                                &mut wiz.dup_check_col_idx,
-                                                None,
-                                                &ex.dup_check_none,
-                                            )
-                                            .clicked()
-                                        {
-                                            wiz.dup_check_count = 0;
-                                        }
-                                        for (mi, nm, fid, ch) in &mapped_candidates {
-                                            if ui
-                                                .selectable_value(
-                                                    &mut wiz.dup_check_col_idx,
-                                                    Some(*mi),
-                                                    nm,
-                                                )
-                                                .clicked()
-                                            {
-                                                wiz.dup_check_count = count_append_key_duplicates(
-                                                    &AppendDuplicateCheck {
-                                                        doc: &app.document,
-                                                        path: &wiz.file_path,
-                                                        sheet_name: wiz.selected_sheet_name(),
-                                                        has_header: wiz.has_header,
-                                                        header_row_1based: wiz.parsed_header_row(),
-                                                        source_col_index: wiz.append_mappings[*mi]
-                                                            .source_index,
-                                                        target_type: wiz.target_type,
-                                                        target_field: *fid,
-                                                        choice: *ch,
-                                                    },
-                                                );
-                                            }
-                                        }
-                                    });
-                            });
-                            if wiz.dup_check_count > 0 {
-                                ui.horizontal(|ui| {
-                                    ui.colored_label(
-                                        pal.invalid_fg,
-                                        fmt2(&ex.dup_found_warn, wiz.dup_check_count, cur_dup_lbl),
-                                    );
-                                    if secondary_button(ui, &ex.switch_to_merge, pal).clicked() {
-                                        switch_append_to_merge(&mut wiz, &app.document);
-                                    }
-                                });
-                            }
-                        }
-                    } else if wiz.mode == ExcelImportMode::Merge {
-                        if wiz.merge_preview_cache.is_none() {
-                            wiz.merge_preview_cache = build_single_merge_outcome(
-                                &wiz,
-                                &app.document,
-                                &currency_sym,
-                                is_en,
-                            )
-                            .ok();
-                        }
-                        if let Some(m) = &wiz.merge_preview_cache {
-                            ui.add_space(6.0);
-                            let summary_txt = fmt3(
-                                &ex.merge_summary_fmt,
-                                m.inserted,
-                                m.updated,
-                                m.deleted,
-                            )
-                            .replace("{3}", &m.error_count.to_string());
-                            ui.strong(summary_txt);
-                            ui.checkbox(
-                                &mut wiz.highlight_merge_changes,
-                                &ex.highlight_changes_check,
-                            );
-                            if m.delete_half_count_warning {
-                                ui.colored_label(pal.invalid_fg, &ex.merge_delete_half_warn);
-                            }
-                            if wiz.merge_missing_policy == MergeMissingPolicy::Delete {
-                                if !m.delete_safeguard_ok {
-                                    ui.colored_label(
-                                        pal.invalid_fg,
-                                        "Exclusão bloqueada: chave vazia ou duplicada na planilha.",
-                                    );
+                                        .count()
+                                };
+                                if depth == 0 {
+                                    format!("{} ({cnt})", sp.block_name)
                                 } else {
-                                    let c_lbl = fmt2(
-                                        &ex.merge_delete_confirm,
-                                        m.deleted,
-                                        m.deleted_children,
-                                    );
-                                    ui.checkbox(&mut wiz.merge_delete_confirmed, c_lbl);
+                                    format!("↳ {} ({cnt})", sp.block_name)
                                 }
-                            }
-                            if !m.validation_errors.is_empty() {
-                                ui.horizontal(|ui| {
-                                    ui.colored_label(
-                                        pal.invalid_fg,
-                                        format!("{} erro(s) de validação", m.validation_errors.len()),
-                                    );
-                                    if secondary_button(ui, &ex.export_errors_csv, pal).clicked() {
-                                        if let Some(sp) = app
-                                            .new_file_dialog()
-                                            .set_file_name("erros-importacao.csv")
-                                            .add_filter("CSV", &["csv"])
-                                            .save_file()
-                                        {
-                                            let csv = validation_errors_to_csv(
-                                                &m.validation_errors,
-                                                if is_en { ',' } else { ';' },
-                                            );
-                                            let _ = std::fs::write(sp, csv);
-                                        }
-                                    }
-                                });
-                                egui::ScrollArea::vertical()
-                                    .max_height(80.0)
-                                    .show(ui, |ui| {
-                                        for ve in m.validation_errors.iter().take(25) {
-                                            ui.label(format!(
-                                                "L{}: {} = '{}' ({})",
-                                                ve.row_1based, ve.col_name, ve.raw_value, ve.reason
-                                            ));
-                                        }
-                                    });
-                            } else if !m.diffs.is_empty() {
-                                egui::ScrollArea::vertical()
-                                    .max_height(90.0)
-                                    .show(ui, |ui| {
-                                        for d in m.diffs.iter().take(25) {
-                                            ui.label(format!(
-                                                "L{} [{}] {}: '{}' → '{}'",
-                                                d.row_1based,
-                                                d.block_name,
-                                                d.col_name,
-                                                d.old_value,
-                                                d.new_value
-                                            ));
-                                        }
-                                    });
-                            }
-                        }
-                    } else if has_dirty && !wiz.dirty_confirmed {
-                        ui.add_space(6.0);
-                        ui.colored_label(pal.invalid_fg, &ex.unsaved_confirm);
-                        ui.checkbox(&mut wiz.dirty_confirmed, &ex.finish_import);
-                    }
-
-                    ui.separator();
-                    let can_start =
-                        wiz.mode == ExcelImportMode::AppendCurrent || !has_dirty || wiz.dirty_confirmed;
-                    ui.horizontal(|ui| {
-                        if secondary_button(ui, &ex.back, pal).clicked() {
-                            wiz.step = ExcelImportStep::Columns;
-                        }
-                        let block_merge_delete = wiz.mode == ExcelImportMode::Merge
-                            && wiz.merge_missing_policy == MergeMissingPolicy::Delete
-                            && !wiz.merge_delete_confirmed;
-                        let block_abort_errors = wiz.mode == ExcelImportMode::Merge
-                            && wiz.error_policy == ImportErrorPolicy::AbortAll
-                            && wiz
-                                .merge_preview_cache
-                                .as_ref()
-                                .is_some_and(|m| m.error_count > 0);
-                        ui.add_enabled_ui(
-                            can_start && !block_merge_delete && !block_abort_errors,
-                            |ui| {
-                                if primary_green_button(ui, &ex.finish_import, pal).clicked() {
-                                    match (wiz.is_multi(), wiz.mode) {
-                                        (_, ExcelImportMode::Merge) => {
-                                            let mandatory_bak = wiz.merge_missing_policy
-                                                == MergeMissingPolicy::Delete;
-                                            wiz.pending_backup_path = if wiz.create_backup
-                                                || mandatory_bak
-                                            {
-                                                app.create_auto_backup(mandatory_bak)
-                                            } else {
-                                                None
-                                            };
-                                            start_merge_worker(
-                                                &mut wiz,
-                                                &app.document,
-                                                &currency_sym,
-                                                is_en,
-                                                ctx.clone(),
-                                            );
-                                        }
-                                        (true, ExcelImportMode::NewFile) => {
-                                            start_multi_import_worker(
-                                                &mut wiz,
-                                                &currency_sym,
-                                                is_en,
-                                                ctx.clone(),
-                                            );
-                                        }
-                                        (true, ExcelImportMode::AppendCurrent) => {
-                                            wiz.pending_backup_path = if wiz.create_backup {
-                                                app.create_auto_backup(false)
-                                            } else {
-                                                None
-                                            };
-                                            start_multi_append_worker(
-                                                &mut wiz,
-                                                &app.document,
-                                                &currency_sym,
-                                                is_en,
-                                                ctx.clone(),
-                                            );
-                                        }
-                                        (false, ExcelImportMode::NewFile) => {
-                                            start_import_worker(
-                                                &mut wiz,
-                                                &currency_sym,
-                                                is_en,
-                                                ctx.clone(),
-                                            );
-                                        }
-                                        (false, ExcelImportMode::AppendCurrent) => {
-                                            wiz.pending_backup_path = if wiz.create_backup {
-                                                app.create_auto_backup(false)
-                                            } else {
-                                                None
-                                            };
-                                            start_append_worker(
-                                                &mut wiz,
-                                                &app.document,
-                                                &currency_sym,
-                                                is_en,
-                                                ctx.clone(),
-                                            );
-                                        }
-                                    }
-                                }
-                            },
-                        );
-                        if secondary_button(ui, &ex.cancel, pal).clicked() {
-                            keep_open = false;
+                            })
+                            .collect();
+                        let tab_refs: Vec<&str> = tab_labels.iter().map(String::as_str).collect();
+                        let mut active_pos = tree_order
+                            .iter()
+                            .position(|(si, _, _)| *si == wiz.active_multi_col_tab)
+                            .unwrap_or(0);
+                        egui::ScrollArea::horizontal()
+                            .id_salt("xl_cols_tabs_hscroll")
+                            .show(ui, |ui| {
+                                wiz_segmented_tabs(
+                                    ui,
+                                    "xl_cols_seg_tabs",
+                                    &tab_refs,
+                                    &mut active_pos,
+                                    &wt,
+                                    pal,
+                                );
+                            });
+                        if let Some(&(spec_idx, _, _)) = tree_order.get(active_pos) {
+                            wiz.active_multi_col_tab = spec_idx;
                         }
                     });
-                }
-                ExcelImportStep::Running => {
-                    let (done, total) = wiz.progress;
-                    let frac = (done as f32 / total.max(1) as f32).clamp(0.0, 1.0);
-                    ui.label(fmt2(&ex.processing, done, total));
-                    ui.add(egui::ProgressBar::new(frac).show_percentage());
-                    ui.add_space(8.0);
-                    if secondary_button(ui, &ex.cancel, pal).clicked() {
-                        wiz.cancel_flag.store(true, Ordering::Relaxed);
+            }
+
+            // 4. Área central rolável nas duas direções conforme necessário
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(wt.canvas_bg)
+                        .inner_margin(egui::Margin {
+                            left: 20,
+                            right: 20,
+                            top: 8,
+                            bottom: 12,
+                        }),
+                )
+                .show_inside(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 10.0;
+                    if let Some(err) = &wiz.error {
+                        draw_info_banner(ui, err, true, &wt, pal);
                     }
-                }
-                ExcelImportStep::Done => {
-                    if let Some((rows, cols)) = wiz.summary_new {
-                        ui.label(
-                            egui::RichText::new(fmt2(&ex.imp_summary, rows, cols))
-                                .color(pal.text_accent)
-                                .strong(),
-                        );
-                    }
-                    if let Some((rows, new_cols)) = wiz.summary_append {
-                        ui.label(
-                            egui::RichText::new(fmt2(&ex.append_summary, rows, new_cols))
-                                .color(pal.text_accent)
-                                .strong(),
-                        );
-                    }
-                    if let Some(m) = &wiz.summary_merge {
-                        let summary_txt = fmt3(
-                            &ex.merge_summary_fmt,
-                            m.inserted,
-                            m.updated,
-                            m.deleted,
-                        )
-                        .replace("{3}", &m.error_count.to_string());
-                        ui.label(egui::RichText::new(summary_txt).color(pal.text_accent).strong());
-                        ui.horizontal(|ui| {
-                            if !m.diffs.is_empty()
-                                && secondary_button(ui, &ex.export_diffs_csv, pal).clicked()
-                            {
-                                if let Some(sp) = app
-                                    .new_file_dialog()
-                                    .set_file_name("diferencas-mesclagem.csv")
-                                    .add_filter("CSV", &["csv"])
-                                    .save_file()
-                                {
-                                    let csv = merge_diffs_to_csv(
-                                        &m.diffs,
-                                        if is_en { ',' } else { ';' },
+                    let scroll_id = if wiz.step == ExcelImportStep::Destination && is_multi_tree {
+                        egui::Id::new("xl_multi_dest_tree_scroll")
+                    } else {
+                        egui::Id::new(("xl_step_scroll", active_step_idx))
+                    };
+                    egui::ScrollArea::both()
+                        .id_salt(scroll_id)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 10.0;
+                            match wiz.step {
+                                ExcelImportStep::Origin => {
+                                    draw_origin_step_body(
+                                        ui,
+                                        &mut wiz,
+                                        app,
+                                        ex,
+                                        &fallback_col,
+                                        &wt,
+                                        pal,
                                     );
-                                    let _ = std::fs::write(sp, csv);
                                 }
-                            }
-                            if !m.validation_errors.is_empty()
-                                && secondary_button(ui, &ex.export_errors_csv, pal).clicked()
-                            {
-                                if let Some(sp) = app
-                                    .new_file_dialog()
-                                    .set_file_name("erros-importacao.csv")
-                                    .add_filter("CSV", &["csv"])
-                                    .save_file()
-                                {
-                                    let csv = validation_errors_to_csv(
-                                        &m.validation_errors,
-                                        if is_en { ',' } else { ';' },
+                                ExcelImportStep::Destination => {
+                                    draw_destination_step_body(
+                                        ui,
+                                        &mut wiz,
+                                        &app.document,
+                                        ex,
+                                        &wt,
+                                        pal,
                                     );
-                                    let _ = std::fs::write(sp, csv);
                                 }
-                            }
-                            if app.history.can_undo()
-                                && secondary_button(ui, &ex.undo_import_btn, pal).clicked()
-                            {
-                                app.undo();
+                                ExcelImportStep::Columns => {
+                                    draw_columns_step_body(
+                                        ui,
+                                        &mut wiz,
+                                        &app.document,
+                                        ex,
+                                        &wt,
+                                        pal,
+                                    );
+                                }
+                                ExcelImportStep::Preview => {
+                                    draw_preview_step_body(
+                                        ui, &mut wiz, app, ex, is_en, has_dirty, &wt, pal,
+                                    );
+                                }
+                                ExcelImportStep::Running => {
+                                    draw_running_step_body(ui, &wiz, ex, &wt, pal);
+                                }
+                                ExcelImportStep::Done => {
+                                    draw_done_step_body(ui, &mut wiz, app, ex, is_en, &wt, pal);
+                                }
                             }
                         });
-                    } else if wiz.summary_append.is_some()
-                        && app.history.can_undo()
-                        && secondary_button(ui, &ex.undo_import_btn, pal).clicked()
-                    {
-                        app.undo();
+                });
+        });
+
+    if footer_cancel {
+        if wiz.step == ExcelImportStep::Running {
+            wiz.cancel_flag.store(true, Ordering::Relaxed);
+        } else {
+            wiz.worker_rx = None;
+            wiz.origin_loading = false;
+            keep_open = false;
+        }
+    } else if footer_back {
+        match wiz.step {
+            ExcelImportStep::Destination => wiz.step = ExcelImportStep::Origin,
+            ExcelImportStep::Columns => wiz.step = ExcelImportStep::Destination,
+            ExcelImportStep::Preview => wiz.step = ExcelImportStep::Columns,
+            _ => {}
+        }
+    } else if footer_primary {
+        match wiz.step {
+            ExcelImportStep::Origin => {
+                start_origin_load_worker(&mut wiz, &app.document, &fallback_col, ctx.clone());
+            }
+            ExcelImportStep::Destination => {
+                if !wiz.is_multi()
+                    && wiz.mode == ExcelImportMode::AppendCurrent
+                    && wiz.append_mappings.is_empty()
+                {
+                    if let Some(prev) = &wiz.preview {
+                        wiz.append_mappings =
+                            build_append_mappings(&app.document, wiz.target_type, &prev.columns);
                     }
-                    for w in &wiz.warnings {
-                        ui.colored_label(pal.text_muted, w);
-                    }
-                    ui.separator();
-                    // Salvar / exportar perfil de importação (`I77`, `I104`, `I105`)
-                    if wiz.profile_name_buf.is_empty() {
-                        wiz.profile_name_buf = app
-                            .document
-                            .schema
-                            .type_def(wiz.target_type)
-                            .map(|t| format!("Perfil {}", t.name))
-                            .unwrap_or_else(|| "Perfil Excel".to_string());
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label(&ex.profile_section);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut wiz.profile_name_buf).desired_width(160.0),
-                        );
-                        if secondary_button(ui, &ex.profile_save_btn, pal).clicked()
-                            && !wiz.profile_name_buf.trim().is_empty()
-                        {
-                            let cfg = snapshot_wizard_profile(&wiz, &app.document);
-                            let tname = app
-                                .document
-                                .schema
-                                .type_def(wiz.target_type)
-                                .map(|t| t.name.clone())
-                                .unwrap_or_default();
-                            app.save_import_profile(&wiz.profile_name_buf, &tname, &cfg);
+                } else if wiz.mode == ExcelImportMode::Merge {
+                    if wiz.merge_cols.is_empty() {
+                        if let Some(prev) = &wiz.preview {
+                            wiz.merge_cols = build_merge_column_configs(
+                                &app.document,
+                                wiz.target_type,
+                                &prev.columns,
+                                None,
+                            );
                         }
-                        if secondary_button(ui, &ex.profile_export_json, pal).clicked() {
-                            let cfg = snapshot_wizard_profile(&wiz, &app.document);
-                            if let Ok(raw) = export_profile_json(&cfg) {
-                                if let Some(jp) = app
-                                    .new_file_dialog()
-                                    .set_file_name("perfil-importacao.json")
-                                    .add_filter("JSON", &["json"])
-                                    .save_file()
-                                {
-                                    let _ = std::fs::write(jp, raw);
-                                }
-                            }
+                    }
+                    wiz.merge_preview_cache = None;
+                } else if wiz.is_multi() && wiz.mode == ExcelImportMode::AppendCurrent {
+                    for sp in &mut wiz.multi_specs {
+                        if sp.append_columns.is_empty() {
+                            let tid = sp
+                                .existing_target_type
+                                .unwrap_or(app.document.schema.root_type);
+                            sp.existing_target_type = Some(tid);
+                            sp.append_columns =
+                                build_append_mappings(&app.document, tid, &sp.columns);
                         }
-                    });
-                    ui.separator();
-                    if primary_green_button(ui, &ex.close, pal).clicked() {
-                        keep_open = false;
                     }
                 }
+                wiz.step = ExcelImportStep::Columns;
             }
-        });
+            ExcelImportStep::Columns => {
+                wiz.step = ExcelImportStep::Preview;
+            }
+            ExcelImportStep::Preview => match (wiz.is_multi(), wiz.mode) {
+                (_, ExcelImportMode::Merge) => {
+                    let mandatory_bak = wiz.merge_missing_policy == MergeMissingPolicy::Delete;
+                    wiz.pending_backup_path = if wiz.create_backup || mandatory_bak {
+                        app.create_auto_backup(mandatory_bak)
+                    } else {
+                        None
+                    };
+                    start_merge_worker(&mut wiz, &app.document, &currency_sym, is_en, ctx.clone());
+                }
+                (true, ExcelImportMode::NewFile) => {
+                    start_multi_import_worker(&mut wiz, &currency_sym, is_en, ctx.clone());
+                }
+                (true, ExcelImportMode::AppendCurrent) => {
+                    wiz.pending_backup_path = if wiz.create_backup {
+                        app.create_auto_backup(false)
+                    } else {
+                        None
+                    };
+                    start_multi_append_worker(
+                        &mut wiz,
+                        &app.document,
+                        &currency_sym,
+                        is_en,
+                        ctx.clone(),
+                    );
+                }
+                (false, ExcelImportMode::NewFile) => {
+                    start_import_worker(&mut wiz, &currency_sym, is_en, ctx.clone());
+                }
+                (false, ExcelImportMode::AppendCurrent) => {
+                    wiz.pending_backup_path = if wiz.create_backup {
+                        app.create_auto_backup(false)
+                    } else {
+                        None
+                    };
+                    start_append_worker(&mut wiz, &app.document, &currency_sym, is_en, ctx.clone());
+                }
+            },
+            ExcelImportStep::Done => {
+                keep_open = false;
+            }
+            ExcelImportStep::Running => {}
+        }
+    }
 
     if keep_open {
         app.excel_import = Some(wiz);
+    }
+}
+
+fn compute_import_footer_state<'a>(
+    wiz: &ExcelImportWizardState,
+    doc: &Document,
+    ex: &'a ExcelStrings,
+    has_dirty: bool,
+) -> (Option<&'a str>, Option<&'a str>, Option<&'a str>, bool) {
+    match wiz.step {
+        ExcelImportStep::Origin => {
+            let any_selected = wiz.source_checked.iter().any(|&c| c);
+            (
+                None,
+                Some(ex.cancel.as_str()),
+                Some(ex.next.as_str()),
+                any_selected && !wiz.origin_loading,
+            )
+        }
+        ExcelImportStep::Destination => {
+            let is_multi_tree = wiz.is_multi() && wiz.mode != ExcelImportMode::Merge;
+            let can_next = if is_multi_tree {
+                wiz.multi_specs
+                    .iter()
+                    .any(|s| matches!(s.role, MultiSourceRole::Root))
+            } else {
+                match wiz.mode {
+                    ExcelImportMode::NewFile => true,
+                    ExcelImportMode::AppendCurrent => {
+                        if let Some((parent_tid, _)) = doc.schema.parent_of_type(wiz.target_type) {
+                            resolve_parent_for_child_block(
+                                doc,
+                                wiz.selected_grid_record,
+                                parent_tid,
+                            )
+                            .is_some()
+                        } else {
+                            true
+                        }
+                    }
+                    ExcelImportMode::Merge => !wiz.merge_keys.is_empty(),
+                }
+            };
+            (
+                Some(ex.back.as_str()),
+                Some(ex.cancel.as_str()),
+                Some(ex.next.as_str()),
+                can_next,
+            )
+        }
+        ExcelImportStep::Columns => (
+            Some(ex.back.as_str()),
+            Some(ex.cancel.as_str()),
+            Some(ex.next.as_str()),
+            true,
+        ),
+        ExcelImportStep::Preview => {
+            let can_start =
+                wiz.mode == ExcelImportMode::AppendCurrent || !has_dirty || wiz.dirty_confirmed;
+            let block_merge_delete = wiz.mode == ExcelImportMode::Merge
+                && wiz.merge_missing_policy == MergeMissingPolicy::Delete
+                && !wiz.merge_delete_confirmed;
+            let block_abort_errors = wiz.mode == ExcelImportMode::Merge
+                && wiz.error_policy == ImportErrorPolicy::AbortAll
+                && wiz
+                    .merge_preview_cache
+                    .as_ref()
+                    .is_some_and(|m| m.error_count > 0);
+            (
+                Some(ex.back.as_str()),
+                Some(ex.cancel.as_str()),
+                Some(ex.finish_import.as_str()),
+                can_start && !block_merge_delete && !block_abort_errors,
+            )
+        }
+        ExcelImportStep::Running => (None, Some(ex.cancel.as_str()), None, false),
+        ExcelImportStep::Done => (None, None, Some(ex.close.as_str()), true),
     }
 }
 
@@ -2416,7 +1145,9 @@ fn draw_export_wizard(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
                 }
             }
         }
-        ctx.request_repaint();
+        if finished_res.is_none() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
     }
     if let Some(res) = finished_res {
         wiz.worker_rx = None;
@@ -2448,254 +1179,635 @@ fn draw_export_wizard(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
         }
     }
 
+    let wt = WizardTheme::from_palette(pal);
+    let safe_screen = ctx.screen_rect().shrink2(egui::vec2(16.0, 16.0));
+    let max_win_w = safe_screen.width().max(360.0);
+    let max_win_h = (safe_screen.height() - 38.0).max(260.0);
+    let min_win_w = 480.0_f32.min(max_win_w);
+    let min_win_h = 340.0_f32.min(max_win_h);
+    let default_w = 680.0_f32.min(max_win_w);
+    let default_h = 560.0_f32.min(max_win_h);
+    let default_pos = egui::pos2(
+        (safe_screen.center().x - default_w * 0.5).max(safe_screen.left()),
+        (safe_screen.center().y - (default_h + 36.0) * 0.5).max(safe_screen.top()),
+    );
     let title = ex.exp_title.clone();
+    let win_frame = egui::Frame::window(&ctx.style())
+        .fill(wt.canvas_bg)
+        .stroke(egui::Stroke::new(1.0_f32, wt.border))
+        .corner_radius(egui::CornerRadius::same(10))
+        .inner_margin(egui::Margin::ZERO);
+
+    let (footer_cancel_label, footer_primary_label, footer_primary_enabled) = match wiz.step {
+        ExcelExportStep::Options => (
+            Some(ex.cancel.as_str()),
+            Some(ex.start_export.as_str()),
+            wiz.block_checks.values().any(|&v| v),
+        ),
+        ExcelExportStep::Running => (Some(ex.cancel.as_str()), None, false),
+        ExcelExportStep::Done => (None, Some(ex.close.as_str()), true),
+    };
+    let mut footer_back = false;
+    let mut footer_cancel = false;
+    let mut footer_primary = false;
+
     egui::Window::new(title)
-        .id(egui::Id::new("excel_export_wizard_win"))
+        .id(egui::Id::new("excel_export_wizard_v2"))
         .order(egui::Order::Foreground)
         .collapsible(false)
         .resizable(true)
-        .default_size([540.0, 440.0])
-        .min_width(420.0)
+        .constrain_to(safe_screen)
+        .default_pos(default_pos)
+        .default_size([default_w, default_h])
+        .min_width(min_win_w)
+        .min_height(min_win_h)
+        .max_size([max_win_w, max_win_h])
+        .frame(win_frame)
         .show(ctx, |ui| {
-            ui.label(
-                egui::RichText::new(wiz.dest_path.display().to_string())
-                    .size(pal.fonts.small)
-                    .color(pal.text_muted),
+            ui.set_max_size(egui::vec2(max_win_w, max_win_h));
+            ui.spacing_mut().item_spacing.y = 0.0;
+
+            let hdr_resp = egui::TopBottomPanel::top("xl_exp_header_panel")
+                .frame(
+                    egui::Frame::new()
+                        .fill(wt.surface_bg)
+                        .inner_margin(egui::Margin::symmetric(20, 12)),
+                )
+                .show_separator_line(false)
+                .show_inside(ui, |ui| {
+                    draw_file_badge(ui, &wiz.dest_path, &wt, pal);
+                });
+            let hdr_rect = hdr_resp.response.rect;
+            ui.painter().line_segment(
+                [hdr_rect.left_bottom(), hdr_rect.right_bottom()],
+                egui::Stroke::new(1.0_f32, wt.border),
             );
-            ui.separator();
 
-            if let Some(err) = &wiz.error {
-                ui.colored_label(pal.invalid_fg, err);
-                ui.add_space(4.0);
-            }
+            egui::TopBottomPanel::bottom("xl_exp_footer_panel")
+                .frame(egui::Frame::new().fill(wt.surface_bg).inner_margin(egui::Margin::ZERO))
+                .show_separator_line(false)
+                .show_inside(ui, |ui| {
+                    draw_wizard_footer(
+                        ui,
+                        None,
+                        footer_cancel_label,
+                        footer_primary_label,
+                        footer_primary_enabled,
+                        &wt,
+                        &mut footer_back,
+                        &mut footer_cancel,
+                        &mut footer_primary,
+                    );
+                });
 
-            match wiz.step {
-                ExcelExportStep::Options => {
-                    ui.strong(&ex.exp_options_title);
-                    ui.add_space(4.0);
-                    ui.checkbox(&mut wiz.opts.only_visible_records, &ex.only_visible_rows);
-                    ui.checkbox(&mut wiz.opts.only_visible_columns, &ex.only_visible_cols);
-                    ui.checkbox(&mut wiz.opts.exclude_calculated_fields, &ex.skip_calculated);
-                    ui.checkbox(&mut wiz.opts.export_uid_for_all_blocks, &ex.export_uid_all);
-                    ui.checkbox(&mut wiz.opts.low_memory, &ex.export_low_mem);
-                    ui.add_space(6.0);
-                    ui.strong(&ex.exp_what_label);
-                    let ordered = app.document.schema.preorder_types();
-                    egui::ScrollArea::vertical()
-                        .max_height(190.0)
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(wt.canvas_bg)
+                        .inner_margin(egui::Margin {
+                            left: 20,
+                            right: 20,
+                            top: 10,
+                            bottom: 12,
+                        }),
+                )
+                .show_inside(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 10.0;
+                    if let Some(err) = &wiz.error {
+                        draw_info_banner(ui, err, true, &wt, pal);
+                    }
+                    egui::ScrollArea::both()
+                        .id_salt("xl_exp_body_scroll")
+                        .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            for (tid, _) in &ordered {
-                                let depth = app.document.schema.type_depth(*tid);
-                                let indent = (depth.saturating_sub(1)) as f32 * 16.0;
-                                let block_name = app
-                                    .document
-                                    .schema
-                                    .type_def(*tid)
-                                    .map(|td| td.name.as_str())
-                                    .unwrap_or("Bloco");
-                                let b_checked = wiz.block_checks.entry(*tid).or_insert(true);
-                                ui.horizontal(|ui| {
-                                    ui.add_space(indent);
-                                    ui.checkbox(b_checked, block_name);
-                                });
-                                if *b_checked {
-                                    if let Some(td) = app.document.schema.type_def(*tid) {
-                                        let fchecks = wiz.field_checks.entry(*tid).or_default();
+                            ui.spacing_mut().item_spacing.y = 10.0;
+                            match wiz.step {
+                                ExcelExportStep::Options => {
+                                    let mut invalidate_preflight = false;
+                                    draw_wizard_card(ui, &wt, |ui| {
+                                        draw_section_label(
+                                            ui,
+                                            &ex.exp_options_title,
+                                            &wt,
+                                        );
+                                        ui.add_space(4.0);
                                         ui.horizontal_wrapped(|ui| {
-                                            ui.add_space(indent + 20.0);
-                                            for f in td.scalar_fields() {
-                                                let fc = fchecks.entry(f.id).or_insert(true);
-                                                ui.checkbox(fc, &f.name);
+                                            for (flag, lbl) in [
+                                                (
+                                                    &mut wiz.opts.only_visible_records,
+                                                    ex.only_visible_rows.as_str(),
+                                                ),
+                                                (
+                                                    &mut wiz.opts.only_visible_columns,
+                                                    ex.only_visible_cols.as_str(),
+                                                ),
+                                                (
+                                                    &mut wiz.opts.exclude_calculated_fields,
+                                                    ex.skip_calculated.as_str(),
+                                                ),
+                                                (
+                                                    &mut wiz.opts.export_uid_for_all_blocks,
+                                                    ex.export_uid_all.as_str(),
+                                                ),
+                                            ] {
+                                                if wiz_checkbox_pill(ui, flag, lbl, &wt, pal)
+                                                    .changed()
+                                                {
+                                                    invalidate_preflight = true;
+                                                }
+                                            }
+                                            wiz_checkbox_pill(
+                                                ui,
+                                                &mut wiz.opts.low_memory,
+                                                &ex.export_low_mem,
+                                                &wt,
+                                                pal,
+                                            );
+                                        });
+                                    });
+
+                                    draw_wizard_card(ui, &wt, |ui| {
+                                        draw_section_label(ui, &ex.exp_what_label, &wt);
+                                        ui.add_space(4.0);
+                                        let ordered = app.document.schema.preorder_types();
+                                        let mut nodes: Vec<RenderedTreeNode> =
+                                            Vec::with_capacity(ordered.len());
+                                        let mut tid_to_slot: HashMap<TypeId, usize> =
+                                            HashMap::new();
+                                        for (slot, (tid, _)) in ordered.iter().enumerate() {
+                                            tid_to_slot.insert(*tid, slot);
+                                        }
+                                        for (slot, (tid, _)) in ordered.iter().enumerate() {
+                                            let depth = app.document.schema.type_depth(*tid);
+                                            let indent = (depth.saturating_sub(1) as f32) * 28.0;
+                                            let parent_slot = app
+                                                .document
+                                                .schema
+                                                .parent_of_type(*tid)
+                                                .and_then(|(ptid, _)| tid_to_slot.get(&ptid).copied());
+                                            let block_name = app
+                                                .document
+                                                .schema
+                                                .type_def(*tid)
+                                                .map(|td| td.name.clone())
+                                                .unwrap_or_else(|| "Bloco".to_string());
+
+                                            let row_resp = ui.horizontal(|ui| {
+                                                if indent > 0.0 {
+                                                    ui.add_space(indent);
+                                                }
+                                                let card_w =
+                                                    (ui.available_width()).max(260.0);
+                                                let fr = egui::Frame::new()
+                                                    .fill(if depth <= 1 {
+                                                        wt.subtle_pill_bg
+                                                    } else {
+                                                        wt.surface_bg
+                                                    })
+                                                    .stroke(egui::Stroke::new(1.0_f32, wt.border))
+                                                    .corner_radius(egui::CornerRadius::same(8))
+                                                    .inner_margin(egui::Margin::symmetric(12, 8))
+                                                    .show(ui, |ui| {
+                                                        ui.with_layout(
+                                                            egui::Layout::top_down(
+                                                                egui::Align::Min,
+                                                            ),
+                                                            |ui| {
+                                                                ui.set_width(
+                                                                    (card_w - 24.0).max(200.0),
+                                                                );
+                                                                let b_checked = wiz
+                                                                    .block_checks
+                                                                    .entry(*tid)
+                                                                    .or_insert(true);
+                                                                let hdr = ui.horizontal(|ui| {
+                                                                    if ui
+                                                                        .checkbox(
+                                                                            b_checked,
+                                                                            egui::RichText::new(
+                                                                                &block_name,
+                                                                            )
+                                                                            .strong()
+                                                                            .color(wt.text_primary),
+                                                                        )
+                                                                        .changed()
+                                                                    {
+                                                                        invalidate_preflight = true;
+                                                                    }
+                                                                    if depth <= 1 {
+                                                                        draw_count_pill(
+                                                                            ui,
+                                                                            "Raiz",
+                                                                            true,
+                                                                            &wt,
+                                                                            pal,
+                                                                        );
+                                                                    }
+                                                                });
+                                                                if *b_checked {
+                                                                    if let Some(td) = app
+                                                                        .document
+                                                                        .schema
+                                                                        .type_def(*tid)
+                                                                    {
+                                                                        let fchecks = wiz
+                                                                            .field_checks
+                                                                            .entry(*tid)
+                                                                            .or_default();
+                                                                        ui.add_space(4.0);
+                                                                        ui.horizontal_wrapped(|ui| {
+                                                                            for f in
+                                                                                td.scalar_fields()
+                                                                            {
+                                                                                let fc = fchecks
+                                                                                    .entry(f.id)
+                                                                                    .or_insert(true);
+                                                                                if ui
+                                                                                    .checkbox(
+                                                                                        fc, &f.name,
+                                                                                    )
+                                                                                    .changed()
+                                                                                {
+                                                                                    invalidate_preflight = true;
+                                                                                }
+                                                                            }
+                                                                        });
+                                                                    }
+                                                                }
+                                                                hdr.response.rect.center().y
+                                                            },
+                                                        )
+                                                        .inner
+                                                    });
+                                                (fr.response.rect, fr.inner)
+                                            });
+                                            let (card_rect, header_y) = row_resp.inner;
+                                            nodes.push(RenderedTreeNode {
+                                                spec_idx: slot,
+                                                parent_spec_idx: parent_slot,
+                                                card_rect,
+                                                header_y,
+                                            });
+                                        }
+                                        paint_tree_connectors(
+                                            ui.painter(),
+                                            &nodes,
+                                            wt.tree_line,
+                                        );
+                                    });
+
+                                    if invalidate_preflight || wiz.cached_preflight.is_none() {
+                                        let synced = wiz.synced_options();
+                                        wiz.cached_preflight =
+                                            Some(preflight_excel_export(&app.document, &synced));
+                                        invalidate_preflight = false;
+                                    }
+                                    let preflight =
+                                        wiz.cached_preflight.clone().unwrap_or_default();
+                                    let has_preflight_items = preflight.omitted_override_cells > 0
+                                        || !preflight.orphaned_checked_blocks.is_empty()
+                                        || !preflight.limit_warnings.is_empty()
+                                        || !preflight.parent_keys.is_empty();
+                                    if has_preflight_items {
+                                        draw_wizard_card(ui, &wt, |ui| {
+                                            if preflight.omitted_override_cells > 0 {
+                                                draw_info_banner(
+                                                    ui,
+                                                    &fmt1(
+                                                        &ex.exp_warn_overrides,
+                                                        preflight.omitted_override_cells,
+                                                    ),
+                                                    true,
+                                                    &wt,
+                                                    pal,
+                                                );
+                                            }
+                                            if !preflight.orphaned_checked_blocks.is_empty() {
+                                                draw_info_banner(
+                                                    ui,
+                                                    &fmt1(
+                                                        &ex.exp_warn_orphans,
+                                                        preflight
+                                                            .orphaned_checked_blocks
+                                                            .join(", "),
+                                                    ),
+                                                    false,
+                                                    &wt,
+                                                    pal,
+                                                );
+                                            }
+                                            for lw in &preflight.limit_warnings {
+                                                draw_info_banner(ui, lw, true, &wt, pal);
+                                                wiz_checkbox_pill(
+                                                    ui,
+                                                    &mut wiz.opts.truncate_to_excel_limits,
+                                                    "Truncar aos limites do Excel",
+                                                    &wt,
+                                                    pal,
+                                                );
+                                            }
+                                            for dec in &preflight.parent_keys {
+                                                if dec.empty_key_count > 0 {
+                                                    draw_info_banner(
+                                                        ui,
+                                                        &fmt3(
+                                                            &ex.exp_warn_empty_keys,
+                                                            &dec.parent_block_name,
+                                                            dec.empty_key_count,
+                                                            &dec.key_col_name,
+                                                        ),
+                                                        true,
+                                                        &wt,
+                                                        pal,
+                                                    );
+                                                }
+                                                if dec.fallback_used.is_some() {
+                                                    ui.label(
+                                                        egui::RichText::new(fmt2(
+                                                            &ex.exp_parent_key_uid_fallback,
+                                                            &dec.parent_block_name,
+                                                            &dec.key_col_name,
+                                                        ))
+                                                        .size(pal.fonts.small)
+                                                        .color(wt.text_muted),
+                                                    );
+                                                } else if dec.candidates.len() > 1 {
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.label(
+                                                            egui::RichText::new(fmt2(
+                                                                &ex.exp_parent_key_note,
+                                                                &dec.key_col_name,
+                                                                &dec.parent_block_name,
+                                                            ))
+                                                            .size(pal.fonts.small)
+                                                            .color(wt.text_primary),
+                                                        );
+                                                        let cur = wiz
+                                                            .opts
+                                                            .explicit_parent_keys
+                                                            .get(&dec.parent_type_id)
+                                                            .copied()
+                                                            .unwrap_or(dec.key_field_id);
+                                                        let mut next_choice: Option<Option<FieldId>> =
+                                                            None;
+                                                        let mut next_fb: Option<ParentKeyFallback> =
+                                                            None;
+                                                        wiz_dropdown(
+                                                            ui,
+                                                            ("xl_exp_pkey", dec.parent_type_id.0),
+                                                            None,
+                                                            &dec.key_col_name,
+                                                            210.0,
+                                                            &wt,
+                                                            pal,
+                                                            |ui| {
+                                                                for (fid, nm) in &dec.candidates {
+                                                                    if ui
+                                                                        .selectable_label(
+                                                                            cur == Some(*fid),
+                                                                            nm,
+                                                                        )
+                                                                        .clicked()
+                                                                    {
+                                                                        next_choice =
+                                                                            Some(Some(*fid));
+                                                                        ui.memory_mut(|m| {
+                                                                            m.close_popup()
+                                                                        });
+                                                                    }
+                                                                }
+                                                                if ui
+                                                                    .selectable_label(
+                                                                        cur.is_none(),
+                                                                        "uid (UUID)",
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    next_choice = Some(None);
+                                                                    next_fb = Some(
+                                                                        ParentKeyFallback::Uid,
+                                                                    );
+                                                                    ui.memory_mut(|m| {
+                                                                        m.close_popup()
+                                                                    });
+                                                                }
+                                                                if ui
+                                                                    .selectable_label(
+                                                                        false,
+                                                                        "id (1, 2, 3...)",
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    next_choice = Some(None);
+                                                                    next_fb = Some(
+                                                                        ParentKeyFallback::SequentialId,
+                                                                    );
+                                                                    ui.memory_mut(|m| {
+                                                                        m.close_popup()
+                                                                    });
+                                                                }
+                                                            },
+                                                        );
+                                                        if let Some(ch) = next_choice {
+                                                            wiz.opts
+                                                                .explicit_parent_keys
+                                                                .insert(dec.parent_type_id, ch);
+                                                            if let Some(fb) = next_fb {
+                                                                wiz.opts.parent_key_fallback = fb;
+                                                            }
+                                                            invalidate_preflight = true;
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                            if invalidate_preflight {
+                                                wiz.cached_preflight = None;
+                                            }
+                                        });
+                                    }
+                                }
+                                ExcelExportStep::Running => {
+                                    let (done, total) = wiz.progress;
+                                    let frac =
+                                        (done as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+                                    let frame_resp =
+                                        egui::Frame::new()
+                                            .fill(wt.surface_bg)
+                                            .stroke(egui::Stroke::new(1.0_f32, wt.border))
+                                            .corner_radius(egui::CornerRadius::same(12))
+                                            .inner_margin(egui::Margin {
+                                                left: 22,
+                                                right: 18,
+                                                top: 16,
+                                                bottom: 16,
+                                            })
+                                            .show(ui, |ui| {
+                                                ui.with_layout(
+                                                    egui::Layout::top_down(egui::Align::Min),
+                                                    |ui| {
+                                                        ui.set_width(
+                                                            (ui.available_width()).max(240.0),
+                                                        );
+                                                        draw_progress_bar_styled(
+                                                            ui,
+                                                            frac,
+                                                            &fmt2(&ex.processing, done, total),
+                                                            &wt,
+                                                            pal,
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                    paint_root_left_stripe(
+                                        ui.painter(),
+                                        frame_resp.response.rect,
+                                        wt.accent,
+                                    );
+                                }
+                                ExcelExportStep::Done => {
+                                    if let Some(res) = &wiz.result {
+                                        let frame_resp = egui::Frame::new()
+                                            .fill(wt.surface_bg)
+                                            .stroke(egui::Stroke::new(1.0_f32, wt.border))
+                                            .corner_radius(egui::CornerRadius::same(12))
+                                            .inner_margin(egui::Margin {
+                                                left: 22,
+                                                right: 18,
+                                                top: 16,
+                                                bottom: 16,
+                                            })
+                                            .show(ui, |ui| {
+                                                ui.with_layout(
+                                                    egui::Layout::top_down(egui::Align::Min),
+                                                    |ui| {
+                                                        ui.set_width(
+                                                            (ui.available_width()).max(240.0),
+                                                        );
+                                                        ui.horizontal(|ui| {
+                                                            draw_count_pill(
+                                                                ui,
+                                                                "✓",
+                                                                true,
+                                                                &wt,
+                                                                pal,
+                                                            );
+                                                            ui.label(
+                                                                egui::RichText::new(fmt3(
+                                                                    &ex.exp_summary,
+                                                                    res.sheets_exported,
+                                                                    res.tables_exported,
+                                                                    res.rows_exported,
+                                                                ))
+                                                                .color(wt.accent)
+                                                                .strong(),
+                                                            );
+                                                        });
+                                                        if wiz_small_action_button(
+                                                            ui,
+                                                            &ex.open_folder,
+                                                            &wt,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            open_parent_folder(&wiz.dest_path);
+                                                        }
+                                                        for w in &res.warnings {
+                                                            draw_info_banner(
+                                                                ui, w, false, &wt, pal,
+                                                            );
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        paint_root_left_stripe(
+                                            ui.painter(),
+                                            frame_resp.response.rect,
+                                            wt.accent,
+                                        );
+
+                                        draw_wizard_card(ui, &wt, |ui| {
+                                            draw_section_label(ui, &ex.profile_section, &wt);
+                                            ui.horizontal_wrapped(|ui| {
+                                                wiz_inline_prefixed_text_edit(
+                                                    ui,
+                                                    "xl_exp_prof_name",
+                                                    &ex.card_name_prefix,
+                                                    &mut wiz.save_profile_name,
+                                                    240.0,
+                                                    &wt,
+                                                    pal,
+                                                );
+                                                if !wiz.save_profile_done
+                                                    && wiz_small_action_button(
+                                                        ui,
+                                                        &ex.save_reimport_profile,
+                                                        &wt,
+                                                    )
+                                                    .clicked()
+                                                    && !wiz.save_profile_name.trim().is_empty()
+                                                {
+                                                    let cfg = build_export_reimport_profile(
+                                                        &app.document,
+                                                        &res.exported_blocks,
+                                                        wiz.opts.exclude_calculated_fields,
+                                                    );
+                                                    app.save_import_profile(
+                                                        &wiz.save_profile_name,
+                                                        &app.document.title.clone(),
+                                                        &cfg,
+                                                    );
+                                                    wiz.save_profile_done = true;
+                                                }
+                                            });
+                                            if !res.export_log.is_empty() {
+                                                wiz_checkbox_pill(
+                                                    ui,
+                                                    &mut wiz.show_export_log,
+                                                    "Log",
+                                                    &wt,
+                                                    pal,
+                                                );
+                                                if wiz.show_export_log {
+                                                    egui::ScrollArea::vertical()
+                                                        .max_height(90.0)
+                                                        .show(ui, |ui| {
+                                                            for line in &res.export_log {
+                                                                ui.label(
+                                                                    egui::RichText::new(line)
+                                                                        .size(pal.fonts.small)
+                                                                        .color(wt.text_muted),
+                                                                );
+                                                            }
+                                                        });
+                                                }
                                             }
                                         });
                                     }
                                 }
                             }
                         });
-
-                    let synced = wiz.synced_options();
-                    let preflight = preflight_excel_export(&app.document, &synced);
-                    if preflight.omitted_override_cells > 0 {
-                        ui.colored_label(
-                            pal.invalid_fg,
-                            fmt1(&ex.exp_warn_overrides, preflight.omitted_override_cells),
-                        );
-                    }
-                    if !preflight.orphaned_checked_blocks.is_empty() {
-                        ui.colored_label(
-                            pal.text_muted,
-                            fmt1(
-                                &ex.exp_warn_orphans,
-                                preflight.orphaned_checked_blocks.join(", "),
-                            ),
-                        );
-                    }
-                    for lw in &preflight.limit_warnings {
-                        ui.colored_label(pal.invalid_fg, lw);
-                        ui.checkbox(
-                            &mut wiz.opts.truncate_to_excel_limits,
-                            "Truncar aos limites do Excel",
-                        );
-                    }
-                    for dec in &preflight.parent_keys {
-                        if dec.empty_key_count > 0 {
-                            ui.colored_label(
-                                pal.invalid_fg,
-                                fmt3(
-                                    &ex.exp_warn_empty_keys,
-                                    &dec.parent_block_name,
-                                    dec.empty_key_count,
-                                    &dec.key_col_name,
-                                ),
-                            );
-                        }
-                        if dec.fallback_used.is_some() {
-                            ui.label(
-                                egui::RichText::new(fmt2(
-                                    &ex.exp_parent_key_uid_fallback,
-                                    &dec.parent_block_name,
-                                    &dec.key_col_name,
-                                ))
-                                .size(pal.fonts.small)
-                                .color(pal.text_muted),
-                            );
-                        } else if dec.candidates.len() > 1 {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(fmt2(
-                                        &ex.exp_parent_key_note,
-                                        &dec.key_col_name,
-                                        &dec.parent_block_name,
-                                    ))
-                                    .size(pal.fonts.small),
-                                );
-                                let cur = wiz
-                                    .opts
-                                    .explicit_parent_keys
-                                    .get(&dec.parent_type_id)
-                                    .copied()
-                                    .unwrap_or(dec.key_field_id);
-                                egui::ComboBox::from_id_salt(("xl_exp_pkey", dec.parent_type_id.0))
-                                    .selected_text(&dec.key_col_name)
-                                    .show_ui(ui, |ui| {
-                                        for (fid, nm) in &dec.candidates {
-                                            if ui.selectable_label(cur == Some(*fid), nm).clicked()
-                                            {
-                                                wiz.opts
-                                                    .explicit_parent_keys
-                                                    .insert(dec.parent_type_id, Some(*fid));
-                                            }
-                                        }
-                                        if ui
-                                            .selectable_label(cur.is_none(), "uid (UUID)")
-                                            .clicked()
-                                        {
-                                            wiz.opts
-                                                .explicit_parent_keys
-                                                .insert(dec.parent_type_id, None);
-                                            wiz.opts.parent_key_fallback = ParentKeyFallback::Uid;
-                                        }
-                                        if ui.selectable_label(false, "id (1, 2, 3...)").clicked() {
-                                            wiz.opts
-                                                .explicit_parent_keys
-                                                .insert(dec.parent_type_id, None);
-                                            wiz.opts.parent_key_fallback =
-                                                ParentKeyFallback::SequentialId;
-                                        }
-                                    });
-                            });
-                        }
-                    }
-
-                    ui.separator();
-                    let any_block = wiz.block_checks.values().any(|&v| v);
-                    ui.horizontal(|ui| {
-                        ui.add_enabled_ui(any_block, |ui| {
-                            if primary_green_button(ui, &ex.start_export, pal).clicked() {
-                                wiz.opts = synced;
-                                start_export_worker(&mut wiz, app, ctx.clone());
-                            }
-                        });
-                        if secondary_button(ui, &ex.cancel, pal).clicked() {
-                            keep_open = false;
-                        }
-                    });
-                }
-                ExcelExportStep::Running => {
-                    let (done, total) = wiz.progress;
-                    let frac = (done as f32 / total.max(1) as f32).clamp(0.0, 1.0);
-                    ui.label(fmt2(&ex.processing, done, total));
-                    ui.add(egui::ProgressBar::new(frac).show_percentage());
-                    ui.add_space(8.0);
-                    if secondary_button(ui, &ex.cancel, pal).clicked() {
-                        wiz.cancel_flag.store(true, Ordering::Relaxed);
-                    }
-                }
-                ExcelExportStep::Done => {
-                    if let Some(res) = &wiz.result {
-                        ui.label(
-                            egui::RichText::new(fmt3(
-                                &ex.exp_summary,
-                                res.sheets_exported,
-                                res.tables_exported,
-                                res.rows_exported,
-                            ))
-                            .color(pal.text_accent)
-                            .strong(),
-                        );
-                        for w in &res.warnings {
-                            ui.colored_label(pal.text_muted, w);
-                        }
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut wiz.save_profile_name)
-                                    .desired_width(190.0),
-                            );
-                            if !wiz.save_profile_done
-                                && secondary_button(ui, &ex.save_reimport_profile, pal).clicked()
-                                && !wiz.save_profile_name.trim().is_empty()
-                            {
-                                let cfg = build_export_reimport_profile(
-                                    &app.document,
-                                    &res.exported_blocks,
-                                    wiz.opts.exclude_calculated_fields,
-                                );
-                                app.save_import_profile(
-                                    &wiz.save_profile_name,
-                                    &app.document.title.clone(),
-                                    &cfg,
-                                );
-                                wiz.save_profile_done = true;
-                            }
-                        });
-                        if !res.export_log.is_empty() {
-                            ui.checkbox(&mut wiz.show_export_log, "Log");
-                            if wiz.show_export_log {
-                                egui::ScrollArea::vertical()
-                                    .max_height(80.0)
-                                    .show(ui, |ui| {
-                                        for line in &res.export_log {
-                                            ui.label(
-                                                egui::RichText::new(line).size(pal.fonts.small),
-                                            );
-                                        }
-                                    });
-                            }
-                        }
-                    }
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        if secondary_button(ui, &ex.open_folder, pal).clicked() {
-                            open_parent_folder(&wiz.dest_path);
-                        }
-                        if primary_green_button(ui, &ex.close, pal).clicked() {
-                            keep_open = false;
-                        }
-                    });
-                }
-            }
+                });
         });
+
+    if footer_cancel {
+        if wiz.step == ExcelExportStep::Running {
+            wiz.cancel_flag.store(true, Ordering::Relaxed);
+        } else {
+            wiz.worker_rx = None;
+            keep_open = false;
+        }
+    } else if footer_primary {
+        match wiz.step {
+            ExcelExportStep::Options => {
+                wiz.opts = wiz.synced_options();
+                start_export_worker(&mut wiz, app, ctx.clone());
+            }
+            ExcelExportStep::Done => {
+                keep_open = false;
+            }
+            ExcelExportStep::Running => {}
+        }
+    }
 
     if keep_open {
         app.excel_export = Some(wiz);
@@ -2723,149 +1835,4047 @@ fn resolve_parent_for_child_block(
     None
 }
 
-fn draw_step_strip(ui: &mut egui::Ui, steps: &[(&str, bool)], pal: &Palette) {
-    ui.horizontal_wrapped(|ui| {
-        for (idx, &(label, active)) in steps.iter().enumerate() {
-            if idx > 0 {
-                ui.label(egui::RichText::new("›").color(pal.text_muted));
+#[derive(Copy, Clone, Debug)]
+struct WizardTheme {
+    canvas_bg: egui::Color32,
+    surface_bg: egui::Color32,
+    border: egui::Color32,
+    input_border: egui::Color32,
+    subtle_pill_bg: egui::Color32,
+    mono_fg: egui::Color32,
+    seg_track_bg: egui::Color32,
+    accent: egui::Color32,
+    accent_halo: egui::Color32,
+    root_pill_bg: egui::Color32,
+    root_pill_fg: egui::Color32,
+    ok_pill_bg: egui::Color32,
+    ok_icon: egui::Color32,
+    ok_fg: egui::Color32,
+    warn_pill_bg: egui::Color32,
+    warn_icon: egui::Color32,
+    warn_fg: egui::Color32,
+    warn_bar: egui::Color32,
+    info_bg: egui::Color32,
+    info_border: egui::Color32,
+    info_icon: egui::Color32,
+    info_fg: egui::Color32,
+    tree_line: egui::Color32,
+    bar_track: egui::Color32,
+    step_line_pending: egui::Color32,
+    step_circle_border: egui::Color32,
+    text_primary: egui::Color32,
+    text_muted: egui::Color32,
+    text_prefix: egui::Color32,
+}
+
+impl WizardTheme {
+    fn from_palette(pal: &Palette) -> Self {
+        if pal.dark_mode {
+            Self {
+                canvas_bg: egui::Color32::from_rgb(24, 27, 26),
+                surface_bg: egui::Color32::from_rgb(34, 38, 37),
+                border: egui::Color32::from_rgb(58, 66, 62),
+                input_border: egui::Color32::from_rgb(72, 82, 77),
+                subtle_pill_bg: egui::Color32::from_rgb(44, 51, 48),
+                mono_fg: egui::Color32::from_rgb(186, 214, 198),
+                seg_track_bg: egui::Color32::from_rgb(42, 48, 45),
+                accent: egui::Color32::from_rgb(46, 160, 96),
+                accent_halo: egui::Color32::from_rgb(32, 68, 49),
+                root_pill_bg: egui::Color32::from_rgb(31, 66, 47),
+                root_pill_fg: egui::Color32::from_rgb(138, 224, 174),
+                ok_pill_bg: egui::Color32::from_rgb(29, 64, 46),
+                ok_icon: egui::Color32::from_rgb(46, 168, 106),
+                ok_fg: egui::Color32::from_rgb(138, 224, 174),
+                warn_pill_bg: egui::Color32::from_rgb(66, 51, 24),
+                warn_icon: egui::Color32::from_rgb(228, 162, 46),
+                warn_fg: egui::Color32::from_rgb(248, 206, 118),
+                warn_bar: egui::Color32::from_rgb(228, 162, 46),
+                info_bg: egui::Color32::from_rgb(28, 44, 62),
+                info_border: egui::Color32::from_rgb(56, 88, 122),
+                info_icon: egui::Color32::from_rgb(84, 158, 224),
+                info_fg: egui::Color32::from_rgb(178, 214, 246),
+                tree_line: egui::Color32::from_rgb(78, 96, 86),
+                bar_track: egui::Color32::from_rgb(48, 55, 52),
+                step_line_pending: egui::Color32::from_rgb(64, 72, 68),
+                step_circle_border: egui::Color32::from_rgb(84, 94, 89),
+                text_primary: pal.text_primary,
+                text_muted: pal.text_muted,
+                text_prefix: egui::Color32::from_rgb(136, 148, 141),
             }
-            let rt = egui::RichText::new(label).size(pal.fonts.small);
-            let rt = if active {
-                rt.strong().color(pal.text_accent)
+        } else {
+            Self {
+                canvas_bg: egui::Color32::from_rgb(243, 246, 244),
+                surface_bg: egui::Color32::WHITE,
+                border: egui::Color32::from_rgb(221, 228, 224),
+                input_border: egui::Color32::from_rgb(201, 212, 206),
+                subtle_pill_bg: egui::Color32::from_rgb(233, 239, 236),
+                mono_fg: egui::Color32::from_rgb(47, 67, 57),
+                seg_track_bg: egui::Color32::from_rgb(227, 234, 230),
+                accent: egui::Color32::from_rgb(27, 106, 72),
+                accent_halo: egui::Color32::from_rgb(214, 236, 223),
+                root_pill_bg: egui::Color32::from_rgb(217, 238, 225),
+                root_pill_fg: egui::Color32::from_rgb(23, 87, 59),
+                ok_pill_bg: egui::Color32::from_rgb(225, 244, 233),
+                ok_icon: egui::Color32::from_rgb(30, 138, 90),
+                ok_fg: egui::Color32::from_rgb(23, 101, 63),
+                warn_pill_bg: egui::Color32::from_rgb(253, 240, 211),
+                warn_icon: egui::Color32::from_rgb(217, 146, 26),
+                warn_fg: egui::Color32::from_rgb(138, 90, 0),
+                warn_bar: egui::Color32::from_rgb(224, 160, 43),
+                info_bg: egui::Color32::from_rgb(234, 243, 251),
+                info_border: egui::Color32::from_rgb(188, 214, 236),
+                info_icon: egui::Color32::from_rgb(47, 120, 183),
+                info_fg: egui::Color32::from_rgb(36, 75, 107),
+                tree_line: egui::Color32::from_rgb(179, 196, 187),
+                bar_track: egui::Color32::from_rgb(230, 236, 233),
+                step_line_pending: egui::Color32::from_rgb(211, 221, 216),
+                step_circle_border: egui::Color32::from_rgb(195, 207, 201),
+                text_primary: egui::Color32::from_rgb(31, 42, 36),
+                text_muted: egui::Color32::from_rgb(107, 122, 114),
+                text_prefix: egui::Color32::from_rgb(123, 138, 130),
+            }
+        }
+    }
+}
+
+fn draw_full_width_hline(ui: &mut egui::Ui, color: egui::Color32) {
+    let w = ui.available_width().max(1.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 1.0), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(rect, egui::CornerRadius::ZERO, color);
+}
+
+fn draw_wizard_card(ui: &mut egui::Ui, wt: &WizardTheme, add_contents: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(wt.surface_bg)
+        .stroke(egui::Stroke::new(1.0_f32, wt.border))
+        .corner_radius(egui::CornerRadius::same(12))
+        .inner_margin(egui::Margin::same(16))
+        .show(ui, |ui| {
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_width(ui.available_width().max(200.0));
+                ui.spacing_mut().item_spacing.y = 8.0;
+                add_contents(ui);
+            });
+        });
+}
+
+fn draw_section_label(ui: &mut egui::Ui, text: &str, wt: &WizardTheme) {
+    ui.label(
+        egui::RichText::new(text.trim_end_matches(':').to_uppercase())
+            .size(10.5)
+            .color(wt.text_muted)
+            .strong(),
+    );
+}
+
+fn draw_count_pill(
+    ui: &mut egui::Ui,
+    text: &str,
+    is_accent: bool,
+    wt: &WizardTheme,
+    pal: &Palette,
+) {
+    let (bg, fg) = if is_accent {
+        (wt.root_pill_bg, wt.root_pill_fg)
+    } else {
+        (wt.subtle_pill_bg, wt.text_muted)
+    };
+    egui::Frame::new()
+        .fill(bg)
+        .corner_radius(egui::CornerRadius::same(12))
+        .inner_margin(egui::Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(text)
+                    .size(pal.fonts.small)
+                    .color(fg)
+                    .strong(),
+            );
+        });
+}
+
+fn wiz_small_action_button(ui: &mut egui::Ui, label: &str, wt: &WizardTheme) -> egui::Response {
+    let btn = egui::Button::new(egui::RichText::new(label).color(wt.text_primary))
+        .fill(wt.surface_bg)
+        .stroke(egui::Stroke::new(1.0_f32, wt.input_border))
+        .corner_radius(egui::CornerRadius::same(7))
+        .min_size(egui::vec2(72.0, 28.0));
+    let resp = ui.add(btn);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+fn wiz_segmented_tabs(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    items: &[&str],
+    active: &mut usize,
+    wt: &WizardTheme,
+    pal: &Palette,
+) {
+    if items.is_empty() {
+        return;
+    }
+    let galleys: Vec<Arc<egui::Galley>> = items
+        .iter()
+        .map(|lbl| {
+            ui.fonts(|f| {
+                f.layout_no_wrap(
+                    (*lbl).to_string(),
+                    egui::FontId::proportional(pal.fonts.body),
+                    wt.text_muted,
+                )
+            })
+        })
+        .collect();
+    let seg_widths: Vec<f32> = galleys
+        .iter()
+        .map(|g| (g.size().x + 40.0).max(96.0))
+        .collect();
+    let pad = 4.0_f32;
+    let total_needed: f32 = seg_widths.iter().sum::<f32>() + pad * 2.0;
+    let avail = ui.available_width().max(220.0);
+    let track_w = total_needed.max(avail.min(total_needed));
+    let (track_rect, _) = ui.allocate_exact_size(egui::vec2(track_w, 36.0), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(track_rect, egui::CornerRadius::same(9), wt.seg_track_bg);
+
+    let base_id = ui.make_persistent_id(id_salt);
+    let mut cur_x = track_rect.left() + pad;
+    for (idx, (lbl, seg_w)) in items.iter().zip(seg_widths.iter()).enumerate() {
+        let seg_rect = egui::Rect::from_min_size(
+            egui::pos2(cur_x, track_rect.top() + pad),
+            egui::vec2(*seg_w, track_rect.height() - pad * 2.0),
+        );
+        let resp = ui.interact(seg_rect, base_id.with(idx), egui::Sense::click());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            *active = idx;
+        }
+        if *active == idx {
+            ui.painter().rect(
+                seg_rect,
+                egui::CornerRadius::same(7),
+                wt.surface_bg,
+                egui::Stroke::new(1.0_f32, wt.border),
+                egui::StrokeKind::Inside,
+            );
+            let dot_x = seg_rect.left() + 14.0;
+            ui.painter()
+                .circle_filled(egui::pos2(dot_x, seg_rect.center().y), 4.0, wt.accent);
+            let tx = dot_x + 10.0;
+            let clip = egui::Rect::from_min_max(
+                egui::pos2(tx, seg_rect.top()),
+                egui::pos2(seg_rect.right() - 8.0, seg_rect.bottom()),
+            );
+            ui.painter().with_clip_rect(clip).text(
+                egui::pos2(tx, seg_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                *lbl,
+                egui::FontId::proportional(pal.fonts.body),
+                wt.accent,
+            );
+        } else {
+            if resp.hovered() {
+                ui.painter().rect_filled(
+                    seg_rect,
+                    egui::CornerRadius::same(7),
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+                );
+            }
+            ui.painter()
+                .with_clip_rect(seg_rect.shrink2(egui::vec2(6.0, 0.0)))
+                .text(
+                    seg_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    *lbl,
+                    egui::FontId::proportional(pal.fonts.body),
+                    wt.text_muted,
+                );
+        }
+        cur_x += *seg_w;
+    }
+}
+
+fn wiz_checkbox_pill(
+    ui: &mut egui::Ui,
+    checked: &mut bool,
+    label: &str,
+    wt: &WizardTheme,
+    pal: &Palette,
+) -> egui::Response {
+    let (bg, border, fg) = if *checked {
+        (wt.root_pill_bg, wt.accent, wt.root_pill_fg)
+    } else {
+        (wt.surface_bg, wt.input_border, wt.text_primary)
+    };
+    let fr = egui::Frame::new()
+        .fill(bg)
+        .stroke(egui::Stroke::new(1.0_f32, border))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(10, 5))
+        .show(ui, |ui| {
+            ui.checkbox(
+                checked,
+                egui::RichText::new(label).size(pal.fonts.body).color(fg),
+            )
+        });
+    fr.inner
+}
+
+fn wiz_styled_text_input(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    value: &mut String,
+    width: f32,
+    wt: &WizardTheme,
+) -> egui::Response {
+    let id = ui.make_persistent_id(id_salt);
+    let is_focused = ui.memory(|m| m.has_focus(id));
+    let border = if is_focused {
+        wt.accent
+    } else {
+        wt.input_border
+    };
+    egui::Frame::new()
+        .fill(wt.surface_bg)
+        .stroke(egui::Stroke::new(1.0_f32, border))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(10, 5))
+        .show(ui, |ui| {
+            ui.set_height(20.0);
+            ui.add(
+                egui::TextEdit::singleline(value)
+                    .id(id)
+                    .frame(false)
+                    .desired_width((width - 20.0).max(60.0)),
+            )
+        })
+        .inner
+}
+
+fn draw_progress_bar_styled(
+    ui: &mut egui::Ui,
+    frac: f32,
+    label_left: &str,
+    wt: &WizardTheme,
+    pal: &Palette,
+) {
+    let pct = (frac.clamp(0.0, 1.0) * 100.0).round() as usize;
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(label_left)
+                .color(wt.text_primary)
+                .strong(),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            draw_count_pill(ui, &format!("{pct}%"), true, wt, pal);
+        });
+    });
+    ui.add_space(6.0);
+    let track_w = ui.available_width().max(160.0);
+    let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(track_w, 8.0), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(bar_rect, egui::CornerRadius::same(4), wt.bar_track);
+    if frac > 0.0 {
+        let fill_w = (track_w * frac.clamp(0.0, 1.0)).max(8.0);
+        let fill_rect = egui::Rect::from_min_size(bar_rect.min, egui::vec2(fill_w, 8.0));
+        ui.painter()
+            .rect_filled(fill_rect, egui::CornerRadius::same(4), wt.ok_icon);
+    }
+}
+
+fn draw_file_badge(ui: &mut egui::Ui, path: &Path, wt: &WizardTheme, pal: &Palette) {
+    let full_path = path.display().to_string();
+    let w = ui.available_width().max(160.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 32.0), egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, egui::CornerRadius::same(8), wt.subtle_pill_bg);
+
+    // Ícone vetorial de documento
+    let ix = rect.left() + 14.0;
+    let iy = rect.center().y - 8.0;
+    let stroke = egui::Stroke::new(1.6_f32, wt.accent);
+    p.line_segment([egui::pos2(ix, iy), egui::pos2(ix + 7.0, iy)], stroke);
+    p.line_segment(
+        [egui::pos2(ix + 7.0, iy), egui::pos2(ix + 11.0, iy + 4.0)],
+        stroke,
+    );
+    p.line_segment(
+        [
+            egui::pos2(ix + 11.0, iy + 4.0),
+            egui::pos2(ix + 11.0, iy + 15.0),
+        ],
+        stroke,
+    );
+    p.line_segment(
+        [egui::pos2(ix + 11.0, iy + 15.0), egui::pos2(ix, iy + 15.0)],
+        stroke,
+    );
+    p.line_segment([egui::pos2(ix, iy + 15.0), egui::pos2(ix, iy)], stroke);
+
+    let text_left = rect.left() + 36.0;
+    let max_text_w = (rect.right() - text_left - 12.0).max(40.0);
+    let clip = egui::Rect::from_min_max(
+        egui::pos2(text_left, rect.top()),
+        egui::pos2(text_left + max_text_w, rect.bottom()),
+    );
+    p.with_clip_rect(clip).text(
+        egui::pos2(text_left, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        &full_path,
+        egui::FontId::proportional(pal.fonts.body),
+        wt.text_primary,
+    );
+    resp.on_hover_text(full_path);
+}
+
+fn draw_step_strip(
+    ui: &mut egui::Ui,
+    steps: &[&str],
+    active_idx: usize,
+    wt: &WizardTheme,
+    pal: &Palette,
+) {
+    let clean_labels: Vec<&str> = steps
+        .iter()
+        .map(|s| s.split_once(". ").map_or(*s, |(_, rest)| rest))
+        .collect();
+    let label_galleys: Vec<Arc<egui::Galley>> = clean_labels
+        .iter()
+        .enumerate()
+        .map(|(i, lbl)| {
+            let color = if i == active_idx {
+                wt.accent
             } else {
-                rt.color(pal.text_muted)
+                wt.text_muted
             };
-            ui.label(rt);
+            ui.fonts(|f| {
+                f.layout_no_wrap(
+                    (*lbl).to_string(),
+                    egui::FontId::proportional(pal.fonts.body),
+                    color,
+                )
+            })
+        })
+        .collect();
+
+    let n = clean_labels.len();
+    let circle_d = 26.0;
+    let gap_circle_label = 8.0;
+    let total_items_w: f32 = label_galleys
+        .iter()
+        .map(|g| circle_d + gap_circle_label + g.size().x)
+        .sum();
+    let avail_w = ui.available_width().max(260.0);
+    let connectors = n.saturating_sub(1).max(1) as f32;
+    let raw_gap = (avail_w - total_items_w) / connectors;
+    let (line_pad, line_w) = if raw_gap >= 28.0 {
+        (10.0_f32, (raw_gap - 20.0).max(8.0))
+    } else {
+        let pad = (raw_gap * 0.25).max(2.0);
+        (pad, (raw_gap - pad * 2.0).max(0.0))
+    };
+
+    let (row_rect, _) = ui.allocate_exact_size(egui::vec2(avail_w, 28.0), egui::Sense::hover());
+    let p = ui.painter().with_clip_rect(row_rect);
+    let cy = row_rect.center().y;
+    let mut x = row_rect.left();
+
+    for (i, gal) in label_galleys.iter().enumerate() {
+        let cx = x + 13.0;
+        if i < active_idx {
+            p.circle_filled(egui::pos2(cx, cy), 11.0, wt.accent);
+            let check = [
+                egui::pos2(cx - 4.5, cy),
+                egui::pos2(cx - 1.0, cy + 3.5),
+                egui::pos2(cx + 5.0, cy - 3.5),
+            ];
+            p.line_segment(
+                [check[0], check[1]],
+                egui::Stroke::new(2.0_f32, egui::Color32::WHITE),
+            );
+            p.line_segment(
+                [check[1], check[2]],
+                egui::Stroke::new(2.0_f32, egui::Color32::WHITE),
+            );
+        } else if i == active_idx {
+            p.circle_filled(egui::pos2(cx, cy), 13.0, wt.accent_halo);
+            p.circle_filled(egui::pos2(cx, cy), 11.0, wt.accent);
+            p.text(
+                egui::pos2(cx, cy),
+                egui::Align2::CENTER_CENTER,
+                (i + 1).to_string(),
+                egui::FontId::proportional(pal.fonts.small),
+                egui::Color32::WHITE,
+            );
+        } else {
+            p.circle_filled(egui::pos2(cx, cy), 10.5, wt.surface_bg);
+            p.circle_stroke(
+                egui::pos2(cx, cy),
+                10.5,
+                egui::Stroke::new(1.5_f32, wt.step_circle_border),
+            );
+            p.text(
+                egui::pos2(cx, cy),
+                egui::Align2::CENTER_CENTER,
+                (i + 1).to_string(),
+                egui::FontId::proportional(pal.fonts.small),
+                wt.text_muted,
+            );
+        }
+
+        let lbl_x = x + circle_d + gap_circle_label;
+        let lbl_y = cy - gal.size().y * 0.5;
+        let lbl_color = if i == active_idx {
+            wt.accent
+        } else {
+            wt.text_muted
+        };
+        p.galley(egui::pos2(lbl_x, lbl_y), Arc::clone(gal), lbl_color);
+        if i == active_idx {
+            p.galley(egui::pos2(lbl_x + 0.35, lbl_y), Arc::clone(gal), lbl_color);
+        }
+        x = lbl_x + gal.size().x;
+
+        if i + 1 < n {
+            let line_x0 = (x + line_pad).min(row_rect.right());
+            let line_x1 = (line_x0 + line_w).min(row_rect.right());
+            if line_x1 > line_x0 + 2.0 {
+                let lcol = if i < active_idx {
+                    wt.accent
+                } else {
+                    wt.step_line_pending
+                };
+                p.line_segment(
+                    [egui::pos2(line_x0, cy), egui::pos2(line_x1, cy)],
+                    egui::Stroke::new(2.0_f32, lcol),
+                );
+            }
+            x = line_x1 + line_pad;
+        }
+    }
+}
+
+fn draw_mode_segmented_control(
+    ui: &mut egui::Ui,
+    mode: &mut ExcelImportMode,
+    ex: &ExcelStrings,
+    wt: &WizardTheme,
+    pal: &Palette,
+) {
+    let options = [
+        (ExcelImportMode::NewFile, ex.mode_new_file.as_str()),
+        (ExcelImportMode::AppendCurrent, ex.mode_append.as_str()),
+        (ExcelImportMode::Merge, ex.mode_merge.as_str()),
+    ];
+    let galleys: Vec<Arc<egui::Galley>> = options
+        .iter()
+        .map(|(_, lbl)| {
+            ui.fonts(|f| {
+                f.layout_no_wrap(
+                    (*lbl).to_string(),
+                    egui::FontId::proportional(pal.fonts.body),
+                    wt.text_muted,
+                )
+            })
+        })
+        .collect();
+    let seg_widths: Vec<f32> = galleys
+        .iter()
+        .map(|g| (g.size().x + 48.0).max(140.0))
+        .collect();
+    let pad = 4.0_f32;
+    let total_needed: f32 = seg_widths.iter().sum::<f32>() + pad * 2.0;
+    let avail = ui.available_width().max(320.0);
+    let track_w = total_needed.min(avail);
+    let scale = if total_needed > avail {
+        (avail - pad * 2.0) / (total_needed - pad * 2.0)
+    } else {
+        1.0
+    };
+
+    let (track_rect, _) = ui.allocate_exact_size(egui::vec2(track_w, 40.0), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(track_rect, egui::CornerRadius::same(10), wt.seg_track_bg);
+
+    let mut cur_x = track_rect.left() + pad;
+    for (idx, ((opt_mode, lbl), raw_w)) in options.iter().zip(seg_widths.iter()).enumerate() {
+        let w = *raw_w * scale;
+        let seg_rect = egui::Rect::from_min_size(
+            egui::pos2(cur_x, track_rect.top() + pad),
+            egui::vec2(w, track_rect.height() - pad * 2.0),
+        );
+        let id = ui.make_persistent_id(("xl_mode_seg", idx));
+        let resp = ui.interact(seg_rect, id, egui::Sense::click());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            *mode = *opt_mode;
+        }
+        let active = *mode == *opt_mode;
+        if active {
+            ui.painter().rect(
+                seg_rect,
+                egui::CornerRadius::same(8),
+                wt.surface_bg,
+                egui::Stroke::new(1.0_f32, wt.border),
+                egui::StrokeKind::Inside,
+            );
+            let dot_x = seg_rect.left() + 18.0;
+            ui.painter()
+                .circle_filled(egui::pos2(dot_x, seg_rect.center().y), 4.5, wt.accent);
+            let tx = dot_x + 12.0;
+            let clip = egui::Rect::from_min_max(
+                egui::pos2(tx, seg_rect.top()),
+                egui::pos2(seg_rect.right() - 8.0, seg_rect.bottom()),
+            );
+            ui.painter().with_clip_rect(clip).text(
+                egui::pos2(tx, seg_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                *lbl,
+                egui::FontId::proportional(pal.fonts.body),
+                wt.accent,
+            );
+        } else {
+            if resp.hovered() {
+                ui.painter().rect_filled(
+                    seg_rect,
+                    egui::CornerRadius::same(8),
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+                );
+            }
+            ui.painter()
+                .with_clip_rect(seg_rect.shrink2(egui::vec2(8.0, 0.0)))
+                .text(
+                    seg_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    *lbl,
+                    egui::FontId::proportional(pal.fonts.body),
+                    wt.text_muted,
+                );
+        }
+        cur_x += w;
+    }
+}
+
+fn draw_info_banner(
+    ui: &mut egui::Ui,
+    text: &str,
+    is_warning: bool,
+    wt: &WizardTheme,
+    pal: &Palette,
+) {
+    let (bg, border, icon_col, fg) = if is_warning {
+        (wt.warn_pill_bg, wt.warn_icon, wt.warn_icon, wt.warn_fg)
+    } else {
+        (wt.info_bg, wt.info_border, wt.info_icon, wt.info_fg)
+    };
+    egui::Frame::new()
+        .fill(bg)
+        .stroke(egui::Stroke::new(1.0_f32, border))
+        .corner_radius(egui::CornerRadius::same(9))
+        .inner_margin(egui::Margin::symmetric(14, 9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (icon_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                let c = icon_rect.center();
+                ui.painter().circle_filled(c, 8.0, icon_col);
+                if is_warning {
+                    ui.painter().rect_filled(
+                        egui::Rect::from_center_size(
+                            egui::pos2(c.x, c.y - 2.0),
+                            egui::vec2(2.0, 6.0),
+                        ),
+                        egui::CornerRadius::ZERO,
+                        egui::Color32::WHITE,
+                    );
+                    ui.painter().circle_filled(
+                        egui::pos2(c.x, c.y + 3.8),
+                        1.2,
+                        egui::Color32::WHITE,
+                    );
+                } else {
+                    ui.painter().circle_filled(
+                        egui::pos2(c.x, c.y - 3.6),
+                        1.2,
+                        egui::Color32::WHITE,
+                    );
+                    ui.painter().rect_filled(
+                        egui::Rect::from_center_size(
+                            egui::pos2(c.x, c.y + 1.5),
+                            egui::vec2(2.0, 5.5),
+                        ),
+                        egui::CornerRadius::ZERO,
+                        egui::Color32::WHITE,
+                    );
+                }
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(egui::RichText::new(text).size(pal.fonts.body).color(fg))
+                        .wrap(),
+                );
+            });
+        });
+}
+
+fn compute_multi_tree_order(specs: &[MultiSourceSpec]) -> Vec<(usize, usize, Option<usize>)> {
+    fn visit(
+        idx: usize,
+        depth: usize,
+        parent: Option<usize>,
+        specs: &[MultiSourceSpec],
+        visited: &mut [bool],
+        out: &mut Vec<(usize, usize, Option<usize>)>,
+    ) {
+        if visited[idx] {
+            return;
+        }
+        visited[idx] = true;
+        out.push((idx, depth, parent));
+        for (ci, child) in specs.iter().enumerate() {
+            if matches!(
+                child.role,
+                MultiSourceRole::ChildOfImported { parent_source_idx } if parent_source_idx == idx
+            ) {
+                visit(ci, depth + 1, Some(idx), specs, visited, out);
+            }
+        }
+    }
+
+    let n = specs.len();
+    let mut visited = vec![false; n];
+    let mut out = Vec::with_capacity(n);
+    for (i, sp) in specs.iter().enumerate() {
+        if matches!(sp.role, MultiSourceRole::Root) {
+            visit(i, 0, None, specs, &mut visited, &mut out);
+        }
+    }
+    for i in 0..n {
+        if !visited[i] {
+            visit(i, 0, None, specs, &mut visited, &mut out);
+        }
+    }
+    out
+}
+
+struct RenderedTreeNode {
+    spec_idx: usize,
+    parent_spec_idx: Option<usize>,
+    card_rect: egui::Rect,
+    header_y: f32,
+}
+
+fn paint_tree_connectors(
+    painter: &egui::Painter,
+    nodes: &[RenderedTreeNode],
+    color: egui::Color32,
+) {
+    let stroke = egui::Stroke::new(2.0_f32, color);
+    for parent in nodes {
+        let children: Vec<&RenderedTreeNode> = nodes
+            .iter()
+            .filter(|n| n.parent_spec_idx == Some(parent.spec_idx))
+            .collect();
+        if children.is_empty() {
+            continue;
+        }
+        let stem_x = parent.card_rect.left() + 20.0;
+        let top_y = parent.card_rect.bottom();
+        let bottom_y = children.iter().map(|c| c.header_y).fold(top_y, f32::max);
+        if bottom_y > top_y {
+            painter.line_segment(
+                [egui::pos2(stem_x, top_y), egui::pos2(stem_x, bottom_y)],
+                stroke,
+            );
+        }
+        for child in children {
+            let end_x = child.card_rect.left();
+            if end_x > stem_x {
+                painter.line_segment(
+                    [
+                        egui::pos2(stem_x, child.header_y),
+                        egui::pos2(end_x, child.header_y),
+                    ],
+                    stroke,
+                );
+            }
+        }
+    }
+}
+
+fn draw_source_mono_badge(ui: &mut egui::Ui, text: &str, wt: &WizardTheme, pal: &Palette) {
+    egui::Frame::new()
+        .fill(wt.subtle_pill_bg)
+        .corner_radius(egui::CornerRadius::same(7))
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(text)
+                    .font(pal.fonts.mono_font())
+                    .color(wt.mono_fg)
+                    .strong(),
+            );
+        });
+}
+
+fn wiz_inline_prefixed_text_edit(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    prefix: &str,
+    value: &mut String,
+    width: f32,
+    wt: &WizardTheme,
+    pal: &Palette,
+) {
+    let focused_id = ui.make_persistent_id(id_salt);
+    let is_focused = ui.memory(|m| m.has_focus(focused_id));
+    let border_col = if is_focused {
+        wt.accent
+    } else {
+        wt.input_border
+    };
+    egui::Frame::new()
+        .fill(wt.surface_bg)
+        .stroke(egui::Stroke::new(1.0_f32, border_col))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(10, 5))
+        .show(ui, |ui| {
+            ui.set_height(20.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(prefix)
+                        .size(pal.fonts.small)
+                        .color(wt.text_prefix),
+                );
+                let text_w = (width - 68.0).max(80.0);
+                ui.add(
+                    egui::TextEdit::singleline(value)
+                        .id(focused_id)
+                        .frame(false)
+                        .desired_width(text_w),
+                );
+            });
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wiz_dropdown(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    prefix: Option<&str>,
+    selected_text: &str,
+    width: f32,
+    wt: &WizardTheme,
+    pal: &Palette,
+    add_items: impl FnOnce(&mut egui::Ui),
+) {
+    let btn_id = ui.make_persistent_id(id_salt);
+    let popup_id = btn_id.with("popup");
+    let open = ui.memory(|m| m.is_popup_open(popup_id));
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 30.0), egui::Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if resp.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup_id));
+    }
+    let border = if open || resp.hovered() {
+        wt.accent
+    } else {
+        wt.input_border
+    };
+    let p = ui.painter();
+    p.rect(
+        rect,
+        egui::CornerRadius::same(8),
+        wt.surface_bg,
+        egui::Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+
+    let mut text_x = rect.left() + 12.0;
+    if let Some(pre) = prefix {
+        let gal = ui.fonts(|f| {
+            f.layout_no_wrap(
+                pre.to_string(),
+                egui::FontId::proportional(pal.fonts.small),
+                wt.text_prefix,
+            )
+        });
+        let pw = gal.size().x;
+        p.galley(
+            egui::pos2(text_x, rect.center().y - gal.size().y * 0.5),
+            gal,
+            wt.text_prefix,
+        );
+        text_x += pw + 8.0;
+    }
+
+    let chev_x = rect.right() - 16.0;
+    let cy = rect.center().y;
+    let chev_stroke = egui::Stroke::new(1.7_f32, wt.text_muted);
+    p.line_segment(
+        [
+            egui::pos2(chev_x - 4.5, cy - 2.0),
+            egui::pos2(chev_x, cy + 2.5),
+        ],
+        chev_stroke,
+    );
+    p.line_segment(
+        [
+            egui::pos2(chev_x, cy + 2.5),
+            egui::pos2(chev_x + 4.5, cy - 2.0),
+        ],
+        chev_stroke,
+    );
+
+    let max_val_w = (chev_x - 10.0 - text_x).max(20.0);
+    let clip = egui::Rect::from_min_max(
+        egui::pos2(text_x, rect.top()),
+        egui::pos2(text_x + max_val_w, rect.bottom()),
+    );
+    p.with_clip_rect(clip).text(
+        egui::pos2(text_x, cy),
+        egui::Align2::LEFT_CENTER,
+        selected_text,
+        egui::FontId::proportional(pal.fonts.body),
+        wt.text_primary,
+    );
+
+    egui::popup_below_widget(
+        ui,
+        popup_id,
+        &resp,
+        egui::PopupCloseBehavior::CloseOnClickOutside,
+        |ui| {
+            ui.set_min_width(width.max(160.0));
+            egui::ScrollArea::vertical()
+                .max_height(240.0)
+                .show(ui, |ui| {
+                    add_items(ui);
+                });
+        },
+    );
+}
+
+fn draw_root_pill_selector(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    label: &str,
+    can_switch_to_child: bool,
+    wt: &WizardTheme,
+    pal: &Palette,
+    add_items: impl FnOnce(&mut egui::Ui),
+) {
+    let gal = ui.fonts(|f| {
+        f.layout_no_wrap(
+            label.to_string(),
+            egui::FontId::proportional(pal.fonts.body),
+            wt.root_pill_fg,
+        )
+    });
+    let w = (gal.size().x + 44.0).clamp(150.0, 240.0);
+    let sense = if can_switch_to_child {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 30.0), sense);
+    if can_switch_to_child && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let p = ui.painter();
+    p.rect_filled(rect, egui::CornerRadius::same(15), wt.root_pill_bg);
+    if can_switch_to_child && resp.hovered() {
+        p.rect_stroke(
+            rect,
+            egui::CornerRadius::same(15),
+            egui::Stroke::new(1.0_f32, wt.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    p.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(pal.fonts.body),
+        wt.root_pill_fg,
+    );
+
+    if can_switch_to_child {
+        let popup_id = ui.make_persistent_id(id_salt);
+        if resp.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(popup_id));
+        }
+        egui::popup_below_widget(
+            ui,
+            popup_id,
+            &resp,
+            egui::PopupCloseBehavior::CloseOnClickOutside,
+            |ui| {
+                ui.set_min_width(w.max(170.0));
+                add_items(ui);
+            },
+        );
+    }
+}
+
+fn draw_link_status_pill(
+    ui: &mut egui::Ui,
+    val_sum: &LinkValidationSummary,
+    has_cols: bool,
+    ex: &ExcelStrings,
+    wt: &WizardTheme,
+    pal: &Palette,
+) {
+    if !has_cols || val_sum.total_child_rows == 0 {
+        let text = "—";
+        egui::Frame::new()
+            .fill(wt.subtle_pill_bg)
+            .corner_radius(egui::CornerRadius::same(15))
+            .inner_margin(egui::Margin::symmetric(14, 6))
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(text)
+                        .size(pal.fonts.body)
+                        .color(wt.text_muted),
+                );
+            });
+        return;
+    }
+
+    let ok = val_sum.orphan_rows == 0;
+    let text = fmt2(
+        &ex.link_match_stats,
+        val_sum.matched_rows,
+        val_sum.total_child_rows,
+    );
+    let (pill_bg, icon_col, text_col) = if ok {
+        (wt.ok_pill_bg, wt.ok_icon, wt.ok_fg)
+    } else {
+        (wt.warn_pill_bg, wt.warn_icon, wt.warn_fg)
+    };
+    let gal = ui.fonts(|f| {
+        f.layout_no_wrap(
+            text.clone(),
+            egui::FontId::proportional(pal.fonts.small),
+            text_col,
+        )
+    });
+    let w = (gal.size().x + 44.0).max(164.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 30.0), egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, egui::CornerRadius::same(15), pill_bg);
+    let ic = egui::pos2(rect.left() + 17.0, rect.center().y);
+    if ok {
+        p.circle_filled(ic, 7.5, icon_col);
+        p.line_segment(
+            [
+                egui::pos2(ic.x - 3.5, ic.y),
+                egui::pos2(ic.x - 1.0, ic.y + 2.5),
+            ],
+            egui::Stroke::new(1.8_f32, egui::Color32::WHITE),
+        );
+        p.line_segment(
+            [
+                egui::pos2(ic.x - 1.0, ic.y + 2.5),
+                egui::pos2(ic.x + 3.5, ic.y - 2.5),
+            ],
+            egui::Stroke::new(1.8_f32, egui::Color32::WHITE),
+        );
+    } else {
+        p.add(egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(ic.x, ic.y - 7.0),
+                egui::pos2(ic.x + 7.5, ic.y + 6.0),
+                egui::pos2(ic.x - 7.5, ic.y + 6.0),
+            ],
+            icon_col,
+            egui::Stroke::NONE,
+        ));
+        p.rect_filled(
+            egui::Rect::from_center_size(egui::pos2(ic.x, ic.y - 0.5), egui::vec2(1.8, 4.8)),
+            egui::CornerRadius::ZERO,
+            egui::Color32::WHITE,
+        );
+        p.circle_filled(egui::pos2(ic.x, ic.y + 3.8), 1.0, egui::Color32::WHITE);
+    }
+    p.text(
+        egui::pos2(rect.left() + 31.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        text,
+        egui::FontId::proportional(pal.fonts.small),
+        text_col,
+    );
+}
+
+fn draw_single_new_root_card(
+    ui: &mut egui::Ui,
+    wiz: &mut ExcelImportWizardState,
+    card_w: f32,
+    ex: &ExcelStrings,
+    wt: &WizardTheme,
+    pal: &Palette,
+) {
+    let badge = wiz
+        .sources
+        .get(wiz.selected_sheet_idx)
+        .map(|s| {
+            s.source
+                .table_name
+                .clone()
+                .unwrap_or_else(|| s.source.display_name.clone())
+        })
+        .unwrap_or_default();
+    let inner_w = (card_w - 38.0).max(240.0);
+    let name_w = (inner_w * 0.30).clamp(150.0, 240.0);
+    let frame_resp = egui::Frame::new()
+        .fill(wt.surface_bg)
+        .stroke(egui::Stroke::new(1.0_f32, wt.border))
+        .corner_radius(egui::CornerRadius::same(12))
+        .inner_margin(egui::Margin {
+            left: 20,
+            right: 18,
+            top: 16,
+            bottom: 16,
+        })
+        .show(ui, |ui| {
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_min_width(inner_w);
+                ui.set_max_width(inner_w);
+                ui.horizontal(|ui| {
+                    draw_source_mono_badge(ui, &badge, wt, pal);
+                    ui.add_space(6.0);
+                    wiz_inline_prefixed_text_edit(
+                        ui,
+                        "xl_single_root_name",
+                        &ex.card_name_prefix,
+                        &mut wiz.root_block_name,
+                        name_w,
+                        wt,
+                        pal,
+                    );
+                    ui.add_space(6.0);
+                    let pill_lbl = fmt1(&ex.role_root, wiz.root_block_name.as_str());
+                    draw_root_pill_selector(
+                        ui,
+                        "xl_single_root_pill",
+                        &pill_lbl,
+                        false,
+                        wt,
+                        pal,
+                        |_| {},
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(&ex.root_hierarchy_caption)
+                                .size(pal.fonts.body)
+                                .color(wt.text_muted),
+                        );
+                    });
+                });
+            });
+        });
+    paint_root_left_stripe(ui.painter(), frame_resp.response.rect, wt.accent);
+}
+
+fn paint_root_left_stripe(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let stripe_rect = egui::Rect::from_min_max(
+        rect.min,
+        egui::pos2((rect.left() + 8.0).min(rect.right()), rect.bottom()),
+    );
+    painter.rect_filled(
+        stripe_rect,
+        egui::CornerRadius {
+            nw: 12,
+            sw: 12,
+            ne: 0,
+            se: 0,
+        },
+        color,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_root_source_card(
+    ui: &mut egui::Ui,
+    wiz: &mut ExcelImportWizardState,
+    spec_idx: usize,
+    card_w: f32,
+    doc: &Document,
+    ex: &ExcelStrings,
+    wt: &WizardTheme,
+    pal: &Palette,
+    new_root_idx: &mut Option<usize>,
+    link_dirty: &mut bool,
+) -> (egui::Rect, f32) {
+    let len = wiz.multi_specs.len();
+    let badge = wiz.multi_specs[spec_idx]
+        .source
+        .table_name
+        .clone()
+        .unwrap_or_else(|| wiz.multi_specs[spec_idx].source.display_name.clone());
+    let inner_w = (card_w - 38.0).max(240.0);
+    let name_w = (inner_w * 0.28).clamp(150.0, 230.0);
+    let mut header_y = 0.0;
+    let frame_resp = egui::Frame::new()
+        .fill(wt.surface_bg)
+        .stroke(egui::Stroke::new(1.0_f32, wt.border))
+        .corner_radius(egui::CornerRadius::same(12))
+        .inner_margin(egui::Margin {
+            left: 20,
+            right: 18,
+            top: 16,
+            bottom: 16,
+        })
+        .show(ui, |ui| {
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_min_width(inner_w);
+                ui.set_max_width(inner_w);
+                let row_resp = ui.horizontal(|ui| {
+                    draw_source_mono_badge(ui, &badge, wt, pal);
+                    ui.add_space(6.0);
+                    if wiz.mode == ExcelImportMode::NewFile {
+                        wiz_inline_prefixed_text_edit(
+                            ui,
+                            ("xl_multi_root_name", spec_idx),
+                            &ex.card_name_prefix,
+                            &mut wiz.multi_specs[spec_idx].block_name,
+                            name_w,
+                            wt,
+                            pal,
+                        );
+                    } else {
+                        let cur_tid = wiz.multi_specs[spec_idx]
+                            .existing_target_type
+                            .unwrap_or(doc.schema.root_type);
+                        let cur_lbl = wiz
+                            .doc_block_options
+                            .iter()
+                            .find(|(tid, _)| *tid == cur_tid)
+                            .map(|(_, l)| l.as_str())
+                            .unwrap_or("-");
+                        let mut chosen_tid: Option<TypeId> = None;
+                        wiz_dropdown(
+                            ui,
+                            ("xl_multi_dst", spec_idx),
+                            Some(&ex.card_block_prefix),
+                            cur_lbl,
+                            name_w,
+                            wt,
+                            pal,
+                            |ui| {
+                                for (tid, path_lbl) in &wiz.doc_block_options {
+                                    if ui.selectable_label(cur_tid == *tid, path_lbl).clicked() {
+                                        chosen_tid = Some(*tid);
+                                        ui.memory_mut(|m| m.close_popup());
+                                    }
+                                }
+                            },
+                        );
+                        if let Some(tid) = chosen_tid {
+                            wiz.multi_specs[spec_idx].existing_target_type = Some(tid);
+                            wiz.multi_specs[spec_idx].append_columns =
+                                build_append_mappings(doc, tid, &wiz.multi_specs[spec_idx].columns);
+                        }
+                    }
+                    ui.add_space(6.0);
+                    let pill_lbl =
+                        fmt1(&ex.role_root, wiz.multi_specs[spec_idx].block_name.as_str());
+                    draw_root_pill_selector(
+                        ui,
+                        ("xl_multi_role", spec_idx),
+                        &pill_lbl,
+                        len > 1,
+                        wt,
+                        pal,
+                        |ui| {
+                            if ui.selectable_label(true, &pill_lbl).clicked() {
+                                *new_root_idx = Some(spec_idx);
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                            if ui.selectable_label(false, &ex.role_child_of).clicked() && len > 1 {
+                                let other = usize::from(spec_idx == 0);
+                                wiz.multi_specs[spec_idx].role = MultiSourceRole::ChildOfImported {
+                                    parent_source_idx: other,
+                                };
+                                *link_dirty = true;
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                        },
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(&ex.root_hierarchy_caption)
+                                .size(pal.fonts.body)
+                                .color(wt.text_muted),
+                        );
+                    });
+                });
+                header_y = row_resp.response.rect.center().y;
+            });
+        });
+    let card_rect = frame_resp.response.rect;
+    paint_root_left_stripe(ui.painter(), card_rect, wt.accent);
+    (card_rect, header_y)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_child_source_card(
+    ui: &mut egui::Ui,
+    wiz: &mut ExcelImportWizardState,
+    spec_idx: usize,
+    card_w: f32,
+    doc: &Document,
+    ex: &ExcelStrings,
+    wt: &WizardTheme,
+    pal: &Palette,
+    new_root_idx: &mut Option<usize>,
+    link_dirty: &mut bool,
+) -> (egui::Rect, f32) {
+    let len = wiz.multi_specs.len();
+    let badge = wiz.multi_specs[spec_idx]
+        .source
+        .table_name
+        .clone()
+        .unwrap_or_else(|| wiz.multi_specs[spec_idx].source.display_name.clone());
+    let val_sum = wiz
+        .multi_link_summaries
+        .get(spec_idx)
+        .cloned()
+        .unwrap_or_default();
+    let inner_w = (card_w - 36.0).max(240.0);
+    let name_w = (inner_w * 0.28).clamp(150.0, 220.0);
+    let role_w = (inner_w * 0.24).clamp(145.0, 185.0);
+    let mut header_y = 0.0;
+
+    let frame_resp = egui::Frame::new()
+        .fill(wt.surface_bg)
+        .stroke(egui::Stroke::new(1.0_f32, wt.border))
+        .corner_radius(egui::CornerRadius::same(12))
+        .inner_margin(egui::Margin::symmetric(18, 15))
+        .show(ui, |ui| {
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_min_width(inner_w);
+                ui.set_max_width(inner_w);
+                ui.spacing_mut().item_spacing.y = 12.0;
+
+                // Camada 1: Identificação + Papel + Selo de vínculo
+                let row1 = ui.horizontal(|ui| {
+                    draw_source_mono_badge(ui, &badge, wt, pal);
+                    ui.add_space(6.0);
+                    if wiz.mode == ExcelImportMode::NewFile {
+                        wiz_inline_prefixed_text_edit(
+                            ui,
+                            ("xl_multi_name", spec_idx),
+                            &ex.card_name_prefix,
+                            &mut wiz.multi_specs[spec_idx].block_name,
+                            name_w,
+                            wt,
+                            pal,
+                        );
+                    } else {
+                        let cur_tid = wiz.multi_specs[spec_idx]
+                            .existing_target_type
+                            .unwrap_or(doc.schema.root_type);
+                        let cur_lbl = wiz
+                            .doc_block_options
+                            .iter()
+                            .find(|(tid, _)| *tid == cur_tid)
+                            .map(|(_, l)| l.as_str())
+                            .unwrap_or("-");
+                        let mut chosen_tid: Option<TypeId> = None;
+                        wiz_dropdown(
+                            ui,
+                            ("xl_multi_dst", spec_idx),
+                            Some(&ex.card_block_prefix),
+                            cur_lbl,
+                            name_w,
+                            wt,
+                            pal,
+                            |ui| {
+                                for (tid, path_lbl) in &wiz.doc_block_options {
+                                    if ui.selectable_label(cur_tid == *tid, path_lbl).clicked() {
+                                        chosen_tid = Some(*tid);
+                                        ui.memory_mut(|m| m.close_popup());
+                                    }
+                                }
+                            },
+                        );
+                        if let Some(tid) = chosen_tid {
+                            wiz.multi_specs[spec_idx].existing_target_type = Some(tid);
+                            wiz.multi_specs[spec_idx].append_columns =
+                                build_append_mappings(doc, tid, &wiz.multi_specs[spec_idx].columns);
+                        }
+                    }
+                    ui.add_space(6.0);
+                    let root_lbl =
+                        fmt1(&ex.role_root, wiz.multi_specs[spec_idx].block_name.as_str());
+                    wiz_dropdown(
+                        ui,
+                        ("xl_multi_role", spec_idx),
+                        Some(&ex.card_role_prefix),
+                        &ex.role_child_of,
+                        role_w,
+                        wt,
+                        pal,
+                        |ui| {
+                            if ui.selectable_label(false, &root_lbl).clicked() {
+                                *new_root_idx = Some(spec_idx);
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                            if ui.selectable_label(true, &ex.role_child_of).clicked() {
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                        },
+                    );
+
+                    let has_cols = wiz.multi_specs[spec_idx].link_source_col_idx.is_some()
+                        && wiz.multi_specs[spec_idx].parent_key_col_idx.is_some();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        draw_link_status_pill(ui, &val_sum, has_cols, ex, wt, pal);
+                    });
+                });
+                header_y = row1.response.rect.center().y;
+
+                // Camada 2: 4 campos com rótulos em cima
+                if let MultiSourceRole::ChildOfImported { parent_source_idx } =
+                    wiz.multi_specs[spec_idx].role
+                {
+                    let p_idx = parent_source_idx.min(len.saturating_sub(1));
+                    let gap = 12.0_f32;
+                    let col_w = ((inner_w - gap * 3.0) / 4.0).max(120.0);
+
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+
+                        // 1) FONTE PAI
+                        ui.vertical(|ui| {
+                            ui.set_width(col_w);
+                            ui.spacing_mut().item_spacing.y = 5.0;
+                            draw_section_label(ui, &ex.parent_source_label, wt);
+                            let parent_name = wiz.multi_specs[p_idx].block_name.clone();
+                            let parent_choices: Vec<(usize, String)> = wiz
+                                .multi_specs
+                                .iter()
+                                .enumerate()
+                                .filter(|(pi, _)| *pi != spec_idx)
+                                .map(|(pi, s)| (pi, s.block_name.clone()))
+                                .collect();
+                            let mut next_parent = p_idx;
+                            wiz_dropdown(
+                                ui,
+                                ("xl_multi_par", spec_idx),
+                                None,
+                                &parent_name,
+                                col_w,
+                                wt,
+                                pal,
+                                |ui| {
+                                    for (pi, pnm) in &parent_choices {
+                                        if ui.selectable_label(*pi == p_idx, pnm).clicked() {
+                                            next_parent = *pi;
+                                            ui.memory_mut(|m| m.close_popup());
+                                        }
+                                    }
+                                },
+                            );
+                            if next_parent != p_idx {
+                                wiz.multi_specs[spec_idx].role = MultiSourceRole::ChildOfImported {
+                                    parent_source_idx: next_parent,
+                                };
+                                *link_dirty = true;
+                            }
+                        });
+
+                        // 2) COLUNA DE LIGAÇÃO (NESTA)
+                        ui.vertical(|ui| {
+                            ui.set_width(col_w);
+                            ui.spacing_mut().item_spacing.y = 5.0;
+                            draw_section_label(ui, &ex.link_col_source, wt);
+                            let cur_l_idx = wiz.multi_specs[spec_idx].link_source_col_idx;
+                            let child_cols = wiz
+                                .multi_col_options
+                                .get(spec_idx)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
+                            let cur_l_txt = cur_l_idx
+                                .and_then(|si| {
+                                    child_cols
+                                        .iter()
+                                        .find(|(c, _)| *c == si)
+                                        .map(|(_, n)| n.as_str())
+                                })
+                                .unwrap_or("-");
+                            let mut next_l = cur_l_idx;
+                            wiz_dropdown(
+                                ui,
+                                ("xl_multi_lcol", spec_idx),
+                                None,
+                                cur_l_txt,
+                                col_w,
+                                wt,
+                                pal,
+                                |ui| {
+                                    for (si, nm) in child_cols {
+                                        if ui.selectable_label(cur_l_idx == Some(*si), nm).clicked()
+                                        {
+                                            next_l = Some(*si);
+                                            ui.memory_mut(|m| m.close_popup());
+                                        }
+                                    }
+                                },
+                            );
+                            if next_l != cur_l_idx {
+                                wiz.multi_specs[spec_idx].link_source_col_idx = next_l;
+                                *link_dirty = true;
+                            }
+                        });
+
+                        // 3) CHAVE NO PAI
+                        ui.vertical(|ui| {
+                            ui.set_width(col_w);
+                            ui.spacing_mut().item_spacing.y = 5.0;
+                            draw_section_label(ui, &ex.link_col_parent, wt);
+                            let cur_pk_idx = wiz.multi_specs[spec_idx].parent_key_col_idx;
+                            let parent_cols = wiz
+                                .multi_col_options
+                                .get(p_idx)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
+                            let cur_pk_txt = cur_pk_idx
+                                .and_then(|si| {
+                                    parent_cols
+                                        .iter()
+                                        .find(|(c, _)| *c == si)
+                                        .map(|(_, n)| n.as_str())
+                                })
+                                .unwrap_or("-");
+                            let mut next_pk = cur_pk_idx;
+                            wiz_dropdown(
+                                ui,
+                                ("xl_multi_pcol", spec_idx),
+                                None,
+                                cur_pk_txt,
+                                col_w,
+                                wt,
+                                pal,
+                                |ui| {
+                                    for (si, nm) in parent_cols {
+                                        if ui
+                                            .selectable_label(cur_pk_idx == Some(*si), nm)
+                                            .clicked()
+                                        {
+                                            next_pk = Some(*si);
+                                            ui.memory_mut(|m| m.close_popup());
+                                        }
+                                    }
+                                },
+                            );
+                            if next_pk != cur_pk_idx {
+                                wiz.multi_specs[spec_idx].parent_key_col_idx = next_pk;
+                                *link_dirty = true;
+                            }
+                        });
+
+                        // 4) LINHAS ÓRFÃS (SEM PAI)
+                        ui.vertical(|ui| {
+                            ui.set_width(col_w);
+                            ui.spacing_mut().item_spacing.y = 5.0;
+                            draw_section_label(ui, &ex.orphan_policy_label, wt);
+                            let cur_orph = wiz.multi_specs[spec_idx].orphan_policy;
+                            let o_lbl = match cur_orph {
+                                OrphanPolicy::CreateEmptyParent => ex.orphan_create.as_str(),
+                                OrphanPolicy::Ignore => ex.orphan_ignore.as_str(),
+                                OrphanPolicy::Error => ex.orphan_error.as_str(),
+                            };
+                            let mut next_orph = cur_orph;
+                            wiz_dropdown(
+                                ui,
+                                ("xl_multi_orph", spec_idx),
+                                None,
+                                o_lbl,
+                                col_w,
+                                wt,
+                                pal,
+                                |ui| {
+                                    for (pol, lbl) in [
+                                        (OrphanPolicy::CreateEmptyParent, &ex.orphan_create),
+                                        (OrphanPolicy::Ignore, &ex.orphan_ignore),
+                                        (OrphanPolicy::Error, &ex.orphan_error),
+                                    ] {
+                                        if ui.selectable_label(cur_orph == pol, lbl).clicked() {
+                                            next_orph = pol;
+                                            ui.memory_mut(|m| m.close_popup());
+                                        }
+                                    }
+                                },
+                            );
+                            wiz.multi_specs[spec_idx].orphan_policy = next_orph;
+                        });
+                    });
+
+                    // Camada 3: Barra de vínculo proporcional + legenda
+                    let has_cols = wiz.multi_specs[spec_idx].link_source_col_idx.is_some()
+                        && wiz.multi_specs[spec_idx].parent_key_col_idx.is_some();
+                    ui.horizontal(|ui| {
+                        let track_w = (inner_w * 0.56).clamp(180.0, 480.0);
+                        let (bar_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(track_w, 6.0), egui::Sense::hover());
+                        ui.painter().rect_filled(
+                            bar_rect,
+                            egui::CornerRadius::same(3),
+                            wt.bar_track,
+                        );
+                        if has_cols && val_sum.total_child_rows > 0 {
+                            let frac = (val_sum.matched_rows as f32
+                                / val_sum.total_child_rows as f32)
+                                .clamp(0.0, 1.0);
+                            let fill_w = if val_sum.matched_rows > 0 {
+                                (track_w * frac).max(6.0)
+                            } else {
+                                0.0
+                            };
+                            if fill_w > 0.0 {
+                                let fill_rect = egui::Rect::from_min_size(
+                                    bar_rect.min,
+                                    egui::vec2(fill_w, bar_rect.height()),
+                                );
+                                let fill_col = if val_sum.orphan_rows == 0 {
+                                    wt.ok_icon
+                                } else {
+                                    wt.warn_bar
+                                };
+                                ui.painter().rect_filled(
+                                    fill_rect,
+                                    egui::CornerRadius::same(3),
+                                    fill_col,
+                                );
+                            }
+                        }
+                        ui.add_space(10.0);
+                        let caption = if !has_cols {
+                            ex.link_select_cols_hint.clone()
+                        } else if val_sum.orphan_rows == 0 {
+                            ex.link_all_have_parent.clone()
+                        } else {
+                            fmt1(&ex.link_orphan_hint, val_sum.orphan_rows)
+                        };
+                        ui.label(
+                            egui::RichText::new(caption)
+                                .size(pal.fonts.small)
+                                .color(wt.text_muted),
+                        );
+                    });
+                }
+            });
+        });
+    (frame_resp.response.rect, header_y)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_wizard_footer(
+    ui: &mut egui::Ui,
+    back_label: Option<&str>,
+    cancel_label: Option<&str>,
+    primary_label: Option<&str>,
+    primary_enabled: bool,
+    wt: &WizardTheme,
+    out_back: &mut bool,
+    out_cancel: &mut bool,
+    out_primary: &mut bool,
+) {
+    draw_full_width_hline(ui, wt.border);
+    egui::Frame::new()
+        .fill(wt.surface_bg)
+        .inner_margin(egui::Margin::symmetric(24, 14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                if let Some(lbl) = back_label {
+                    let btn = egui::Button::new(
+                        egui::RichText::new(format!("‹  {lbl}"))
+                            .color(wt.text_primary)
+                            .strong(),
+                    )
+                    .fill(wt.surface_bg)
+                    .stroke(egui::Stroke::new(1.0_f32, wt.input_border))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .min_size(egui::vec2(102.0, 36.0));
+                    if ui.add(btn).clicked() {
+                        *out_back = true;
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    if let Some(lbl) = primary_label {
+                        let txt = if lbl == "Avançar" || lbl == "Next" {
+                            format!("{lbl}  ›")
+                        } else {
+                            lbl.to_string()
+                        };
+                        ui.add_enabled_ui(primary_enabled, |ui| {
+                            let btn = egui::Button::new(
+                                egui::RichText::new(txt)
+                                    .color(egui::Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(wt.accent)
+                            .stroke(egui::Stroke::new(1.0_f32, wt.accent))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .min_size(egui::vec2(110.0, 36.0));
+                            if ui.add(btn).clicked() {
+                                *out_primary = true;
+                            }
+                        });
+                    }
+                    if let Some(lbl) = cancel_label {
+                        let btn = egui::Button::new(
+                            egui::RichText::new(lbl).color(wt.text_primary).strong(),
+                        )
+                        .fill(wt.surface_bg)
+                        .stroke(egui::Stroke::new(1.0_f32, wt.input_border))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .min_size(egui::vec2(102.0, 36.0));
+                        if ui.add(btn).clicked() {
+                            *out_cancel = true;
+                        }
+                    }
+                });
+            });
+        });
+}
+
+fn sync_origin_first_checked(wiz: &mut ExcelImportWizardState) {
+    if let Some(first_checked) = wiz.source_checked.iter().position(|&c| c) {
+        wiz.selected_sheet_idx = first_checked;
+        let first_info = &wiz.sources[first_checked];
+        wiz.root_block_name = first_info
+            .source
+            .table_name
+            .as_deref()
+            .and_then(|t| t.strip_prefix("tb"))
+            .unwrap_or(&first_info.source.display_name)
+            .to_string();
+        wiz.header_row_text = first_info.first_row_1based.to_string();
+    }
+    wiz.clear_origin_caches();
+}
+
+fn draw_origin_step_body(
+    ui: &mut egui::Ui,
+    wiz: &mut ExcelImportWizardState,
+    app: &EditorApp,
+    ex: &ExcelStrings,
+    fallback_col: &str,
+    wt: &WizardTheme,
+    pal: &Palette,
+) {
+    let selected_cnt = wiz.source_checked.iter().filter(|&&c| c).count();
+    let total_cnt = wiz.sources.len();
+
+    ui.add_enabled_ui(!wiz.origin_loading, |ui| {
+        // Card 1: Árvore hierárquica de abas e tabelas
+        draw_wizard_card(ui, wt, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(fmt1(&ex.multi_source_title, selected_cnt));
+                ui.add_space(6.0);
+                if wiz_small_action_button(ui, &ex.select_all_cols, wt).clicked() {
+                    wiz.source_checked.fill(true);
+                    sync_origin_first_checked(wiz);
+                }
+                if wiz_small_action_button(ui, &ex.deselect_all_cols, wt).clicked() {
+                    wiz.source_checked.fill(false);
+                    wiz.clear_origin_caches();
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    draw_count_pill(
+                        ui,
+                        &format!("{selected_cnt}/{total_cnt}"),
+                        selected_cnt > 0,
+                        wt,
+                        pal,
+                    );
+                });
+            });
+
+            let mut sheet_groups: Vec<(Option<usize>, String, Vec<usize>)> = Vec::new();
+            for (idx, info) in wiz.sources.iter().enumerate() {
+                let sname = &info.source.sheet_name;
+                let gpos = if let Some(p) = sheet_groups.iter().position(|(_, s, _)| s == sname) {
+                    p
+                } else {
+                    sheet_groups.push((None, sname.clone(), Vec::new()));
+                    sheet_groups.len() - 1
+                };
+                if info.source.kind == ExcelSourceKind::Sheet {
+                    sheet_groups[gpos].0 = Some(idx);
+                } else {
+                    sheet_groups[gpos].2.push(idx);
+                }
+            }
+
+            let mut nodes: Vec<RenderedTreeNode> = Vec::with_capacity(wiz.sources.len());
+            let mut slot_counter = 0usize;
+            let row_w = ui.available_width().max(340.0);
+
+            for (sheet_idx_opt, sname, tbl_indices) in sheet_groups {
+                let mut parent_slot: Option<usize> = None;
+                if let Some(s_idx) = sheet_idx_opt {
+                    let slot = slot_counter;
+                    slot_counter += 1;
+                    parent_slot = Some(slot);
+                    let sheet_disp = wiz.sources[s_idx].source.display_name.clone();
+                    let dims = format!(
+                        "{} × {}",
+                        wiz.sources[s_idx].used_rows, wiz.sources[s_idx].used_cols
+                    );
+                    let fr = egui::Frame::new()
+                        .fill(wt.subtle_pill_bg)
+                        .stroke(egui::Stroke::new(1.0_f32, wt.border))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(12, 7))
+                        .show(ui, |ui| {
+                            ui.set_width((row_w - 24.0).max(200.0));
+                            ui.horizontal(|ui| {
+                                if ui.checkbox(&mut wiz.source_checked[s_idx], "").changed() {
+                                    sync_origin_first_checked(wiz);
+                                }
+                                draw_count_pill(ui, &ex.source_kind_sheet, false, wt, pal);
+                                ui.label(
+                                    egui::RichText::new(&sheet_disp)
+                                        .strong()
+                                        .color(wt.text_primary),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        draw_count_pill(ui, &dims, false, wt, pal);
+                                    },
+                                );
+                            })
+                        });
+                    nodes.push(RenderedTreeNode {
+                        spec_idx: slot,
+                        parent_spec_idx: None,
+                        card_rect: fr.response.rect,
+                        header_y: fr.response.rect.center().y,
+                    });
+                } else if !tbl_indices.is_empty() {
+                    ui.label(
+                        egui::RichText::new(&sname)
+                            .size(pal.fonts.small)
+                            .color(wt.text_muted)
+                            .strong(),
+                    );
+                }
+
+                for t_idx in tbl_indices {
+                    let slot = slot_counter;
+                    slot_counter += 1;
+                    let tbl_disp = wiz.sources[t_idx].source.display_name.clone();
+                    let dims = format!(
+                        "{} × {}",
+                        wiz.sources[t_idx].used_rows, wiz.sources[t_idx].used_cols
+                    );
+                    let indent = if parent_slot.is_some() { 32.0 } else { 0.0 };
+                    let row_resp = ui.horizontal(|ui| {
+                        if indent > 0.0 {
+                            ui.add_space(indent);
+                        }
+                        let tbl_w = (row_w - indent - 24.0).max(200.0);
+                        let fr = egui::Frame::new()
+                            .fill(wt.surface_bg)
+                            .stroke(egui::Stroke::new(1.0_f32, wt.border))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(12, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(tbl_w);
+                                ui.horizontal(|ui| {
+                                    if ui.checkbox(&mut wiz.source_checked[t_idx], "").changed() {
+                                        sync_origin_first_checked(wiz);
+                                    }
+                                    draw_source_mono_badge(ui, &tbl_disp, wt, pal);
+                                    draw_count_pill(ui, &ex.source_kind_table, true, wt, pal);
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            draw_count_pill(ui, &dims, false, wt, pal);
+                                        },
+                                    );
+                                });
+                            });
+                        fr.response.rect
+                    });
+                    let rect = row_resp.inner;
+                    nodes.push(RenderedTreeNode {
+                        spec_idx: slot,
+                        parent_spec_idx: parent_slot,
+                        card_rect: rect,
+                        header_y: rect.center().y,
+                    });
+                }
+            }
+            paint_tree_connectors(ui.painter(), &nodes, wt.tree_line);
+        });
+
+        // Card 2: Cabeçalho e limpeza da planilha
+        draw_wizard_card(ui, wt, |ui| {
+            draw_section_label(ui, &ex.dirty_opts_label, wt);
+            ui.horizontal_wrapped(|ui| {
+                if wiz_checkbox_pill(ui, &mut wiz.has_header, &ex.has_header, wt, pal).changed() {
+                    wiz.clear_origin_caches();
+                }
+                ui.add_enabled_ui(wiz.has_header, |ui| {
+                    let prev_hdr = wiz.header_row_text.clone();
+                    wiz_inline_prefixed_text_edit(
+                        ui,
+                        "xl_origin_hdr_row",
+                        ex.header_row_label.trim_end_matches(':'),
+                        &mut wiz.header_row_text,
+                        185.0,
+                        wt,
+                        pal,
+                    );
+                    if wiz.header_row_text != prev_hdr {
+                        wiz.clear_origin_caches();
+                    }
+                });
+            });
+            ui.horizontal_wrapped(|ui| {
+                wiz_checkbox_pill(
+                    ui,
+                    &mut wiz.dirty_opts.expand_merged_cells,
+                    &ex.dirty_merged,
+                    wt,
+                    pal,
+                );
+                wiz_checkbox_pill(
+                    ui,
+                    &mut wiz.dirty_opts.merge_double_header,
+                    &ex.dirty_double_header,
+                    wt,
+                    pal,
+                );
+                wiz_checkbox_pill(
+                    ui,
+                    &mut wiz.dirty_opts.ignore_total_rows,
+                    &ex.dirty_totals,
+                    wt,
+                    pal,
+                );
+                wiz_checkbox_pill(
+                    ui,
+                    &mut wiz.dirty_opts.ignore_hidden_rows,
+                    &ex.dirty_hidden,
+                    wt,
+                    pal,
+                );
+                wiz_checkbox_pill(
+                    ui,
+                    &mut wiz.dirty_opts.preserve_leading_zeros_text,
+                    &ex.dirty_leading_zeros,
+                    wt,
+                    pal,
+                );
+            });
+        });
+
+        // Card 3: Perfis salvos / JSON portátil
+        draw_wizard_card(ui, wt, |ui| {
+            draw_section_label(ui, &ex.profile_load_label, wt);
+            let cur_p = wiz.selected_profile_name.as_deref().unwrap_or("-");
+            let saved_profiles = app.document.import_profiles.clone();
+            let mut chosen_profile: Option<(String, ImportProfileConfig)> = None;
+            ui.horizontal_wrapped(|ui| {
+                wiz_dropdown(
+                    ui,
+                    "xl_saved_profile_pick",
+                    None,
+                    cur_p,
+                    250.0,
+                    wt,
+                    pal,
+                    |ui| {
+                        for p in &saved_profiles {
+                            if ui
+                                .selectable_label(
+                                    wiz.selected_profile_name.as_deref() == Some(p.name.as_str()),
+                                    &p.name,
+                                )
+                                .clicked()
+                            {
+                                if let Ok(cfg) = import_profile_json(&p.config_json) {
+                                    chosen_profile = Some((p.name.clone(), cfg));
+                                }
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                        }
+                    },
+                );
+                if wiz_small_action_button(ui, &ex.profile_import_json, wt).clicked() {
+                    if let Some(jp) = app
+                        .new_file_dialog()
+                        .add_filter("JSON", &["json"])
+                        .pick_file()
+                    {
+                        if let Ok(raw) = std::fs::read_to_string(&jp) {
+                            match import_profile_json(&raw) {
+                                Ok(cfg) => {
+                                    let nm = jp
+                                        .file_stem()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("Perfil")
+                                        .to_string();
+                                    chosen_profile = Some((nm, cfg));
+                                }
+                                Err(e) => wiz.error = Some(app.format_ie_error(&e)),
+                            }
+                        }
+                    }
+                }
+            });
+            if let Some((nm, cfg)) = chosen_profile {
+                apply_profile_config_to_wizard(wiz, &app.document, &nm, &cfg, fallback_col);
+            }
+            if let Some(rec_rep) = &wiz.reconcile_report {
+                if !rec_rep.new_sheet_columns.is_empty()
+                    || !rec_rep.missing_sheet_columns.is_empty()
+                    || !rec_rep.missing_schema_targets.is_empty()
+                {
+                    draw_info_banner(
+                        ui,
+                        &format!(
+                            "Reconciliação: +{} nova(s), -{} ausente(s), {} alvo(s) removido(s).",
+                            rec_rep.new_sheet_columns.len(),
+                            rec_rep.missing_sheet_columns.len(),
+                            rec_rep.missing_schema_targets.len()
+                        ),
+                        false,
+                        wt,
+                        pal,
+                    );
+                }
+            }
+        });
+    });
+
+    if wiz.origin_loading {
+        draw_wizard_card(ui, wt, |ui| {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(egui::RichText::new(&ex.loading_sources).color(wt.text_muted));
+            });
+        });
+    }
+    if let Some(perr) = &wiz.preview_error {
+        draw_info_banner(ui, perr, true, wt, pal);
+    }
+}
+
+fn draw_destination_step_body(
+    ui: &mut egui::Ui,
+    wiz: &mut ExcelImportWizardState,
+    doc: &Document,
+    ex: &ExcelStrings,
+    wt: &WizardTheme,
+    pal: &Palette,
+) {
+    let is_multi_tree = wiz.is_multi() && wiz.mode != ExcelImportMode::Merge;
+    if is_multi_tree {
+        let mut new_root_idx: Option<usize> = None;
+        let mut link_dirty = false;
+        let tree_order = compute_multi_tree_order(&wiz.multi_specs);
+        let viewport_w = ui.available_width().max(240.0);
+        let max_indent = tree_order
+            .iter()
+            .map(|&(_, d, _)| (d.min(6) as f32) * 36.0)
+            .fold(0.0_f32, f32::max);
+        let min_card_w = 660.0_f32;
+        let canvas_w = viewport_w.max(max_indent + min_card_w);
+
+        ui.allocate_ui_with_layout(
+            egui::vec2(canvas_w, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                let mut rendered_nodes: Vec<RenderedTreeNode> =
+                    Vec::with_capacity(tree_order.len());
+                ui.spacing_mut().item_spacing.y = 12.0;
+
+                for (spec_idx, depth, parent_opt) in tree_order {
+                    let indent = (depth.min(6) as f32) * 36.0;
+                    let card_w = (canvas_w - indent).max(min_card_w);
+                    let is_root = matches!(wiz.multi_specs[spec_idx].role, MultiSourceRole::Root);
+                    let card_resp = ui.horizontal(|ui| {
+                        if indent > 0.0 {
+                            ui.add_space(indent);
+                        }
+                        if is_root {
+                            draw_root_source_card(
+                                ui,
+                                wiz,
+                                spec_idx,
+                                card_w,
+                                doc,
+                                ex,
+                                wt,
+                                pal,
+                                &mut new_root_idx,
+                                &mut link_dirty,
+                            )
+                        } else {
+                            draw_child_source_card(
+                                ui,
+                                wiz,
+                                spec_idx,
+                                card_w,
+                                doc,
+                                ex,
+                                wt,
+                                pal,
+                                &mut new_root_idx,
+                                &mut link_dirty,
+                            )
+                        }
+                    });
+                    let (card_rect, header_y) = card_resp.inner;
+                    rendered_nodes.push(RenderedTreeNode {
+                        spec_idx,
+                        parent_spec_idx: parent_opt,
+                        card_rect,
+                        header_y,
+                    });
+                }
+
+                paint_tree_connectors(ui.painter(), &rendered_nodes, wt.tree_line);
+            },
+        );
+
+        if let Some(nr) = new_root_idx {
+            for (i, sp) in wiz.multi_specs.iter_mut().enumerate() {
+                if i == nr {
+                    sp.role = MultiSourceRole::Root;
+                } else if matches!(sp.role, MultiSourceRole::Root) {
+                    sp.role = MultiSourceRole::ChildOfImported {
+                        parent_source_idx: nr,
+                    };
+                }
+            }
+            link_dirty = true;
+        }
+        if link_dirty {
+            wiz.recompute_multi_link_summaries();
+        }
+        return;
+    }
+
+    let card_w = ui.available_width().clamp(520.0, 920.0);
+    let badge = wiz
+        .sources
+        .get(wiz.selected_sheet_idx)
+        .map(|s| {
+            s.source
+                .table_name
+                .clone()
+                .unwrap_or_else(|| s.source.display_name.clone())
+        })
+        .unwrap_or_default();
+
+    match wiz.mode {
+        ExcelImportMode::NewFile => {
+            draw_single_new_root_card(ui, wiz, card_w, ex, wt, pal);
+        }
+        ExcelImportMode::AppendCurrent => {
+            draw_wizard_card(ui, wt, |ui| {
+                // Camada 1: Origem + Bloco de destino + Selo de status
+                let cur_label = wiz
+                    .doc_block_options
+                    .iter()
+                    .find(|(tid, _)| *tid == wiz.target_type)
+                    .map(|(_, l)| l.as_str())
+                    .unwrap_or("-");
+                let parent_opt = doc.schema.parent_of_type(wiz.target_type);
+                let parent_rec_opt = parent_opt.and_then(|(ptid, _)| {
+                    resolve_parent_for_child_block(doc, wiz.selected_grid_record, ptid)
+                });
+                let ready = parent_opt.is_none() || parent_rec_opt.is_some();
+
+                ui.horizontal_wrapped(|ui| {
+                    draw_source_mono_badge(ui, &badge, wt, pal);
+                    let mut next_tid: Option<TypeId> = None;
+                    wiz_dropdown(
+                        ui,
+                        "xl_append_target_block",
+                        Some(&ex.card_block_prefix),
+                        cur_label,
+                        280.0,
+                        wt,
+                        pal,
+                        |ui| {
+                            for (tid, path_lbl) in &wiz.doc_block_options {
+                                if ui
+                                    .selectable_label(wiz.target_type == *tid, path_lbl)
+                                    .clicked()
+                                {
+                                    next_tid = Some(*tid);
+                                    ui.memory_mut(|m| m.close_popup());
+                                }
+                            }
+                        },
+                    );
+                    if let Some(tid) = next_tid {
+                        wiz.target_type = tid;
+                        wiz.append_mappings.clear();
+                        wiz.dup_check_col_idx = None;
+                        wiz.dup_check_count = 0;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        draw_count_pill(ui, if ready { "✓" } else { "!" }, ready, wt, pal);
+                    });
+                });
+
+                // Camada 2: Posição de inserção em controle segmentado
+                draw_section_label(ui, &ex.insert_pos_label, wt);
+                let selected_same_block = wiz.selected_grid_record.filter(|&rid| {
+                    doc.record(rid)
+                        .is_some_and(|r| r.type_id == wiz.target_type)
+                });
+                if let Some(srid) = selected_same_block {
+                    let mut pos_idx =
+                        usize::from(matches!(wiz.position, InsertPosition::AfterRecord(_)));
+                    wiz_segmented_tabs(
+                        ui,
+                        "xl_append_pos_tabs",
+                        &[&ex.insert_at_end, &ex.insert_after_sel],
+                        &mut pos_idx,
+                        wt,
+                        pal,
+                    );
+                    wiz.position = if pos_idx == 1 {
+                        InsertPosition::AfterRecord(srid)
+                    } else {
+                        InsertPosition::EndOfBlock
+                    };
+                } else {
+                    let mut pos_idx = 0usize;
+                    wiz_segmented_tabs(
+                        ui,
+                        "xl_append_pos_tabs_single",
+                        &[&ex.insert_at_end],
+                        &mut pos_idx,
+                        wt,
+                        pal,
+                    );
+                    wiz.position = InsertPosition::EndOfBlock;
+                }
+
+                // Camada 3: Banner de pai selecionado ou aviso
+                if let Some((parent_tid, _)) = parent_opt {
+                    if let Some(pid) = parent_rec_opt {
+                        let p_label = doc.readable_record_address(pid);
+                        draw_info_banner(
+                            ui,
+                            &fmt1(&ex.under_selected_parent, p_label),
+                            false,
+                            wt,
+                            pal,
+                        );
+                    } else {
+                        let pname = doc
+                            .schema
+                            .type_def(parent_tid)
+                            .map(|t| t.name.clone())
+                            .unwrap_or_default();
+                        draw_info_banner(ui, &fmt1(&ex.missing_parent_warn, pname), true, wt, pal);
+                    }
+                }
+            });
+        }
+        ExcelImportMode::Merge => {
+            wiz.refresh_doc_caches(doc);
+            draw_wizard_card(ui, wt, |ui| {
+                // Camada 1: Origem + Bloco de destino + Contagem de chaves
+                let cur_label = wiz
+                    .doc_block_options
+                    .iter()
+                    .find(|(tid, _)| *tid == wiz.target_type)
+                    .map(|(_, l)| l.as_str())
+                    .unwrap_or("-");
+                ui.horizontal_wrapped(|ui| {
+                    draw_source_mono_badge(ui, &badge, wt, pal);
+                    let mut next_tid: Option<TypeId> = None;
+                    wiz_dropdown(
+                        ui,
+                        "xl_merge_target_block",
+                        Some(&ex.card_block_prefix),
+                        cur_label,
+                        280.0,
+                        wt,
+                        pal,
+                        |ui| {
+                            for (tid, path_lbl) in &wiz.doc_block_options {
+                                if ui
+                                    .selectable_label(wiz.target_type == *tid, path_lbl)
+                                    .clicked()
+                                {
+                                    next_tid = Some(*tid);
+                                    ui.memory_mut(|m| m.close_popup());
+                                }
+                            }
+                        },
+                    );
+                    if let Some(tid) = next_tid {
+                        wiz.target_type = tid;
+                        wiz.merge_cols.clear();
+                        wiz.merge_keys.clear();
+                        wiz.merge_keys_seeded = false;
+                        wiz.merge_preview_cache = None;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let key_cnt = wiz.merge_keys.len();
+                        draw_count_pill(ui, &format!("{key_cnt} chave(s)"), key_cnt > 0, wt, pal);
+                    });
+                });
+                wiz.refresh_doc_caches(doc);
+
+                // Camada 2: Chaves de correspondência como pílulas estilizadas
+                if let Some(prev) = &wiz.preview {
+                    let target_fields = wiz
+                        .cached_target_fields
+                        .as_ref()
+                        .map(|(_, v)| v.as_slice())
+                        .unwrap_or(&[]);
+                    draw_section_label(ui, &ex.match_keys_label, wt);
+                    ui.horizontal_wrapped(|ui| {
+                        for c in &prev.columns {
+                            let active_pos = wiz
+                                .merge_keys
+                                .iter()
+                                .position(|k| k.source_index == c.source_index);
+                            let mut checked = active_pos.is_some();
+                            if wiz_checkbox_pill(ui, &mut checked, &c.source_name, wt, pal)
+                                .changed()
+                            {
+                                wiz.merge_preview_cache = None;
+                                if checked {
+                                    let matched_fid =
+                                        if c.source_name.trim().eq_ignore_ascii_case("uid") {
+                                            None
+                                        } else {
+                                            target_fields
+                                                .iter()
+                                                .find(|(_, nm, _, _)| {
+                                                    nm.eq_ignore_ascii_case(c.source_name.trim())
+                                                })
+                                                .map(|(fid, _, _, _)| *fid)
+                                                .or_else(|| {
+                                                    target_fields.first().map(|(fid, _, _, _)| *fid)
+                                                })
+                                        };
+                                    wiz.merge_keys.push(MergeKeyColumn {
+                                        source_index: c.source_index,
+                                        target_field: matched_fid,
+                                    });
+                                } else if let Some(pi) = active_pos {
+                                    wiz.merge_keys.remove(pi);
+                                }
+                            }
+                            if let Some(pi) = active_pos {
+                                if !c.source_name.trim().eq_ignore_ascii_case("uid") {
+                                    let cur_tf = wiz.merge_keys[pi]
+                                        .target_field
+                                        .and_then(|fid| {
+                                            target_fields
+                                                .iter()
+                                                .find(|(id, _, _, _)| *id == fid)
+                                                .map(|(_, nm, _, _)| nm.as_str())
+                                        })
+                                        .unwrap_or(ex.match_key_uid.as_str());
+                                    let mut next_tf = wiz.merge_keys[pi].target_field;
+                                    wiz_dropdown(
+                                        ui,
+                                        ("mk_tf", pi),
+                                        None,
+                                        cur_tf,
+                                        170.0,
+                                        wt,
+                                        pal,
+                                        |ui| {
+                                            if ui
+                                                .selectable_label(
+                                                    next_tf.is_none(),
+                                                    &ex.match_key_uid,
+                                                )
+                                                .clicked()
+                                            {
+                                                next_tf = None;
+                                                ui.memory_mut(|m| m.close_popup());
+                                            }
+                                            for (fid, nm, _, _) in target_fields {
+                                                if ui
+                                                    .selectable_label(next_tf == Some(*fid), nm)
+                                                    .clicked()
+                                                {
+                                                    next_tf = Some(*fid);
+                                                    ui.memory_mut(|m| m.close_popup());
+                                                }
+                                            }
+                                        },
+                                    );
+                                    if next_tf != wiz.merge_keys[pi].target_field {
+                                        wiz.merge_keys[pi].target_field = next_tf;
+                                        wiz.merge_preview_cache = None;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+
+                // Camada 3: 4 dropdowns de política alinhados em grade
+                let inner_w = ui.available_width().max(480.0);
+                let gap = 12.0_f32;
+                let col_w = ((inner_w - gap * 3.0) / 4.0).max(120.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+
+                    // 1) Registros existentes
+                    ui.vertical(|ui| {
+                        ui.set_width(col_w);
+                        ui.spacing_mut().item_spacing.y = 5.0;
+                        draw_section_label(ui, &ex.merge_existing_label, wt);
+                        let cur_lbl = match wiz.merge_existing_policy {
+                            MergeExistingPolicy::OverwriteAll => &ex.merge_ex_overwrite_all,
+                            MergeExistingPolicy::OverwriteNonEmpty => {
+                                &ex.merge_ex_overwrite_non_empty
+                            }
+                            MergeExistingPolicy::FillEmptyOnly => &ex.merge_ex_fill_empty,
+                            MergeExistingPolicy::DoNotChange => &ex.merge_ex_keep,
+                        };
+                        let mut next_pol = wiz.merge_existing_policy;
+                        wiz_dropdown(
+                            ui,
+                            "xl_mg_existing_pol",
+                            None,
+                            cur_lbl,
+                            col_w,
+                            wt,
+                            pal,
+                            |ui| {
+                                for (pol, lbl) in [
+                                    (
+                                        MergeExistingPolicy::OverwriteAll,
+                                        &ex.merge_ex_overwrite_all,
+                                    ),
+                                    (
+                                        MergeExistingPolicy::OverwriteNonEmpty,
+                                        &ex.merge_ex_overwrite_non_empty,
+                                    ),
+                                    (MergeExistingPolicy::FillEmptyOnly, &ex.merge_ex_fill_empty),
+                                    (MergeExistingPolicy::DoNotChange, &ex.merge_ex_keep),
+                                ] {
+                                    if ui
+                                        .selectable_label(wiz.merge_existing_policy == pol, lbl)
+                                        .clicked()
+                                    {
+                                        next_pol = pol;
+                                        ui.memory_mut(|m| m.close_popup());
+                                    }
+                                }
+                            },
+                        );
+                        if next_pol != wiz.merge_existing_policy {
+                            wiz.merge_existing_policy = next_pol;
+                            wiz.merge_preview_cache = None;
+                        }
+                    });
+
+                    // 2) Registros novos
+                    ui.vertical(|ui| {
+                        ui.set_width(col_w);
+                        ui.spacing_mut().item_spacing.y = 5.0;
+                        draw_section_label(ui, &ex.merge_new_label, wt);
+                        let cur_lbl = match wiz.merge_new_policy {
+                            MergeNewPolicy::Create => &ex.merge_new_create,
+                            MergeNewPolicy::Ignore => &ex.merge_new_ignore,
+                        };
+                        let mut next_pol = wiz.merge_new_policy;
+                        wiz_dropdown(ui, "xl_mg_new_pol", None, cur_lbl, col_w, wt, pal, |ui| {
+                            for (pol, lbl) in [
+                                (MergeNewPolicy::Create, &ex.merge_new_create),
+                                (MergeNewPolicy::Ignore, &ex.merge_new_ignore),
+                            ] {
+                                if ui
+                                    .selectable_label(wiz.merge_new_policy == pol, lbl)
+                                    .clicked()
+                                {
+                                    next_pol = pol;
+                                    ui.memory_mut(|m| m.close_popup());
+                                }
+                            }
+                        });
+                        if next_pol != wiz.merge_new_policy {
+                            wiz.merge_new_policy = next_pol;
+                            wiz.merge_preview_cache = None;
+                        }
+                    });
+
+                    // 3) Ausentes na planilha
+                    ui.vertical(|ui| {
+                        ui.set_width(col_w);
+                        ui.spacing_mut().item_spacing.y = 5.0;
+                        draw_section_label(ui, &ex.merge_missing_label, wt);
+                        let cur_lbl = match wiz.merge_missing_policy {
+                            MergeMissingPolicy::Keep => &ex.merge_miss_keep,
+                            MergeMissingPolicy::Delete => &ex.merge_miss_delete,
+                        };
+                        let mut next_pol = wiz.merge_missing_policy;
+                        wiz_dropdown(ui, "xl_mg_miss_pol", None, cur_lbl, col_w, wt, pal, |ui| {
+                            for (pol, lbl) in [
+                                (MergeMissingPolicy::Keep, &ex.merge_miss_keep),
+                                (MergeMissingPolicy::Delete, &ex.merge_miss_delete),
+                            ] {
+                                if ui
+                                    .selectable_label(wiz.merge_missing_policy == pol, lbl)
+                                    .clicked()
+                                {
+                                    next_pol = pol;
+                                    ui.memory_mut(|m| m.close_popup());
+                                }
+                            }
+                        });
+                        if next_pol != wiz.merge_missing_policy {
+                            wiz.merge_missing_policy = next_pol;
+                            if next_pol == MergeMissingPolicy::Delete {
+                                wiz.create_backup = true;
+                                wiz.merge_delete_confirmed = false;
+                            }
+                            wiz.merge_preview_cache = None;
+                        }
+                    });
+
+                    // 4) Política de erros
+                    ui.vertical(|ui| {
+                        ui.set_width(col_w);
+                        ui.spacing_mut().item_spacing.y = 5.0;
+                        draw_section_label(ui, &ex.error_policy_label, wt);
+                        let cur_lbl = match wiz.error_policy {
+                            ImportErrorPolicy::AbortAll => &ex.err_pol_abort,
+                            ImportErrorPolicy::ImportValidOnly => &ex.err_pol_valid,
+                        };
+                        let mut next_pol = wiz.error_policy;
+                        wiz_dropdown(ui, "xl_mg_err_pol", None, cur_lbl, col_w, wt, pal, |ui| {
+                            for (pol, lbl) in [
+                                (ImportErrorPolicy::AbortAll, &ex.err_pol_abort),
+                                (ImportErrorPolicy::ImportValidOnly, &ex.err_pol_valid),
+                            ] {
+                                if ui.selectable_label(wiz.error_policy == pol, lbl).clicked() {
+                                    next_pol = pol;
+                                    ui.memory_mut(|m| m.close_popup());
+                                }
+                            }
+                        });
+                        wiz.error_policy = next_pol;
+                    });
+                });
+
+                // Camada 4: Backup automático
+                let force_bak = wiz.merge_missing_policy == MergeMissingPolicy::Delete;
+                if force_bak {
+                    wiz.create_backup = true;
+                }
+                ui.add_enabled_ui(!force_bak, |ui| {
+                    wiz_checkbox_pill(ui, &mut wiz.create_backup, &ex.auto_backup_check, wt, pal);
+                });
+            });
+        }
+    }
+}
+
+fn draw_table_header_strip(ui: &mut egui::Ui, cols: &[(&str, f32)], wt: &WizardTheme) {
+    let total_w: f32 =
+        cols.iter().map(|(_, w)| *w).sum::<f32>() + (cols.len().saturating_sub(1) as f32) * 10.0;
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(total_w.max(200.0), 30.0), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(rect, egui::CornerRadius::same(7), wt.subtle_pill_bg);
+    let mut x = rect.left() + 10.0;
+    for (title, w) in cols {
+        let clip = egui::Rect::from_min_max(
+            egui::pos2(x, rect.top()),
+            egui::pos2((x + *w).min(rect.right()), rect.bottom()),
+        );
+        ui.painter().with_clip_rect(clip).text(
+            egui::pos2(x, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            title.to_uppercase(),
+            egui::FontId::proportional(10.5),
+            wt.text_muted,
+        );
+        x += *w + 10.0;
+    }
+}
+
+fn draw_columns_step_body(
+    ui: &mut egui::Ui,
+    wiz: &mut ExcelImportWizardState,
+    doc: &Document,
+    ex: &ExcelStrings,
+    wt: &WizardTheme,
+    pal: &Palette,
+) {
+    draw_wizard_card(ui, wt, |ui| match (wiz.is_multi(), wiz.mode) {
+        (_, ExcelImportMode::Merge) => {
+            let target_fields = wiz
+                .cached_target_fields
+                .as_ref()
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            let active_cnt = wiz.merge_cols.iter().filter(|c| c.include).count();
+            ui.horizontal(|ui| {
+                ui.strong(ex.col_type.as_str());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    draw_count_pill(
+                        ui,
+                        &format!("{active_cnt}/{}", wiz.merge_cols.len()),
+                        active_cnt > 0,
+                        wt,
+                        pal,
+                    );
+                });
+            });
+            draw_table_header_strip(
+                ui,
+                &[
+                    (&ex.import_check, 58.0),
+                    (&ex.allow_update_col, 68.0),
+                    (&ex.source_col, 210.0),
+                    (&ex.action_col, 230.0),
+                    (&ex.col_type, 165.0),
+                ],
+                wt,
+            );
+            for (ci, col) in wiz.merge_cols.iter_mut().enumerate() {
+                let is_key = wiz
+                    .merge_keys
+                    .iter()
+                    .any(|k| k.source_index == col.source_index);
+                let row_bg = if ci % 2 == 1 {
+                    wt.subtle_pill_bg
+                } else {
+                    wt.surface_bg
+                };
+                egui::Frame::new()
+                    .fill(row_bg)
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            ui.allocate_ui(egui::vec2(58.0, 30.0), |ui| {
+                                ui.add_enabled(!is_key, egui::Checkbox::new(&mut col.include, ""));
+                            });
+                            ui.allocate_ui(egui::vec2(68.0, 30.0), |ui| {
+                                ui.add_enabled(
+                                    col.include,
+                                    egui::Checkbox::new(&mut col.allow_update, ""),
+                                );
+                            });
+                            ui.allocate_ui(egui::vec2(210.0, 30.0), |ui| {
+                                ui.horizontal(|ui| {
+                                    draw_source_mono_badge(ui, &col.source_name, wt, pal);
+                                    if is_key {
+                                        draw_count_pill(ui, "🔑", true, wt, pal);
+                                    }
+                                });
+                            });
+                            ui.add_enabled_ui(col.include, |ui| {
+                                let act_lbl = match col.action {
+                                    AppendColumnAction::MapToExisting(fid) => target_fields
+                                        .iter()
+                                        .find(|(id, _, _, _)| *id == fid)
+                                        .map(|(_, n, _, _)| n.clone())
+                                        .unwrap_or_else(|| ex.action_create_new.clone()),
+                                    AppendColumnAction::CreateNewColumn => {
+                                        ex.action_create_new.clone()
+                                    }
+                                    AppendColumnAction::Ignore => ex.action_ignore.clone(),
+                                };
+                                let mut next_act = col.action;
+                                wiz_dropdown(
+                                    ui,
+                                    ("xl_mg_act", ci),
+                                    None,
+                                    &act_lbl,
+                                    230.0,
+                                    wt,
+                                    pal,
+                                    |ui| {
+                                        for (fid, nm, _, _) in &target_fields {
+                                            if ui
+                                                .selectable_label(
+                                                    next_act
+                                                        == AppendColumnAction::MapToExisting(*fid),
+                                                    nm,
+                                                )
+                                                .clicked()
+                                            {
+                                                next_act = AppendColumnAction::MapToExisting(*fid);
+                                                ui.memory_mut(|m| m.close_popup());
+                                            }
+                                        }
+                                        if ui
+                                            .selectable_label(
+                                                next_act == AppendColumnAction::CreateNewColumn,
+                                                &ex.action_create_new,
+                                            )
+                                            .clicked()
+                                        {
+                                            next_act = AppendColumnAction::CreateNewColumn;
+                                            ui.memory_mut(|m| m.close_popup());
+                                        }
+                                        if ui
+                                            .selectable_label(
+                                                next_act == AppendColumnAction::Ignore,
+                                                &ex.action_ignore,
+                                            )
+                                            .clicked()
+                                        {
+                                            next_act = AppendColumnAction::Ignore;
+                                            ui.memory_mut(|m| m.close_popup());
+                                        }
+                                    },
+                                );
+                                col.action = next_act;
+                            });
+                            if let AppendColumnAction::MapToExisting(fid) = col.action {
+                                let is_c = target_fields
+                                    .iter()
+                                    .find(|(id, _, _, _)| *id == fid)
+                                    .is_some_and(|(_, _, is_c, _)| *is_c);
+                                if is_c && col.include {
+                                    let pol_lbl = match col.formula_policy {
+                                        FormulaImportPolicy::KeepFormula => &ex.formula_keep,
+                                        FormulaImportPolicy::ReplaceWithValue => {
+                                            &ex.formula_replace
+                                        }
+                                    };
+                                    let mut next_fpol = col.formula_policy;
+                                    wiz_dropdown(
+                                        ui,
+                                        ("xl_mg_f", ci),
+                                        None,
+                                        pol_lbl,
+                                        165.0,
+                                        wt,
+                                        pal,
+                                        |ui| {
+                                            for (pol, lbl) in [
+                                                (
+                                                    FormulaImportPolicy::KeepFormula,
+                                                    &ex.formula_keep,
+                                                ),
+                                                (
+                                                    FormulaImportPolicy::ReplaceWithValue,
+                                                    &ex.formula_replace,
+                                                ),
+                                            ] {
+                                                if ui
+                                                    .selectable_label(next_fpol == pol, lbl)
+                                                    .clicked()
+                                                {
+                                                    next_fpol = pol;
+                                                    ui.memory_mut(|m| m.close_popup());
+                                                }
+                                            }
+                                        },
+                                    );
+                                    col.formula_policy = next_fpol;
+                                } else {
+                                    ui.allocate_ui(egui::vec2(165.0, 30.0), |ui| {
+                                        ui.label(egui::RichText::new("—").color(wt.text_muted));
+                                    });
+                                }
+                            } else {
+                                ui.allocate_ui(egui::vec2(165.0, 30.0), |ui| {
+                                    ui.label(egui::RichText::new("—").color(wt.text_muted));
+                                });
+                            }
+                        });
+                    });
+            }
+        }
+        (true, ExcelImportMode::NewFile) => {
+            let tab = wiz
+                .active_multi_col_tab
+                .min(wiz.multi_specs.len().saturating_sub(1));
+            let mut updated_name: Option<(usize, String)> = None;
+            if let Some(sp) = wiz.multi_specs.get_mut(tab) {
+                let link_idx = if matches!(sp.role, MultiSourceRole::ChildOfImported { .. })
+                    && !sp.keep_unmatched_link_as_data
+                {
+                    sp.link_source_col_idx
+                } else {
+                    None
+                };
+                let active_cnt = sp
+                    .columns
+                    .iter()
+                    .filter(|c| c.include && link_idx != Some(c.source_index))
+                    .count();
+                ui.horizontal(|ui| {
+                    draw_source_mono_badge(ui, &sp.source.display_name, wt, pal);
+                    ui.label(
+                        egui::RichText::new(&sp.block_name)
+                            .strong()
+                            .color(wt.text_primary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        draw_count_pill(
+                            ui,
+                            &format!("{active_cnt}/{}", sp.columns.len()),
+                            active_cnt > 0,
+                            wt,
+                            pal,
+                        );
+                    });
+                });
+                draw_table_header_strip(
+                    ui,
+                    &[
+                        (&ex.import_check, 62.0),
+                        (&ex.source_col, 220.0),
+                        (&ex.target_col, 230.0),
+                        (&ex.col_type, 180.0),
+                    ],
+                    wt,
+                );
+                for (ci, col) in sp.columns.iter_mut().enumerate() {
+                    let is_link = link_idx == Some(col.source_index);
+                    let row_bg = if ci % 2 == 1 {
+                        wt.subtle_pill_bg
+                    } else {
+                        wt.surface_bg
+                    };
+                    egui::Frame::new()
+                        .fill(row_bg)
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                ui.allocate_ui(egui::vec2(62.0, 30.0), |ui| {
+                                    ui.add_enabled(
+                                        !is_link,
+                                        egui::Checkbox::new(&mut col.include, ""),
+                                    );
+                                });
+                                ui.allocate_ui(egui::vec2(220.0, 30.0), |ui| {
+                                    let src_lbl = if col.source_name.trim().is_empty() {
+                                        format!("({})", col.source_index + 1)
+                                    } else {
+                                        col.source_name.clone()
+                                    };
+                                    ui.horizontal(|ui| {
+                                        draw_source_mono_badge(ui, &src_lbl, wt, pal);
+                                        if is_link {
+                                            draw_count_pill(ui, "🔗", true, wt, pal);
+                                        }
+                                    });
+                                });
+                                ui.add_enabled_ui(!is_link && col.include, |ui| {
+                                    if wiz_styled_text_input(
+                                        ui,
+                                        ("xl_mcol_name_in", tab, ci),
+                                        &mut col.target_name,
+                                        230.0,
+                                        wt,
+                                    )
+                                    .changed()
+                                    {
+                                        updated_name = Some((ci, col.target_name.clone()));
+                                    }
+                                });
+                                ui.add_enabled_ui(!is_link && col.include, |ui| {
+                                    let mut next_ch = col.choice;
+                                    wiz_dropdown(
+                                        ui,
+                                        ("xl_mcol_type", tab, ci),
+                                        None,
+                                        type_choice_label(col.choice, ex),
+                                        180.0,
+                                        wt,
+                                        pal,
+                                        |ui| {
+                                            for &choice in ExcelColumnTypeChoice::all() {
+                                                if ui
+                                                    .selectable_label(
+                                                        next_ch == choice,
+                                                        type_choice_label(choice, ex),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    next_ch = choice;
+                                                    ui.memory_mut(|m| m.close_popup());
+                                                }
+                                            }
+                                        },
+                                    );
+                                    col.choice = next_ch;
+                                });
+                            });
+                        });
+                }
+            }
+            if let Some((ci, nm)) = updated_name {
+                if let Some(opt) = wiz
+                    .multi_col_options
+                    .get_mut(tab)
+                    .and_then(|v| v.get_mut(ci))
+                {
+                    opt.1 = nm;
+                }
+            }
+        }
+        (true, ExcelImportMode::AppendCurrent) => {
+            let tab = wiz
+                .active_multi_col_tab
+                .min(wiz.multi_specs.len().saturating_sub(1));
+            if let Some(sp) = wiz.multi_specs.get_mut(tab) {
+                let target_tid = sp.existing_target_type.unwrap_or(doc.schema.root_type);
+                let target_fields: Vec<(FieldId, String)> = doc
+                    .schema
+                    .type_def(target_tid)
+                    .map(|td| td.scalar_fields().map(|f| (f.id, f.name.clone())).collect())
+                    .unwrap_or_default();
+                let link_idx = sp.link_source_col_idx;
+                let active_cnt = sp
+                    .append_columns
+                    .iter()
+                    .filter(|c| c.include && link_idx != Some(c.source_index))
+                    .count();
+                ui.horizontal(|ui| {
+                    draw_source_mono_badge(ui, &sp.source.display_name, wt, pal);
+                    ui.label(
+                        egui::RichText::new(&sp.block_name)
+                            .strong()
+                            .color(wt.text_primary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        draw_count_pill(
+                            ui,
+                            &format!("{active_cnt}/{}", sp.append_columns.len()),
+                            active_cnt > 0,
+                            wt,
+                            pal,
+                        );
+                    });
+                });
+                draw_table_header_strip(
+                    ui,
+                    &[
+                        (&ex.import_check, 62.0),
+                        (&ex.source_col, 260.0),
+                        (&ex.action_col, 280.0),
+                    ],
+                    wt,
+                );
+                for (ci, col) in sp.append_columns.iter_mut().enumerate() {
+                    let is_link = link_idx == Some(col.source_index);
+                    let row_bg = if ci % 2 == 1 {
+                        wt.subtle_pill_bg
+                    } else {
+                        wt.surface_bg
+                    };
+                    egui::Frame::new()
+                        .fill(row_bg)
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                ui.allocate_ui(egui::vec2(62.0, 30.0), |ui| {
+                                    ui.add_enabled(
+                                        !is_link,
+                                        egui::Checkbox::new(&mut col.include, ""),
+                                    );
+                                });
+                                ui.allocate_ui(egui::vec2(260.0, 30.0), |ui| {
+                                    ui.horizontal(|ui| {
+                                        draw_source_mono_badge(ui, &col.source_name, wt, pal);
+                                        if is_link {
+                                            draw_count_pill(ui, "🔗", true, wt, pal);
+                                        }
+                                    });
+                                });
+                                ui.add_enabled_ui(!is_link && col.include, |ui| {
+                                    let lbl = match col.action {
+                                        AppendColumnAction::MapToExisting(fid) => target_fields
+                                            .iter()
+                                            .find(|(id, _)| *id == fid)
+                                            .map(|(_, n)| n.clone())
+                                            .unwrap_or_else(|| ex.action_create_new.clone()),
+                                        AppendColumnAction::CreateNewColumn => {
+                                            ex.action_create_new.clone()
+                                        }
+                                        AppendColumnAction::Ignore => ex.action_ignore.clone(),
+                                    };
+                                    let mut next_act = col.action;
+                                    wiz_dropdown(
+                                        ui,
+                                        ("xl_mact", tab, ci),
+                                        None,
+                                        &lbl,
+                                        280.0,
+                                        wt,
+                                        pal,
+                                        |ui| {
+                                            for (fid, nm) in &target_fields {
+                                                if ui
+                                                    .selectable_label(
+                                                        next_act
+                                                            == AppendColumnAction::MapToExisting(
+                                                                *fid,
+                                                            ),
+                                                        nm,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    next_act =
+                                                        AppendColumnAction::MapToExisting(*fid);
+                                                    ui.memory_mut(|m| m.close_popup());
+                                                }
+                                            }
+                                            if ui
+                                                .selectable_label(
+                                                    next_act == AppendColumnAction::CreateNewColumn,
+                                                    &ex.action_create_new,
+                                                )
+                                                .clicked()
+                                            {
+                                                next_act = AppendColumnAction::CreateNewColumn;
+                                                ui.memory_mut(|m| m.close_popup());
+                                            }
+                                            if ui
+                                                .selectable_label(
+                                                    next_act == AppendColumnAction::Ignore,
+                                                    &ex.action_ignore,
+                                                )
+                                                .clicked()
+                                            {
+                                                next_act = AppendColumnAction::Ignore;
+                                                ui.memory_mut(|m| m.close_popup());
+                                            }
+                                        },
+                                    );
+                                    col.action = next_act;
+                                });
+                            });
+                        });
+                }
+            }
+        }
+        (false, ExcelImportMode::NewFile) => {
+            if let Some(prev) = &mut wiz.preview {
+                ui.horizontal(|ui| {
+                    ui.strong(wiz.root_block_name.as_str());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        draw_count_pill(
+                            ui,
+                            &format!("{} col(s)", prev.columns.len()),
+                            true,
+                            wt,
+                            pal,
+                        );
+                    });
+                });
+                draw_table_header_strip(
+                    ui,
+                    &[
+                        (&ex.source_col, 240.0),
+                        (&ex.target_col, 250.0),
+                        (&ex.col_type, 200.0),
+                    ],
+                    wt,
+                );
+                for (ci, col) in prev.columns.iter_mut().enumerate() {
+                    let row_bg = if ci % 2 == 1 {
+                        wt.subtle_pill_bg
+                    } else {
+                        wt.surface_bg
+                    };
+                    egui::Frame::new()
+                        .fill(row_bg)
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                ui.allocate_ui(egui::vec2(240.0, 30.0), |ui| {
+                                    let lbl = if col.source_name.trim().is_empty() {
+                                        format!("({})", col.source_index + 1)
+                                    } else {
+                                        col.source_name.clone()
+                                    };
+                                    draw_source_mono_badge(ui, &lbl, wt, pal);
+                                });
+                                wiz_styled_text_input(
+                                    ui,
+                                    ("xl_scol_name_in", ci),
+                                    &mut col.target_name,
+                                    250.0,
+                                    wt,
+                                );
+                                let mut next_ch = col.choice;
+                                wiz_dropdown(
+                                    ui,
+                                    ("xl_col_type", ci),
+                                    None,
+                                    type_choice_label(col.choice, ex),
+                                    200.0,
+                                    wt,
+                                    pal,
+                                    |ui| {
+                                        for &choice in ExcelColumnTypeChoice::all() {
+                                            if ui
+                                                .selectable_label(
+                                                    next_ch == choice,
+                                                    type_choice_label(choice, ex),
+                                                )
+                                                .clicked()
+                                            {
+                                                next_ch = choice;
+                                                ui.memory_mut(|m| m.close_popup());
+                                            }
+                                        }
+                                    },
+                                );
+                                col.choice = next_ch;
+                            });
+                        });
+                }
+            }
+        }
+        (false, ExcelImportMode::AppendCurrent) => {
+            let target_fields = wiz
+                .cached_target_fields
+                .as_ref()
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            let active_cnt = wiz.append_mappings.iter().filter(|c| c.include).count();
+            ui.horizontal_wrapped(|ui| {
+                if wiz_small_action_button(ui, &ex.select_all_cols, wt).clicked() {
+                    for c in &mut wiz.append_mappings {
+                        c.include = true;
+                        if c.action == AppendColumnAction::Ignore {
+                            c.action = AppendColumnAction::CreateNewColumn;
+                        }
+                    }
+                }
+                if wiz_small_action_button(ui, &ex.deselect_all_cols, wt).clicked() {
+                    for c in &mut wiz.append_mappings {
+                        c.include = false;
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    draw_count_pill(
+                        ui,
+                        &format!("{active_cnt}/{}", wiz.append_mappings.len()),
+                        active_cnt > 0,
+                        wt,
+                        pal,
+                    );
+                });
+            });
+            let formula_col_count = wiz
+                .append_mappings
+                .iter()
+                .filter(|c| {
+                    c.include
+                        && matches!(
+                            c.action,
+                            AppendColumnAction::MapToExisting(fid)
+                                if target_fields
+                                    .iter()
+                                    .find(|(id, _, _, _)| *id == fid)
+                                    .is_some_and(|(_, _, is_c, _)| *is_c)
+                        )
+                })
+                .count();
+            if formula_col_count > 0 {
+                wiz_checkbox_pill(
+                    ui,
+                    &mut wiz.replace_all_formulas,
+                    &fmt1(&ex.replace_all_formulas, formula_col_count),
+                    wt,
+                    pal,
+                );
+            }
+            draw_table_header_strip(
+                ui,
+                &[
+                    (&ex.import_check, 62.0),
+                    (&ex.source_col, 220.0),
+                    (&ex.action_col, 240.0),
+                    (&ex.col_type, 180.0),
+                ],
+                wt,
+            );
+            for (ci, col) in wiz.append_mappings.iter_mut().enumerate() {
+                let row_bg = if ci % 2 == 1 {
+                    wt.subtle_pill_bg
+                } else {
+                    wt.surface_bg
+                };
+                egui::Frame::new()
+                    .fill(row_bg)
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            ui.allocate_ui(egui::vec2(62.0, 30.0), |ui| {
+                                ui.checkbox(&mut col.include, "");
+                            });
+                            ui.allocate_ui(egui::vec2(220.0, 30.0), |ui| {
+                                let lbl = if col.source_name.trim().is_empty() {
+                                    format!("({})", col.source_index + 1)
+                                } else {
+                                    col.source_name.clone()
+                                };
+                                draw_source_mono_badge(ui, &lbl, wt, pal);
+                            });
+                            ui.add_enabled_ui(col.include, |ui| {
+                                let cur_action_lbl = match col.action {
+                                    AppendColumnAction::MapToExisting(fid) => target_fields
+                                        .iter()
+                                        .find(|(id, _, _, _)| *id == fid)
+                                        .map(|(_, nm, is_c, is_m)| {
+                                            if *is_c {
+                                                format!("{nm} [{}]", ex.formula_col_badge)
+                                            } else if *is_m {
+                                                format!("{nm} [{}]", ex.mixed_col_badge)
+                                            } else {
+                                                nm.clone()
+                                            }
+                                        })
+                                        .unwrap_or_else(|| ex.action_create_new.clone()),
+                                    AppendColumnAction::CreateNewColumn => {
+                                        ex.action_create_new.clone()
+                                    }
+                                    AppendColumnAction::Ignore => ex.action_ignore.clone(),
+                                };
+                                let mut next_act = col.action;
+                                wiz_dropdown(
+                                    ui,
+                                    ("xl_act", ci),
+                                    None,
+                                    &cur_action_lbl,
+                                    240.0,
+                                    wt,
+                                    pal,
+                                    |ui| {
+                                        for (fid, nm, is_c, is_m) in &target_fields {
+                                            let lbl = if *is_c {
+                                                format!("{nm} [{}]", ex.formula_col_badge)
+                                            } else if *is_m {
+                                                format!("{nm} [{}]", ex.mixed_col_badge)
+                                            } else {
+                                                nm.clone()
+                                            };
+                                            if ui
+                                                .selectable_label(
+                                                    next_act
+                                                        == AppendColumnAction::MapToExisting(*fid),
+                                                    lbl,
+                                                )
+                                                .clicked()
+                                            {
+                                                next_act = AppendColumnAction::MapToExisting(*fid);
+                                                ui.memory_mut(|m| m.close_popup());
+                                            }
+                                        }
+                                        if ui
+                                            .selectable_label(
+                                                next_act == AppendColumnAction::CreateNewColumn,
+                                                &ex.action_create_new,
+                                            )
+                                            .clicked()
+                                        {
+                                            next_act = AppendColumnAction::CreateNewColumn;
+                                            ui.memory_mut(|m| m.close_popup());
+                                        }
+                                        if ui
+                                            .selectable_label(
+                                                next_act == AppendColumnAction::Ignore,
+                                                &ex.action_ignore,
+                                            )
+                                            .clicked()
+                                        {
+                                            next_act = AppendColumnAction::Ignore;
+                                            ui.memory_mut(|m| m.close_popup());
+                                        }
+                                    },
+                                );
+                                col.action = next_act;
+                            });
+
+                            if let AppendColumnAction::MapToExisting(fid) = col.action {
+                                let is_c = target_fields
+                                    .iter()
+                                    .find(|(id, _, _, _)| *id == fid)
+                                    .is_some_and(|(_, _, is_c, _)| *is_c);
+                                if is_c && col.include && !wiz.replace_all_formulas {
+                                    let pol_lbl = match col.formula_policy {
+                                        FormulaImportPolicy::KeepFormula => &ex.formula_keep,
+                                        FormulaImportPolicy::ReplaceWithValue => {
+                                            &ex.formula_replace
+                                        }
+                                    };
+                                    let mut next_fpol = col.formula_policy;
+                                    wiz_dropdown(
+                                        ui,
+                                        ("xl_fpol", ci),
+                                        None,
+                                        pol_lbl,
+                                        180.0,
+                                        wt,
+                                        pal,
+                                        |ui| {
+                                            for (pol, lbl) in [
+                                                (
+                                                    FormulaImportPolicy::KeepFormula,
+                                                    &ex.formula_keep,
+                                                ),
+                                                (
+                                                    FormulaImportPolicy::ReplaceWithValue,
+                                                    &ex.formula_replace,
+                                                ),
+                                            ] {
+                                                if ui
+                                                    .selectable_label(next_fpol == pol, lbl)
+                                                    .clicked()
+                                                {
+                                                    next_fpol = pol;
+                                                    ui.memory_mut(|m| m.close_popup());
+                                                }
+                                            }
+                                        },
+                                    );
+                                    col.formula_policy = next_fpol;
+                                } else {
+                                    ui.allocate_ui(egui::vec2(180.0, 30.0), |ui| {
+                                        ui.label(egui::RichText::new("—").color(wt.text_muted));
+                                    });
+                                }
+                            } else if col.include
+                                && col.action == AppendColumnAction::CreateNewColumn
+                            {
+                                let mut next_ch = col.choice;
+                                wiz_dropdown(
+                                    ui,
+                                    ("xl_ntype", ci),
+                                    None,
+                                    type_choice_label(col.choice, ex),
+                                    180.0,
+                                    wt,
+                                    pal,
+                                    |ui| {
+                                        for &choice in ExcelColumnTypeChoice::all() {
+                                            if ui
+                                                .selectable_label(
+                                                    next_ch == choice,
+                                                    type_choice_label(choice, ex),
+                                                )
+                                                .clicked()
+                                            {
+                                                next_ch = choice;
+                                                ui.memory_mut(|m| m.close_popup());
+                                            }
+                                        }
+                                    },
+                                );
+                                col.choice = next_ch;
+                            } else {
+                                ui.allocate_ui(egui::vec2(180.0, 30.0), |ui| {
+                                    ui.label(egui::RichText::new("—").color(wt.text_muted));
+                                });
+                            }
+                        });
+                    });
+            }
         }
     });
 }
 
-fn draw_multi_tree_preview(ui: &mut egui::Ui, specs: &[MultiSourceSpec], pal: &Palette) {
-    fn draw_node(
-        ui: &mut egui::Ui,
-        specs: &[MultiSourceSpec],
-        idx: usize,
-        depth: usize,
-        pal: &Palette,
-    ) {
-        let sp = &specs[idx];
-        let col_cnt = sp
-            .columns
-            .iter()
-            .filter(|c| c.include && sp.link_source_col_idx != Some(c.source_index))
-            .count();
-        ui.horizontal(|ui| {
-            ui.add_space(depth as f32 * 18.0);
-            let txt = format!("• {} ({} cols)", sp.block_name, col_cnt);
-            if depth == 0 {
-                ui.label(egui::RichText::new(txt).strong().color(pal.text_accent));
-            } else {
-                ui.label(txt);
-            }
+fn draw_sample_preview_table(
+    ui: &mut egui::Ui,
+    prev: &ExcelSheetPreview,
+    ex: &ExcelStrings,
+    wt: &WizardTheme,
+    pal: &Palette,
+) {
+    ui.horizontal(|ui| {
+        ui.strong(prev.sheet_name.as_str());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            draw_count_pill(
+                ui,
+                &fmt1(&ex.preview_rows_info, prev.total_data_rows),
+                true,
+                wt,
+                pal,
+            );
         });
-        for (ci, child) in specs.iter().enumerate() {
-            if matches!(child.role, MultiSourceRole::ChildOfImported { parent_source_idx } if parent_source_idx == idx)
-            {
-                draw_node(ui, specs, ci, depth + 1, pal);
+    });
+    egui::ScrollArea::both()
+        .id_salt(("xl_sample_table_scroll", &prev.sheet_name))
+        .max_height(260.0)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            egui::Grid::new(("xl_sample_grid", &prev.sheet_name))
+                .num_columns(prev.columns.len().max(1))
+                .striped(true)
+                .spacing([14.0, 6.0])
+                .show(ui, |ui| {
+                    for col in &prev.columns {
+                        egui::Frame::new()
+                            .fill(wt.subtle_pill_bg)
+                            .corner_radius(egui::CornerRadius::same(5))
+                            .inner_margin(egui::Margin::symmetric(8, 4))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(&col.target_name)
+                                        .size(pal.fonts.small)
+                                        .color(wt.text_primary)
+                                        .strong(),
+                                );
+                            });
+                    }
+                    ui.end_row();
+                    for row in &prev.sample_rows {
+                        for cell in row {
+                            ui.label(
+                                egui::RichText::new(cell)
+                                    .size(pal.fonts.small)
+                                    .color(wt.text_primary),
+                            );
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_preview_step_body(
+    ui: &mut egui::Ui,
+    wiz: &mut ExcelImportWizardState,
+    app: &mut EditorApp,
+    ex: &ExcelStrings,
+    is_en: bool,
+    has_dirty: bool,
+    wt: &WizardTheme,
+    pal: &Palette,
+) {
+    if wiz.is_multi() && wiz.mode != ExcelImportMode::Merge && !wiz.multi_specs.is_empty() {
+        let root_cnt = wiz
+            .multi_specs
+            .iter()
+            .filter(|s| matches!(s.role, MultiSourceRole::Root))
+            .count();
+        let child_cnt = wiz.multi_specs.len().saturating_sub(root_cnt);
+        let tree_order = compute_multi_tree_order(&wiz.multi_specs);
+
+        // Card 1: Resumo visual da árvore hierárquica
+        draw_wizard_card(ui, wt, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong(fmt2(&ex.tree_preview_label, root_cnt, child_cnt));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    draw_count_pill(
+                        ui,
+                        &format!("{} bloco(s)", wiz.multi_specs.len()),
+                        true,
+                        wt,
+                        pal,
+                    );
+                });
+            });
+
+            let mut nodes: Vec<RenderedTreeNode> = Vec::with_capacity(tree_order.len());
+            let row_base_w = ui.available_width().max(380.0);
+            for &(spec_idx, depth, parent_opt) in &tree_order {
+                let sp = &wiz.multi_specs[spec_idx];
+                let col_cnt = sp
+                    .columns
+                    .iter()
+                    .filter(|c| c.include && sp.link_source_col_idx != Some(c.source_index))
+                    .count();
+                let badge = sp
+                    .source
+                    .table_name
+                    .clone()
+                    .unwrap_or_else(|| sp.source.display_name.clone());
+                let is_root = matches!(sp.role, MultiSourceRole::Root);
+                let indent = (depth.min(6) as f32) * 28.0;
+                let mini_w = (row_base_w - indent - 26.0).max(240.0);
+                let row_resp = ui.horizontal(|ui| {
+                    if indent > 0.0 {
+                        ui.add_space(indent);
+                    }
+                    let fr = egui::Frame::new()
+                        .fill(if is_root {
+                            wt.subtle_pill_bg
+                        } else {
+                            wt.surface_bg
+                        })
+                        .stroke(egui::Stroke::new(1.0_f32, wt.border))
+                        .corner_radius(egui::CornerRadius::same(10))
+                        .inner_margin(egui::Margin {
+                            left: if is_root { 18 } else { 14 },
+                            right: 14,
+                            top: 10,
+                            bottom: 10,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(mini_w);
+                            ui.horizontal(|ui| {
+                                draw_source_mono_badge(ui, &badge, wt, pal);
+                                ui.label(
+                                    egui::RichText::new(&sp.block_name)
+                                        .strong()
+                                        .color(wt.text_primary),
+                                );
+                                draw_count_pill(ui, &format!("{col_cnt} col(s)"), is_root, wt, pal);
+                                if !is_root {
+                                    let val_sum = wiz
+                                        .multi_link_summaries
+                                        .get(spec_idx)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    let has_cols = sp.link_source_col_idx.is_some()
+                                        && sp.parent_key_col_idx.is_some();
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            draw_link_status_pill(
+                                                ui, &val_sum, has_cols, ex, wt, pal,
+                                            );
+                                        },
+                                    );
+                                }
+                            });
+                        });
+                    if is_root {
+                        paint_root_left_stripe(ui.painter(), fr.response.rect, wt.accent);
+                    }
+                    fr.response.rect
+                });
+                let rect = row_resp.inner;
+                nodes.push(RenderedTreeNode {
+                    spec_idx,
+                    parent_spec_idx: parent_opt,
+                    card_rect: rect,
+                    header_y: rect.center().y,
+                });
             }
+            paint_tree_connectors(ui.painter(), &nodes, wt.tree_line);
+        });
+
+        // Card 2: Amostra de linhas por tabela (dados já em memória)
+        if !wiz.multi_previews.is_empty() {
+            draw_wizard_card(ui, wt, |ui| {
+                let tab_labels: Vec<String> = tree_order
+                    .iter()
+                    .map(|&(si, depth, _)| {
+                        let nm = &wiz.multi_specs[si].block_name;
+                        if depth == 0 {
+                            nm.clone()
+                        } else {
+                            format!("↳ {nm}")
+                        }
+                    })
+                    .collect();
+                let tab_refs: Vec<&str> = tab_labels.iter().map(String::as_str).collect();
+                let mut active_pos = tree_order
+                    .iter()
+                    .position(|(si, _, _)| *si == wiz.active_multi_preview_tab)
+                    .unwrap_or(0);
+                egui::ScrollArea::horizontal()
+                    .id_salt("xl_prev_tabs_hscroll")
+                    .show(ui, |ui| {
+                        wiz_segmented_tabs(
+                            ui,
+                            "xl_prev_seg_tabs",
+                            &tab_refs,
+                            &mut active_pos,
+                            wt,
+                            pal,
+                        );
+                    });
+                if let Some(&(si, _, _)) = tree_order.get(active_pos) {
+                    wiz.active_multi_preview_tab = si;
+                    if let Some(prev) = wiz.multi_previews.get(si) {
+                        draw_sample_preview_table(ui, prev, ex, wt, pal);
+                    }
+                }
+            });
         }
+    } else if let Some(prev) = &wiz.preview {
+        draw_wizard_card(ui, wt, |ui| {
+            draw_sample_preview_table(ui, prev, ex, wt, pal);
+        });
     }
-    for (i, sp) in specs.iter().enumerate() {
-        if matches!(sp.role, MultiSourceRole::Root) {
-            draw_node(ui, specs, i, 0, pal);
+
+    if !wiz.is_multi() && wiz.mode == ExcelImportMode::AppendCurrent {
+        let mapped_candidates: Vec<(usize, String, FieldId, ExcelColumnTypeChoice)> = wiz
+            .append_mappings
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, c)| match c.action {
+                AppendColumnAction::MapToExisting(fid) if c.include => {
+                    Some((idx, c.target_name.clone(), fid, c.choice))
+                }
+                _ => None,
+            })
+            .collect();
+        if !mapped_candidates.is_empty() {
+            draw_wizard_card(ui, wt, |ui| {
+                draw_section_label(ui, &ex.dup_check_label, wt);
+                let cur_dup_lbl = wiz
+                    .dup_check_col_idx
+                    .and_then(|i| mapped_candidates.iter().find(|(mi, _, _, _)| *mi == i))
+                    .map(|(_, nm, _, _)| nm.as_str())
+                    .unwrap_or(ex.dup_check_none.as_str());
+                let mut chosen: Option<Option<(usize, FieldId, ExcelColumnTypeChoice)>> = None;
+                wiz_dropdown(
+                    ui,
+                    "xl_dup_check_col",
+                    None,
+                    cur_dup_lbl,
+                    280.0,
+                    wt,
+                    pal,
+                    |ui| {
+                        if ui
+                            .selectable_label(wiz.dup_check_col_idx.is_none(), &ex.dup_check_none)
+                            .clicked()
+                        {
+                            chosen = Some(None);
+                            ui.memory_mut(|m| m.close_popup());
+                        }
+                        for (mi, nm, fid, ch) in &mapped_candidates {
+                            if ui
+                                .selectable_label(wiz.dup_check_col_idx == Some(*mi), nm)
+                                .clicked()
+                            {
+                                chosen = Some(Some((*mi, *fid, *ch)));
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                        }
+                    },
+                );
+                if let Some(opt) = chosen {
+                    match opt {
+                        None => {
+                            wiz.dup_check_col_idx = None;
+                            wiz.dup_check_count = 0;
+                        }
+                        Some((mi, fid, ch)) => {
+                            wiz.dup_check_col_idx = Some(mi);
+                            wiz.dup_check_count =
+                                count_append_key_duplicates(&AppendDuplicateCheck {
+                                    doc: &app.document,
+                                    path: &wiz.file_path,
+                                    sheet_name: wiz.selected_sheet_name(),
+                                    has_header: wiz.has_header,
+                                    header_row_1based: wiz.parsed_header_row(),
+                                    source_col_index: wiz.append_mappings[mi].source_index,
+                                    target_type: wiz.target_type,
+                                    target_field: fid,
+                                    choice: ch,
+                                });
+                        }
+                    }
+                }
+                if wiz.dup_check_count > 0 {
+                    draw_info_banner(
+                        ui,
+                        &fmt2(&ex.dup_found_warn, wiz.dup_check_count, cur_dup_lbl),
+                        true,
+                        wt,
+                        pal,
+                    );
+                    if wiz_small_action_button(ui, &ex.switch_to_merge, wt).clicked() {
+                        switch_append_to_merge(wiz, &app.document);
+                    }
+                }
+            });
         }
+    } else if wiz.mode == ExcelImportMode::Merge {
+        if let Some(m) = wiz.merge_preview_cache.clone() {
+            draw_wizard_card(ui, wt, |ui| {
+                let summary_txt = fmt3(&ex.merge_summary_fmt, m.inserted, m.updated, m.deleted)
+                    .replace("{3}", &m.error_count.to_string());
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(summary_txt);
+                    draw_count_pill(ui, &format!("+{} novo(s)", m.inserted), true, wt, pal);
+                    draw_count_pill(ui, &format!("~{} atual.", m.updated), false, wt, pal);
+                    draw_count_pill(ui, &format!("-{} excl.", m.deleted), false, wt, pal);
+                    if m.error_count > 0 {
+                        draw_count_pill(ui, &format!("{} erro(s)", m.error_count), false, wt, pal);
+                    }
+                });
+                wiz_checkbox_pill(
+                    ui,
+                    &mut wiz.highlight_merge_changes,
+                    &ex.highlight_changes_check,
+                    wt,
+                    pal,
+                );
+                if m.delete_half_count_warning {
+                    draw_info_banner(ui, &ex.merge_delete_half_warn, true, wt, pal);
+                }
+                if wiz.merge_missing_policy == MergeMissingPolicy::Delete {
+                    if !m.delete_safeguard_ok {
+                        draw_info_banner(
+                            ui,
+                            "Exclusão bloqueada: chave vazia ou duplicada na planilha.",
+                            true,
+                            wt,
+                            pal,
+                        );
+                    } else {
+                        let c_lbl = fmt2(&ex.merge_delete_confirm, m.deleted, m.deleted_children);
+                        wiz_checkbox_pill(ui, &mut wiz.merge_delete_confirmed, &c_lbl, wt, pal);
+                    }
+                }
+                if !m.validation_errors.is_empty() {
+                    ui.horizontal(|ui| {
+                        draw_info_banner(
+                            ui,
+                            &format!("{} erro(s) de validação", m.validation_errors.len()),
+                            true,
+                            wt,
+                            pal,
+                        );
+                        if wiz_small_action_button(ui, &ex.export_errors_csv, wt).clicked() {
+                            if let Some(sp) = app
+                                .new_file_dialog()
+                                .set_file_name("erros-importacao.csv")
+                                .add_filter("CSV", &["csv"])
+                                .save_file()
+                            {
+                                let csv = validation_errors_to_csv(
+                                    &m.validation_errors,
+                                    if is_en { ',' } else { ';' },
+                                );
+                                let _ = std::fs::write(sp, csv);
+                            }
+                        }
+                    });
+                    egui::ScrollArea::vertical()
+                        .max_height(100.0)
+                        .show(ui, |ui| {
+                            for ve in m.validation_errors.iter().take(25) {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "L{}: {} = '{}' ({})",
+                                        ve.row_1based, ve.col_name, ve.raw_value, ve.reason
+                                    ))
+                                    .size(pal.fonts.small)
+                                    .color(wt.text_primary),
+                                );
+                            }
+                        });
+                } else if !m.diffs.is_empty() {
+                    egui::ScrollArea::vertical()
+                        .max_height(110.0)
+                        .show(ui, |ui| {
+                            for d in m.diffs.iter().take(25) {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "L{} [{}] {}: '{}' → '{}'",
+                                        d.row_1based,
+                                        d.block_name,
+                                        d.col_name,
+                                        d.old_value,
+                                        d.new_value
+                                    ))
+                                    .size(pal.fonts.small)
+                                    .color(wt.text_primary),
+                                );
+                            }
+                        });
+                }
+            });
+        }
+    } else if has_dirty && !wiz.dirty_confirmed {
+        draw_wizard_card(ui, wt, |ui| {
+            draw_info_banner(ui, &ex.unsaved_confirm, true, wt, pal);
+            wiz_checkbox_pill(ui, &mut wiz.dirty_confirmed, &ex.finish_import, wt, pal);
+        });
     }
 }
 
-fn load_origin_previews(wiz: &mut ExcelImportWizardState, doc: &Document, fallback_col: &str) {
-    let header_row = wiz.parsed_header_row();
-    let checked_indices: Vec<usize> = wiz
-        .source_checked
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &c)| c.then_some(i))
-        .collect();
-    if checked_indices.is_empty() {
-        return;
-    }
+fn draw_running_step_body(
+    ui: &mut egui::Ui,
+    wiz: &ExcelImportWizardState,
+    ex: &ExcelStrings,
+    wt: &WizardTheme,
+    pal: &Palette,
+) {
+    let (done, total) = wiz.progress;
+    let frac = (done as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+    let frame_resp = egui::Frame::new()
+        .fill(wt.surface_bg)
+        .stroke(egui::Stroke::new(1.0_f32, wt.border))
+        .corner_radius(egui::CornerRadius::same(12))
+        .inner_margin(egui::Margin {
+            left: 22,
+            right: 18,
+            top: 16,
+            bottom: 16,
+        })
+        .show(ui, |ui| {
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_width((ui.available_width()).max(240.0));
+                draw_progress_bar_styled(ui, frac, &fmt2(&ex.processing, done, total), wt, pal);
+            });
+        });
+    paint_root_left_stripe(ui.painter(), frame_resp.response.rect, wt.accent);
+}
 
-    if checked_indices.len() == 1 {
-        let idx = checked_indices[0];
-        wiz.selected_sheet_idx = idx;
-        wiz.multi_specs.clear();
-        wiz.dirty_notes.clear();
-        let src = &wiz.sources[idx].source;
-        if src.kind == ExcelSourceKind::Sheet {
-            match preview_excel_sheet_dirty(
-                &wiz.file_path,
+fn draw_done_step_body(
+    ui: &mut egui::Ui,
+    wiz: &mut ExcelImportWizardState,
+    app: &mut EditorApp,
+    ex: &ExcelStrings,
+    is_en: bool,
+    wt: &WizardTheme,
+    pal: &Palette,
+) {
+    let frame_resp = egui::Frame::new()
+        .fill(wt.surface_bg)
+        .stroke(egui::Stroke::new(1.0_f32, wt.border))
+        .corner_radius(egui::CornerRadius::same(12))
+        .inner_margin(egui::Margin {
+            left: 22,
+            right: 18,
+            top: 16,
+            bottom: 16,
+        })
+        .show(ui, |ui| {
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_width((ui.available_width()).max(240.0));
+                ui.spacing_mut().item_spacing.y = 10.0;
+                if let Some((rows, cols)) = wiz.summary_new {
+                    ui.horizontal(|ui| {
+                        draw_count_pill(ui, "✓", true, wt, pal);
+                        ui.label(
+                            egui::RichText::new(fmt2(&ex.imp_summary, rows, cols))
+                                .color(wt.accent)
+                                .strong(),
+                        );
+                    });
+                }
+                if let Some((rows, new_cols)) = wiz.summary_append {
+                    ui.horizontal(|ui| {
+                        draw_count_pill(ui, "✓", true, wt, pal);
+                        ui.label(
+                            egui::RichText::new(fmt2(&ex.append_summary, rows, new_cols))
+                                .color(wt.accent)
+                                .strong(),
+                        );
+                    });
+                }
+                if let Some(m) = &wiz.summary_merge {
+                    let summary_txt = fmt3(&ex.merge_summary_fmt, m.inserted, m.updated, m.deleted)
+                        .replace("{3}", &m.error_count.to_string());
+                    ui.horizontal(|ui| {
+                        draw_count_pill(ui, "✓", true, wt, pal);
+                        ui.label(egui::RichText::new(summary_txt).color(wt.accent).strong());
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        if !m.diffs.is_empty()
+                            && wiz_small_action_button(ui, &ex.export_diffs_csv, wt).clicked()
+                        {
+                            if let Some(sp) = app
+                                .new_file_dialog()
+                                .set_file_name("diferencas-mesclagem.csv")
+                                .add_filter("CSV", &["csv"])
+                                .save_file()
+                            {
+                                let csv =
+                                    merge_diffs_to_csv(&m.diffs, if is_en { ',' } else { ';' });
+                                let _ = std::fs::write(sp, csv);
+                            }
+                        }
+                        if !m.validation_errors.is_empty()
+                            && wiz_small_action_button(ui, &ex.export_errors_csv, wt).clicked()
+                        {
+                            if let Some(sp) = app
+                                .new_file_dialog()
+                                .set_file_name("erros-importacao.csv")
+                                .add_filter("CSV", &["csv"])
+                                .save_file()
+                            {
+                                let csv = validation_errors_to_csv(
+                                    &m.validation_errors,
+                                    if is_en { ',' } else { ';' },
+                                );
+                                let _ = std::fs::write(sp, csv);
+                            }
+                        }
+                        if app.history.can_undo()
+                            && wiz_small_action_button(ui, &ex.undo_import_btn, wt).clicked()
+                        {
+                            app.undo();
+                        }
+                    });
+                } else if wiz.summary_append.is_some()
+                    && app.history.can_undo()
+                    && wiz_small_action_button(ui, &ex.undo_import_btn, wt).clicked()
+                {
+                    app.undo();
+                }
+                for w in &wiz.warnings {
+                    draw_info_banner(ui, w, false, wt, pal);
+                }
+            });
+        });
+    paint_root_left_stripe(ui.painter(), frame_resp.response.rect, wt.accent);
+
+    draw_wizard_card(ui, wt, |ui| {
+        draw_section_label(ui, &ex.profile_section, wt);
+        if wiz.profile_name_buf.is_empty() {
+            wiz.profile_name_buf = app
+                .document
+                .schema
+                .type_def(wiz.target_type)
+                .map(|t| format!("Perfil {}", t.name))
+                .unwrap_or_else(|| "Perfil Excel".to_string());
+        }
+        ui.horizontal_wrapped(|ui| {
+            wiz_inline_prefixed_text_edit(
+                ui,
+                "xl_done_profile_name",
+                &ex.card_name_prefix,
+                &mut wiz.profile_name_buf,
+                220.0,
+                wt,
+                pal,
+            );
+            if wiz_small_action_button(ui, &ex.profile_save_btn, wt).clicked()
+                && !wiz.profile_name_buf.trim().is_empty()
+            {
+                let cfg = snapshot_wizard_profile(wiz, &app.document);
+                let tname = app
+                    .document
+                    .schema
+                    .type_def(wiz.target_type)
+                    .map(|t| t.name.clone())
+                    .unwrap_or_default();
+                app.save_import_profile(&wiz.profile_name_buf, &tname, &cfg);
+            }
+            if wiz_small_action_button(ui, &ex.profile_export_json, wt).clicked() {
+                let cfg = snapshot_wizard_profile(wiz, &app.document);
+                if let Ok(raw) = export_profile_json(&cfg) {
+                    if let Some(jp) = app
+                        .new_file_dialog()
+                        .set_file_name("perfil-importacao.json")
+                        .add_filter("JSON", &["json"])
+                        .save_file()
+                    {
+                        let _ = std::fs::write(jp, raw);
+                    }
+                }
+            }
+        });
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_origin_data(
+    file_path: &Path,
+    checked_sources: &[ExcelSourceInfo],
+    has_header: bool,
+    header_row: Option<usize>,
+    dirty_opts: &DirtySheetOptions,
+    fallback_col: &str,
+    root_type: TypeId,
+) -> Result<PreparedOriginData, String> {
+    if checked_sources.is_empty() {
+        return Err("Nenhuma origem selecionada.".to_string());
+    }
+    if checked_sources.len() == 1 {
+        let src = &checked_sources[0].source;
+        let mut dirty_notes = Vec::new();
+        let single_preview = if src.kind == ExcelSourceKind::Sheet {
+            let extras = preview_excel_sheet_dirty(
+                file_path,
                 &src.sheet_name,
-                wiz.has_header,
+                has_header,
                 header_row,
                 fallback_col,
-                &wiz.dirty_opts,
-            ) {
-                Ok(extras) => {
-                    wiz.preview_error = None;
-                    if extras.merged_cells_expanded > 0 {
-                        wiz.dirty_notes.push(format!(
-                            "{} célula(s) mesclada(s) expandida(s).",
-                            extras.merged_cells_expanded
-                        ));
-                    }
-                    if extras.ignored_total_rows > 0 {
-                        wiz.dirty_notes.push(format!(
-                            "{} linha(s) de total ignorada(s).",
-                            extras.ignored_total_rows
-                        ));
-                    }
-                    if extras.ignored_hidden_rows > 0 {
-                        wiz.dirty_notes.push(format!(
-                            "{} linha(s) oculta(s) ignorada(s).",
-                            extras.ignored_hidden_rows
-                        ));
-                    }
-                    wiz.preview = extras.preview;
-                }
-                Err(e) => {
-                    wiz.preview_error = Some(e.to_string());
-                }
+                dirty_opts,
+            )
+            .map_err(|e| e.to_string())?;
+            if extras.merged_cells_expanded > 0 {
+                dirty_notes.push(format!(
+                    "{} célula(s) mesclada(s) expandida(s).",
+                    extras.merged_cells_expanded
+                ));
             }
-            return;
-        }
-        match preview_excel_source(
-            &wiz.file_path,
-            src,
-            wiz.has_header,
-            header_row,
-            fallback_col,
-        ) {
-            Ok(p) => {
-                wiz.preview_error = None;
-                wiz.preview = Some(p);
+            if extras.ignored_total_rows > 0 {
+                dirty_notes.push(format!(
+                    "{} linha(s) de total ignorada(s).",
+                    extras.ignored_total_rows
+                ));
             }
-            Err(e) => {
-                wiz.preview_error = Some(e.to_string());
+            if extras.ignored_hidden_rows > 0 {
+                dirty_notes.push(format!(
+                    "{} linha(s) oculta(s) ignorada(s).",
+                    extras.ignored_hidden_rows
+                ));
             }
-        }
-        return;
+            extras.preview
+        } else {
+            Some(
+                preview_excel_source(file_path, src, has_header, header_row, fallback_col)
+                    .map_err(|e| e.to_string())?,
+            )
+        };
+        return Ok(PreparedOriginData {
+            single_preview,
+            dirty_notes,
+            first_preview: None,
+            multi_previews: Vec::new(),
+            multi_specs: Vec::new(),
+            multi_link_index: MultiSourceLinkIndex::default(),
+        });
     }
 
-    let mut multi = Vec::with_capacity(checked_indices.len());
-    for (order_i, &idx) in checked_indices.iter().enumerate() {
-        let info = &wiz.sources[idx];
-        let prev = match preview_excel_source(
-            &wiz.file_path,
-            &info.source,
-            wiz.has_header,
-            header_row,
-            fallback_col,
-        ) {
-            Ok(p) => p,
-            Err(e) => {
-                wiz.preview_error = Some(e.to_string());
-                return;
-            }
-        };
+    let refs: Vec<ExcelSourceRef> = checked_sources.iter().map(|s| s.source.clone()).collect();
+    let (previews, link_index) = load_multi_source_previews_and_index(
+        file_path,
+        &refs,
+        has_header,
+        header_row,
+        fallback_col,
+    )
+    .map_err(|e| e.to_string())?;
+    let first_preview = previews.first().cloned();
+    let mut multi = Vec::with_capacity(checked_sources.len());
+    for (order_i, (info, prev)) in checked_sources.iter().zip(previews.iter()).enumerate() {
         let clean_name = info
             .source
             .table_name
@@ -2876,7 +5886,7 @@ fn load_origin_previews(wiz: &mut ExcelImportWizardState, doc: &Document, fallba
         multi.push(MultiSourceSpec {
             source: info.source.clone(),
             block_name: clean_name,
-            has_header: wiz.has_header,
+            has_header,
             header_row_1based: header_row,
             role: if order_i == 0 {
                 MultiSourceRole::Root
@@ -2885,8 +5895,8 @@ fn load_origin_previews(wiz: &mut ExcelImportWizardState, doc: &Document, fallba
                     parent_source_idx: 0,
                 }
             },
-            columns: prev.columns,
-            existing_target_type: Some(doc.schema.root_type),
+            columns: prev.columns.clone(),
+            existing_target_type: Some(root_type),
             append_columns: Vec::new(),
             link_source_col_idx: None,
             parent_key_col_idx: None,
@@ -2894,10 +5904,133 @@ fn load_origin_previews(wiz: &mut ExcelImportWizardState, doc: &Document, fallba
             orphan_policy: OrphanPolicy::CreateEmptyParent,
         });
     }
-    suggest_multi_source_relations(&wiz.file_path, &mut multi);
-    wiz.multi_specs = multi;
+    suggest_multi_source_relations_with_index(&link_index, &mut multi);
+    Ok(PreparedOriginData {
+        single_preview: None,
+        dirty_notes: Vec::new(),
+        first_preview,
+        multi_previews: previews,
+        multi_specs: multi,
+        multi_link_index: link_index,
+    })
+}
+
+fn apply_prepared_origin_data(wiz: &mut ExcelImportWizardState, data: PreparedOriginData) {
+    wiz.preview = data.single_preview.or(data.first_preview);
+    wiz.dirty_notes = data.dirty_notes;
+    wiz.multi_previews = data.multi_previews;
+    wiz.multi_specs = data.multi_specs;
+    wiz.multi_link_index = data.multi_link_index;
     wiz.active_multi_col_tab = 0;
+    wiz.active_multi_preview_tab = 0;
+    wiz.merge_keys_seeded = false;
     wiz.preview_error = None;
+    wiz.rebuild_multi_col_options();
+    wiz.recompute_multi_link_summaries();
+}
+
+fn start_origin_load_worker(
+    wiz: &mut ExcelImportWizardState,
+    doc: &Document,
+    fallback_col: &str,
+    ctx: egui::Context,
+) {
+    let checked_indices: Vec<usize> = wiz
+        .source_checked
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &c)| c.then_some(i))
+        .collect();
+    if checked_indices.is_empty() {
+        return;
+    }
+    if checked_indices.len() == 1 {
+        wiz.selected_sheet_idx = checked_indices[0];
+    }
+    let checked_sources: Vec<ExcelSourceInfo> = checked_indices
+        .iter()
+        .map(|&i| wiz.sources[i].clone())
+        .collect();
+
+    let (tx, rx) = mpsc::channel();
+    wiz.worker_rx = Some(rx);
+    wiz.origin_loading = true;
+    wiz.preview_error = None;
+    wiz.error = None;
+
+    let path = wiz.file_path.clone();
+    let has_header = wiz.has_header;
+    let header_row = wiz.parsed_header_row();
+    let dirty_opts = wiz.dirty_opts.clone();
+    let fallback = fallback_col.to_string();
+    let root_type = doc.schema.root_type;
+
+    std::thread::spawn(move || {
+        let res = prepare_origin_data(
+            &path,
+            &checked_sources,
+            has_header,
+            header_row,
+            &dirty_opts,
+            &fallback,
+            root_type,
+        );
+        let _ = tx.send(ExcelImportWorkerMsg::OriginLoaded(Box::new(res)));
+        ctx.request_repaint();
+    });
+}
+
+fn load_origin_previews(wiz: &mut ExcelImportWizardState, doc: &Document, fallback_col: &str) {
+    let checked_indices: Vec<usize> = wiz
+        .source_checked
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &c)| c.then_some(i))
+        .collect();
+    if checked_indices.is_empty() {
+        return;
+    }
+    if checked_indices.len() == 1 {
+        wiz.selected_sheet_idx = checked_indices[0];
+    }
+    let checked_sources: Vec<ExcelSourceInfo> = checked_indices
+        .iter()
+        .map(|&i| wiz.sources[i].clone())
+        .collect();
+    match prepare_origin_data(
+        &wiz.file_path,
+        &checked_sources,
+        wiz.has_header,
+        wiz.parsed_header_row(),
+        &wiz.dirty_opts,
+        fallback_col,
+        doc.schema.root_type,
+    ) {
+        Ok(data) => apply_prepared_origin_data(wiz, data),
+        Err(err) => wiz.preview_error = Some(err),
+    }
+}
+
+fn should_emit_progress(
+    last_emit: &std::sync::Mutex<std::time::Instant>,
+    done: usize,
+    total: usize,
+) -> bool {
+    if done >= total {
+        return true;
+    }
+    let now = std::time::Instant::now();
+    last_emit
+        .lock()
+        .map(|mut prev| {
+            if now.duration_since(*prev) >= std::time::Duration::from_millis(33) {
+                *prev = now;
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(true)
 }
 
 fn start_multi_import_worker(
@@ -2924,6 +6057,8 @@ fn start_multi_import_worker(
     let curr = currency_sym.to_string();
 
     std::thread::spawn(move || {
+        let last_emit =
+            std::sync::Mutex::new(std::time::Instant::now() - std::time::Duration::from_secs(1));
         let res = import_excel_multi_new_document(
             &path,
             &title,
@@ -2931,8 +6066,10 @@ fn start_multi_import_worker(
             &curr,
             is_en,
             &|done, total| {
-                let _ = tx.send(ExcelImportWorkerMsg::Progress(done, total));
-                ctx.request_repaint();
+                if should_emit_progress(&last_emit, done, total) {
+                    let _ = tx.send(ExcelImportWorkerMsg::Progress(done, total));
+                    ctx.request_repaint();
+                }
             },
             &cancel,
         );
@@ -2962,6 +6099,8 @@ fn start_multi_append_worker(
     let curr = currency_sym.to_string();
 
     std::thread::spawn(move || {
+        let last_emit =
+            std::sync::Mutex::new(std::time::Instant::now() - std::time::Duration::from_secs(1));
         let res = build_multi_append_import_plan(
             &doc_clone,
             &path,
@@ -2970,8 +6109,10 @@ fn start_multi_append_worker(
             &curr,
             is_en,
             &|done, total| {
-                let _ = tx.send(ExcelImportWorkerMsg::Progress(done, total));
-                ctx.request_repaint();
+                if should_emit_progress(&last_emit, done, total) {
+                    let _ = tx.send(ExcelImportWorkerMsg::Progress(done, total));
+                    ctx.request_repaint();
+                }
             },
             &cancel,
         );
@@ -3005,6 +6146,8 @@ fn start_import_worker(
     let curr = currency_sym.to_string();
 
     std::thread::spawn(move || {
+        let last_emit =
+            std::sync::Mutex::new(std::time::Instant::now() - std::time::Duration::from_secs(1));
         let res = import_excel_new_document(
             &path,
             &sheet,
@@ -3015,8 +6158,10 @@ fn start_import_worker(
             &curr,
             is_en,
             &|done, total| {
-                let _ = tx.send(ExcelImportWorkerMsg::Progress(done, total));
-                ctx.request_repaint();
+                if should_emit_progress(&last_emit, done, total) {
+                    let _ = tx.send(ExcelImportWorkerMsg::Progress(done, total));
+                    ctx.request_repaint();
+                }
             },
             &cancel,
         );
@@ -3060,13 +6205,17 @@ fn start_append_worker(
     };
 
     std::thread::spawn(move || {
+        let last_emit =
+            std::sync::Mutex::new(std::time::Instant::now() - std::time::Duration::from_secs(1));
         let res = build_append_import_plan(
             &doc_clone,
             &path,
             &spec,
             &|done, total| {
-                let _ = tx.send(ExcelImportWorkerMsg::Progress(done, total));
-                ctx.request_repaint();
+                if should_emit_progress(&last_emit, done, total) {
+                    let _ = tx.send(ExcelImportWorkerMsg::Progress(done, total));
+                    ctx.request_repaint();
+                }
             },
             &cancel,
         );
@@ -3090,6 +6239,8 @@ fn start_export_worker(wiz: &mut ExcelExportWizardState, app: &EditorApp, ctx: e
     let opts = wiz.opts.clone();
 
     std::thread::spawn(move || {
+        let last_emit =
+            std::sync::Mutex::new(std::time::Instant::now() - std::time::Duration::from_secs(1));
         let res = export_document_to_xlsx(
             &doc,
             &view,
@@ -3097,8 +6248,10 @@ fn start_export_worker(wiz: &mut ExcelExportWizardState, app: &EditorApp, ctx: e
             &dest,
             &opts,
             &|done, total| {
-                let _ = tx.send(ExcelExportWorkerMsg::Progress(done, total));
-                ctx.request_repaint();
+                if should_emit_progress(&last_emit, done, total) {
+                    let _ = tx.send(ExcelExportWorkerMsg::Progress(done, total));
+                    ctx.request_repaint();
+                }
             },
             &cancel,
         );
@@ -3225,6 +6378,8 @@ fn start_merge_worker(
     let curr = currency_sym.to_string();
 
     std::thread::spawn(move || {
+        let last_emit =
+            std::sync::Mutex::new(std::time::Instant::now() - std::time::Duration::from_secs(1));
         let res = build_merge_import_plan(
             &doc_clone,
             &path,
@@ -3233,8 +6388,10 @@ fn start_merge_worker(
             &curr,
             is_en,
             &|done, total| {
-                let _ = tx.send(ExcelImportWorkerMsg::Progress(done, total));
-                ctx.request_repaint();
+                if should_emit_progress(&last_emit, done, total) {
+                    let _ = tx.send(ExcelImportWorkerMsg::Progress(done, total));
+                    ctx.request_repaint();
+                }
             },
             &cancel,
         );
@@ -3431,5 +6588,74 @@ pub(crate) fn apply_profile_config_to_wizard(
             }
             wiz.step = ExcelImportStep::Preview;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_spec(name: &str, role: MultiSourceRole) -> MultiSourceSpec {
+        MultiSourceSpec {
+            source: ExcelSourceRef::table(name, name),
+            block_name: name.to_string(),
+            has_header: true,
+            header_row_1based: None,
+            role,
+            columns: Vec::new(),
+            existing_target_type: None,
+            append_columns: Vec::new(),
+            link_source_col_idx: None,
+            parent_key_col_idx: None,
+            keep_unmatched_link_as_data: false,
+            orphan_policy: OrphanPolicy::CreateEmptyParent,
+        }
+    }
+
+    #[test]
+    fn compute_multi_tree_order_handles_depth_and_cycles() {
+        let specs = vec![
+            mk_spec(
+                "Item",
+                MultiSourceRole::ChildOfImported {
+                    parent_source_idx: 2,
+                },
+            ),
+            mk_spec("Estrategia", MultiSourceRole::Root),
+            mk_spec(
+                "Plano",
+                MultiSourceRole::ChildOfImported {
+                    parent_source_idx: 1,
+                },
+            ),
+            mk_spec(
+                "Pacote",
+                MultiSourceRole::ChildOfImported {
+                    parent_source_idx: 1,
+                },
+            ),
+            // Ciclo isolado sem raiz deve aparecer sem desaparecer nem entrar em loop infinito
+            mk_spec(
+                "CicloA",
+                MultiSourceRole::ChildOfImported {
+                    parent_source_idx: 5,
+                },
+            ),
+            mk_spec(
+                "CicloB",
+                MultiSourceRole::ChildOfImported {
+                    parent_source_idx: 4,
+                },
+            ),
+        ];
+
+        let order = compute_multi_tree_order(&specs);
+        assert_eq!(order.len(), 6);
+        assert_eq!(order[0], (1, 0, None));
+        assert_eq!(order[1], (2, 1, Some(1)));
+        assert_eq!(order[2], (0, 2, Some(2)));
+        assert_eq!(order[3], (3, 1, Some(1)));
+        assert_eq!(order[4].0, 4);
+        assert_eq!(order[5].0, 5);
     }
 }

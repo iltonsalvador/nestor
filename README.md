@@ -1,52 +1,131 @@
 # Nestor
 
-A desktop editor for **nested data** (master-detail) with a spreadsheet-like look and feel.
+[![Release](https://img.shields.io/github/v/release/iltonsalvador/nestor)](https://github.com/iltonsalvador/nestor/releases)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 
-Instead of spreading relationships across multiple sheets, Nestor shows everything in a single grid: each record is a horizontal band, and related blocks (for example, *Order*, *Items* and *Payment*) sit side by side, with child collections independent of each other.
+**A desktop editor for nested data: master-detail records in a single spreadsheet-like grid.**
 
-> **Status:** under development. The first version is local and single-user.
+Spreadsheets spread one-to-many relationships across several sheets and glue them back together with lookups. Nestor keeps everything in one place: each record is a horizontal band, and related blocks (for example *Order*, *Items* and *Payment*) sit side by side, with child collections independent of each other.
+
+![Nestor showing an Order with its Items and Payment blocks](docs/screenshot.png)
+
+> **Status:** under development. The current version is local and single-user.
+
+## Why Nestor
+
+- You work with data that is naturally hierarchical (orders and items, projects and tasks, assets and maintenance records) and flat sheets get in the way.
+- You still want the spreadsheet feel: direct editing, filters, sorting, totals, keyboard navigation.
+- You need to move data in and out of Excel, ODS, CSV or JSON without rebuilding the hierarchy by hand every time.
+
+## Download
+
+Prebuilt binaries for **Linux** and **Windows** are available on the [Releases page](https://github.com/iltonsalvador/nestor/releases). Each one is a single executable: UI toolkit, SQLite and other libraries are bundled, so there is nothing to install and no conflict with system library versions.
+
+## Quick start
+
+Open the app with demo data (an Order / Items / Payment example):
+
+```bash
+nestor --demo
+```
+
+Or launch in a specific language (`en`, `pt-BR`, `es`, `fr`, `zh-CN`):
+
+```bash
+nestor --lang es --demo
+```
+
+Or open an existing document:
+
+```bash
+nestor my-data.eda
+```
 
 ## Features
 
+**Grid**
+
 - **Unlimited nesting**: no limit on levels, columns or items.
-- **Spreadsheet-style grid**: color-coded record bands; headers, labels and filters stay visible while scrolling vertically.
-- **Collapsible blocks**: collapse/expand each block, collapse all, expand all, and show up to level X.
-- **Filtering and sorting** on every column, with Excel-style dropdowns; an option to show or hide empty records (parents with no children matching the filter).
+- **Spreadsheet-style layout**: color-coded record bands; headers, labels and filters stay visible while scrolling vertically.
+- **Collapsible blocks**: collapse or expand each block, collapse all, expand all, or show up to level X.
+
+**Editing**
+
+- **Direct editing**: typing on a focused cell overwrites its content. Arrow-key navigation follows the visually aligned cell, not the logical data order.
+- **Per-column formatting**, with the option to give any single cell its own formatting.
+- **Schema edited through the UI**: the schema/data separation is transparent to you.
+
+**Analysis**
+
+- **Formulas**: 66 Excel-style functions with live evaluation, autocomplete, `F1` help, and cross-block scoping (`ALL` and `ALL_PARENT` for sibling branches under the same parent).
+- **Filtering and sorting** on every column, with Excel-style dropdowns, plus an option to show or hide empty records (parents with no children matching the filter).
 - **User-defined totals and subtotals** (count, sum, average, etc.).
-- **Direct editing**: typing while a cell is focused overwrites its content; arrow-key navigation follows the visually aligned cell, not the logical data order.
-- **Per-column formatting**, with the option to give any cell its own formatting.
-- **Schema edited through the UI itself**: the schema/data separation is transparent to the user.
-- **Excel, ODS, CSV/TSV & JSON interchange**:
-  - **Multi-step Import Wizard** (`New file`, `Append to current block`, and `Merge/Update` by key) with automatic type/format detection, N-level multi-sheet/table (`ListObject`) hierarchy building, formula preservation policies, orphan handling, and dirty-sheet cleanup (merged cells, offset/double headers, total rows, hidden rows/columns, leading zeros).
-  - **Column uniqueness rules** (`None`, `Warn`, `Reject`, per-block or per-parent) configurable per column and used during export preflight and merge key matching.
-  - **Reimport profiles & history** persisted inside `.eda` (v5), with pre-import backups, visual change highlights, CSV validation/diff exports, clipboard tabular import, inter-`.eda` block import, and drag-and-drop dispatching.
-  - **Excel Export** (`.xlsx`) with stylized tables, hierarchical parent link columns (`uid` / unique keys / sequential IDs), preflight checks, formula-injection sanitization, XML escaping, and constant-memory streaming mode for large workbooks.
 
-## File format (`.eda`)
+**Languages**
 
-Documents are saved as SQLite databases (`.eda` format v5) separating:
+- Available in **English (`en`)**, **Portuguese — Brazil (`pt-BR`)**, **Spanish (`es`)**, **French (`fr`)**, and **Simplified Chinese (`zh-CN`)**, with automatic fallback to English.
+- Formula function names, separators (`,` / `;`), and error codes adapt to the active language, while formulas are stored canonically so switching languages never breaks documents.
+- Automatic OS CJK font fallback for rendering Simplified Chinese cleanly across Linux, Windows, and macOS.
 
-- **schema**: blocks (with a single root block), columns (types, formulas, uniqueness rules), and column groups;
-- **data**: nested records with stable `uuid` / `slotmap` identities;
-- **special metadata & formatting**: sparse per-cell overrides and custom formats;
-- **importation metadata**: saved import/reimport profiles and import history logs.
+**Interchange** (Excel, ODS, CSV/TSV, JSON): see [Import and export](#import-and-export).
 
-## Installation and usage
+## Import and export
 
-```bash
-git clone https://github.com/iltonsalvador/nestor.git
-cd nestor
-cargo build --release
-cargo run --package nestor-app -- --demo
-```
+### Import
 
-Headless batch import using a saved profile:
+A multi-step **Import Wizard** supports three modes: `New file`, `Append to current block` and `Merge/Update` by key.
+
+- Automatic type and format detection.
+- N-level hierarchy building from multiple sheets or tables (`ListObject`).
+- Formula preservation policies and orphan handling.
+- Dirty-sheet cleanup: merged cells, offset or double headers, total rows, hidden rows and columns, leading zeros.
+- **Column uniqueness rules** (`None`, `Warn`, `Reject`; per block or per parent), used in merge key matching and export preflight.
+- **Reimport profiles and history**, stored inside the `.eda` file, with pre-import backups, visual change highlights and CSV validation/diff exports.
+- Clipboard tabular import, block import between `.eda` files, and drag-and-drop dispatching.
+
+### Export
+
+- **Excel (`.xlsx`)** with styled tables and hierarchical parent link columns (`uid`, unique keys or sequential IDs).
+- Preflight checks, formula-injection sanitization and XML escaping.
+- Constant-memory streaming mode for large workbooks.
+
+### Headless import
+
+Run a saved import profile from the command line, for example in a scheduled job:
 
 ```bash
 nestor --import-profile <profile-name> --source <file.xlsx> <document.eda>
 ```
 
-Target platforms: **Linux** (first) and **Windows**. Libraries (UI toolkit, SQLite, etc.) are bundled into a single executable to avoid conflicts with system library versions.
+## File format (`.eda`)
+
+Documents are SQLite databases (`.eda` format v5) that separate:
+
+- **Schema**: blocks (with a single root block), columns (types, formulas, uniqueness rules) and column groups.
+- **Data**: nested records with stable `uuid` / `slotmap` identities.
+- **Special metadata and formatting**: sparse per-cell overrides and custom formats.
+- **Import metadata**: saved import/reimport profiles and import history logs.
+
+Because it is plain SQLite, you can inspect a document with any SQLite client.
+
+## Building from source
+
+Requires a recent stable [Rust toolchain](https://rustup.rs).
+
+```bash
+git clone https://github.com/iltonsalvador/nestor.git
+cd nestor
+cargo build --release
+cargo run --release -p nestor -- --demo
+```
+
+Run the tests:
+
+```bash
+cargo test --workspace
+```
+
+Target platforms: **Linux** (first) and **Windows**.
 
 ## Contributing
 

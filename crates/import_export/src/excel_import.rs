@@ -33,6 +33,7 @@ use nestor_core::{
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// Escolha simplificada de tipo/formato exibida na etapa de colunas da importação (I11).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -935,6 +936,51 @@ pub struct LinkValidationSummary {
     pub parent_key_available: bool,
 }
 
+/// Chaves normalizadas por coluna de uma origem carregada em memória (`I40`).
+#[derive(Clone, Debug, Default)]
+pub struct SourceLinkColumns {
+    pub total_rows: usize,
+    pub col_keys: Vec<Vec<String>>,
+}
+
+/// Índice em memória das chaves de ligação de múltiplas origens (`I40`, `I41`, `I44`).
+///
+/// Evita reabrir a pasta `.xlsx`/`.xlsm` a cada redesenho da interface e usa `HashSet`
+/// em cache para validar ligações pai/filho em tempo linear.
+#[derive(Clone, Debug, Default)]
+pub struct MultiSourceLinkIndex {
+    sources: Vec<SourceLinkColumns>,
+    parent_key_sets: HashMap<(usize, usize), Arc<HashSet<String>>>,
+}
+
+impl MultiSourceLinkIndex {
+    pub fn clear(&mut self) {
+        self.sources.clear();
+        self.parent_key_sets.clear();
+    }
+
+    #[must_use]
+    pub fn source_count(&self) -> usize {
+        self.sources.len()
+    }
+
+    pub fn parent_key_set(
+        &mut self,
+        source_idx: usize,
+        col_idx: usize,
+    ) -> Option<Arc<HashSet<String>>> {
+        if let Some(existing) = self.parent_key_sets.get(&(source_idx, col_idx)) {
+            return Some(Arc::clone(existing));
+        }
+        let col = self.sources.get(source_idx)?.col_keys.get(col_idx)?;
+        let set: HashSet<String> = col.iter().filter(|k| !k.is_empty()).cloned().collect();
+        let arc = Arc::new(set);
+        self.parent_key_sets
+            .insert((source_idx, col_idx), Arc::clone(&arc));
+        Some(arc)
+    }
+}
+
 /// Resultado de incremento multitabela (I47).
 #[derive(Clone, Debug)]
 pub struct MultiAppendOutcome {
@@ -1444,55 +1490,12 @@ impl LoadedSourceGrid {
     }
 }
 
-pub(crate) fn load_source_grid(
-    path: &Path,
-    source: &ExcelSourceRef,
-) -> Result<Option<LoadedSourceGrid>, ImportExportError> {
-    reject_legacy_xls_if_needed(path)?;
-    if source.kind == ExcelSourceKind::Table {
-        if let Some(tbl_name) = &source.table_name {
-            if let Ok(mut xlsx) = open_workbook::<Xlsx<_>, _>(path) {
-                let _ = xlsx.load_tables();
-                if let Ok(tbl) = xlsx.table_by_name(tbl_name) {
-                    let data = tbl.data().clone();
-                    let (sr, sc) = data
-                        .start()
-                        .map_or((0usize, 0usize), |(r, c)| (r as usize, c as usize));
-                    let col_count = tbl.columns().len().max(data.width());
-                    let row_count = data.height();
-                    if col_count == 0 {
-                        return Ok(None);
-                    }
-                    let r0 = sr;
-                    let c0 = sc;
-                    let r1 = sr + row_count.saturating_sub(1);
-                    let c1 = sc + col_count - 1;
-                    return Ok(Some(LoadedSourceGrid {
-                        range: data,
-                        fixed_headers: Some(tbl.columns().to_vec()),
-                        r0,
-                        c0,
-                        r1,
-                        c1,
-                        sr,
-                        sc,
-                    }));
-                }
-            }
-        }
-    }
-
-    let mut wb = open_workbook_auto(path).map_err(map_calamine_err)?;
-    let range = wb
-        .worksheet_range(&source.sheet_name)
-        .map_err(|e| ImportExportError::Excel(e.to_string()))?;
-    let Some(((r0, c0), (r1, c1))) = trimmed_bounds(&range) else {
-        return Ok(None);
-    };
+fn loaded_grid_from_range(range: Range<Data>) -> Option<LoadedSourceGrid> {
+    let ((r0, c0), (r1, c1)) = trimmed_bounds(&range)?;
     let (sr, sc) = range
         .start()
         .map_or((0usize, 0usize), |(r, c)| (r as usize, c as usize));
-    Ok(Some(LoadedSourceGrid {
+    Some(LoadedSourceGrid {
         range,
         fixed_headers: None,
         r0,
@@ -1501,7 +1504,241 @@ pub(crate) fn load_source_grid(
         c1,
         sr,
         sc,
-    }))
+    })
+}
+
+fn load_grids_single_pass(
+    path: &Path,
+    sources: &[ExcelSourceRef],
+) -> Result<Vec<Option<LoadedSourceGrid>>, ImportExportError> {
+    reject_legacy_xls_if_needed(path)?;
+    if sources.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    if let Ok(mut xlsx) = open_workbook::<Xlsx<_>, _>(path) {
+        if sources.iter().any(|s| s.kind == ExcelSourceKind::Table) {
+            let _ = xlsx.load_tables();
+        }
+        let mut sheet_cache: HashMap<String, Range<Data>> = HashMap::new();
+        let mut out = Vec::with_capacity(sources.len());
+        for source in sources {
+            if source.kind == ExcelSourceKind::Table {
+                if let Some(tbl_name) = &source.table_name {
+                    if let Ok(tbl) = xlsx.table_by_name(tbl_name) {
+                        let data = tbl.data().clone();
+                        let (sr, sc) = data
+                            .start()
+                            .map_or((0usize, 0usize), |(r, c)| (r as usize, c as usize));
+                        let col_count = tbl.columns().len().max(data.width());
+                        let row_count = data.height();
+                        if col_count == 0 {
+                            out.push(None);
+                        } else {
+                            out.push(Some(LoadedSourceGrid {
+                                range: data,
+                                fixed_headers: Some(tbl.columns().to_vec()),
+                                r0: sr,
+                                c0: sc,
+                                r1: sr + row_count.saturating_sub(1),
+                                c1: sc + col_count - 1,
+                                sr,
+                                sc,
+                            }));
+                        }
+                        continue;
+                    }
+                }
+            }
+            if !sheet_cache.contains_key(&source.sheet_name) {
+                let range = xlsx
+                    .worksheet_range(&source.sheet_name)
+                    .map_err(|e| ImportExportError::Excel(e.to_string()))?;
+                sheet_cache.insert(source.sheet_name.clone(), range);
+            }
+            let range = sheet_cache
+                .get(&source.sheet_name)
+                .cloned()
+                .unwrap_or_else(Range::empty);
+            out.push(loaded_grid_from_range(range));
+        }
+        return Ok(out);
+    }
+
+    let mut wb = open_workbook_auto(path).map_err(map_calamine_err)?;
+    let mut sheet_cache: HashMap<String, Range<Data>> = HashMap::new();
+    let mut out = Vec::with_capacity(sources.len());
+    for source in sources {
+        if !sheet_cache.contains_key(&source.sheet_name) {
+            let range = wb
+                .worksheet_range(&source.sheet_name)
+                .map_err(|e| ImportExportError::Excel(e.to_string()))?;
+            sheet_cache.insert(source.sheet_name.clone(), range);
+        }
+        let range = sheet_cache
+            .get(&source.sheet_name)
+            .cloned()
+            .unwrap_or_else(Range::empty);
+        out.push(loaded_grid_from_range(range));
+    }
+    Ok(out)
+}
+
+pub(crate) fn load_source_grid(
+    path: &Path,
+    source: &ExcelSourceRef,
+) -> Result<Option<LoadedSourceGrid>, ImportExportError> {
+    let mut grids = load_grids_single_pass(path, std::slice::from_ref(source))?;
+    Ok(grids.pop().flatten())
+}
+
+/// Carrega prévias e índice de chaves de ligação em uma única leitura da pasta Excel.
+pub fn load_multi_source_previews_and_index(
+    path: &Path,
+    sources: &[ExcelSourceRef],
+    has_header: bool,
+    header_row_1based: Option<usize>,
+    fallback_col_prefix: &str,
+) -> Result<(Vec<ExcelSheetPreview>, MultiSourceLinkIndex), ImportExportError> {
+    let grids = load_grids_single_pass(path, sources)?;
+    let mut previews = Vec::with_capacity(sources.len());
+    let mut index_sources = Vec::with_capacity(sources.len());
+
+    for (source, grid_opt) in sources.iter().zip(grids) {
+        let Some(grid) = grid_opt else {
+            let sheet_name = if source.kind == ExcelSourceKind::Table {
+                source.display_name.clone()
+            } else {
+                source.sheet_name.clone()
+            };
+            previews.push(ExcelSheetPreview {
+                sheet_name,
+                used_min_row: 0,
+                used_min_col: 0,
+                used_max_row: 0,
+                used_max_col: 0,
+                has_header: if source.kind == ExcelSourceKind::Table {
+                    true
+                } else {
+                    has_header
+                },
+                header_row_1based: 1,
+                total_data_rows: 0,
+                columns: Vec::new(),
+                sample_rows: Vec::new(),
+            });
+            index_sources.push(SourceLinkColumns::default());
+            continue;
+        };
+
+        let effective_has_header = if source.kind == ExcelSourceKind::Table {
+            true
+        } else {
+            has_header
+        };
+        let effective_hdr_opt = if source.kind == ExcelSourceKind::Table {
+            None
+        } else {
+            header_row_1based
+        };
+        let (data_start_row, raw_headers, dedup_headers) = grid.data_start_and_headers(
+            effective_has_header,
+            effective_hdr_opt,
+            fallback_col_prefix,
+        );
+        let rel_c0 = grid.c0.saturating_sub(grid.sc);
+        let rel_c1 = grid.c1.saturating_sub(grid.sc);
+        let col_count = raw_headers.len();
+        let max_rel_r = grid.r1.saturating_sub(grid.sr);
+
+        let mut non_empty_rows = Vec::new();
+        let mut total_data_rows = 0usize;
+        let mut col_keys: Vec<Vec<String>> = vec![Vec::new(); col_count];
+
+        if grid.range.height() > 0 {
+            for rr in data_start_row..=max_rel_r.min(grid.range.height().saturating_sub(1)) {
+                if row_is_empty(&grid.range, rr, rel_c0, rel_c1) {
+                    continue;
+                }
+                total_data_rows += 1;
+                if non_empty_rows.len() < 500 {
+                    non_empty_rows.push(rr);
+                }
+                for (ci, keys) in col_keys.iter_mut().enumerate() {
+                    let k = grid
+                        .range
+                        .get((rr, rel_c0 + ci))
+                        .map(normalized_link_key_from_cell)
+                        .unwrap_or_default();
+                    keys.push(k);
+                }
+            }
+        }
+
+        let columns = (0..col_count)
+            .map(|ci| {
+                let choice = infer_column_choice(&grid.range, &non_empty_rows, rel_c0 + ci);
+                ExcelColumnMapping {
+                    source_index: ci,
+                    source_name: raw_headers[ci].clone(),
+                    target_name: dedup_headers[ci].clone(),
+                    choice,
+                    include: true,
+                }
+            })
+            .collect();
+
+        let sample_rows = non_empty_rows
+            .iter()
+            .take(50)
+            .map(|&rr| {
+                (0..col_count)
+                    .map(|ci| {
+                        grid.range
+                            .get((rr, rel_c0 + ci))
+                            .map(cell_to_preview_string)
+                            .unwrap_or_default()
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let (preview_sheet_name, effective_header_1based) = if source.kind == ExcelSourceKind::Table
+        {
+            (source.display_name.clone(), grid.r0.saturating_sub(1) + 1)
+        } else {
+            let eff = header_row_1based
+                .unwrap_or(grid.r0 + 1)
+                .max(grid.r0 + 1)
+                .min(grid.r1 + 1);
+            (source.sheet_name.clone(), eff)
+        };
+
+        previews.push(ExcelSheetPreview {
+            sheet_name: preview_sheet_name,
+            used_min_row: grid.r0,
+            used_min_col: grid.c0,
+            used_max_row: grid.r1,
+            used_max_col: grid.c1,
+            has_header: effective_has_header,
+            header_row_1based: effective_header_1based,
+            total_data_rows,
+            columns,
+            sample_rows,
+        });
+        index_sources.push(SourceLinkColumns {
+            total_rows: total_data_rows,
+            col_keys,
+        });
+    }
+
+    Ok((
+        previews,
+        MultiSourceLinkIndex {
+            sources: index_sources,
+            parent_key_sets: HashMap::new(),
+        },
+    ))
 }
 
 /// Lista abas e objetos tabela (`ListObject`) agrupados por aba (I34–I36).
@@ -1690,44 +1927,30 @@ fn clean_table_block_alias(spec: &MultiSourceSpec) -> String {
     normalize_match_name(base)
 }
 
-/// Sugere automaticamente relações pai/filho e colunas de ligação entre múltiplas origens (I39, I40, E42).
-pub fn suggest_multi_source_relations(path: &Path, specs: &mut [MultiSourceSpec]) {
+/// Sugere automaticamente relações pai/filho usando um índice já carregado em memória (`I39`, `I40`, `E42`).
+pub fn suggest_multi_source_relations_with_index(
+    index: &MultiSourceLinkIndex,
+    specs: &mut [MultiSourceSpec],
+) {
     if specs.len() <= 1 {
         return;
     }
 
-    // Carrega conjuntos de valores das colunas de cada origem para casar pai -> filho mesmo quando
-    // a coluna-chave do pai se chama `uid`, `id`, `Nº Pedido` etc.
-    let mut source_col_sets: Vec<Vec<HashSet<String>>> = Vec::with_capacity(specs.len());
-    for sp in specs.iter() {
-        let mut per_col: Vec<HashSet<String>> = vec![HashSet::new(); sp.columns.len()];
-        if let Ok(Some(grid)) = load_source_grid(path, &sp.source) {
-            if grid.range.height() > 0 {
-                let (data_start, _, _) =
-                    grid.data_start_and_headers(sp.has_header, sp.header_row_1based, "Coluna");
-                let rel_c0 = grid.c0.saturating_sub(grid.sc);
-                let rel_c1 = grid.c1.saturating_sub(grid.sc);
-                let max_r = grid
-                    .r1
-                    .saturating_sub(grid.sr)
-                    .min(grid.range.height().saturating_sub(1));
-                for rr in data_start..=max_r {
-                    if row_is_empty(&grid.range, rr, rel_c0, rel_c1) {
-                        continue;
-                    }
-                    for (ci, set) in per_col.iter_mut().enumerate() {
-                        if let Some(cell) = grid.range.get((rr, rel_c0 + ci)) {
-                            let k = normalized_link_key_from_cell(cell);
-                            if !k.is_empty() {
-                                set.insert(k);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        source_col_sets.push(per_col);
-    }
+    let source_col_sets: Vec<Vec<HashSet<&str>>> = index
+        .sources
+        .iter()
+        .map(|src| {
+            src.col_keys
+                .iter()
+                .map(|keys| {
+                    keys.iter()
+                        .filter(|k| !k.is_empty())
+                        .map(String::as_str)
+                        .collect()
+                })
+                .collect()
+        })
+        .collect();
 
     // Garante raiz na primeira origem se nenhuma estiver como Root.
     if !specs
@@ -1811,6 +2034,102 @@ pub fn suggest_multi_source_relations(path: &Path, specs: &mut [MultiSourceSpec]
             specs[ci].parent_key_col_idx = Some(pcol);
         }
     }
+}
+
+/// Sugere automaticamente relações pai/filho e colunas de ligação entre múltiplas origens (I39, I40, E42).
+pub fn suggest_multi_source_relations(path: &Path, specs: &mut [MultiSourceSpec]) {
+    if specs.len() <= 1 {
+        return;
+    }
+    let refs: Vec<ExcelSourceRef> = specs.iter().map(|s| s.source.clone()).collect();
+    let Ok(grids) = load_grids_single_pass(path, &refs) else {
+        return;
+    };
+    let mut index_sources = Vec::with_capacity(specs.len());
+    for (sp, grid_opt) in specs.iter().zip(grids) {
+        let mut col_keys: Vec<Vec<String>> = vec![Vec::new(); sp.columns.len()];
+        let mut total_rows = 0usize;
+        if let Some(grid) = grid_opt {
+            if grid.range.height() > 0 {
+                let (data_start, _, _) =
+                    grid.data_start_and_headers(sp.has_header, sp.header_row_1based, "Coluna");
+                let rel_c0 = grid.c0.saturating_sub(grid.sc);
+                let rel_c1 = grid.c1.saturating_sub(grid.sc);
+                let max_r = grid
+                    .r1
+                    .saturating_sub(grid.sr)
+                    .min(grid.range.height().saturating_sub(1));
+                for rr in data_start..=max_r {
+                    if row_is_empty(&grid.range, rr, rel_c0, rel_c1) {
+                        continue;
+                    }
+                    total_rows += 1;
+                    for (ci, keys) in col_keys.iter_mut().enumerate() {
+                        let k = grid
+                            .range
+                            .get((rr, rel_c0 + ci))
+                            .map(normalized_link_key_from_cell)
+                            .unwrap_or_default();
+                        keys.push(k);
+                    }
+                }
+            }
+        }
+        index_sources.push(SourceLinkColumns {
+            total_rows,
+            col_keys,
+        });
+    }
+    let index = MultiSourceLinkIndex {
+        sources: index_sources,
+        parent_key_sets: HashMap::new(),
+    };
+    suggest_multi_source_relations_with_index(&index, specs);
+}
+
+/// Valida a integridade da coluna de ligação usando o índice em memória (`HashSet` em cache).
+#[must_use]
+pub fn validate_multi_source_link_with_index(
+    index: &mut MultiSourceLinkIndex,
+    child_idx: usize,
+    child: &MultiSourceSpec,
+    parent_idx: usize,
+    parent: &MultiSourceSpec,
+) -> LinkValidationSummary {
+    let (Some(link_ci), Some(pkey_ci)) = (child.link_source_col_idx, child.parent_key_col_idx)
+    else {
+        return LinkValidationSummary::default();
+    };
+    let parent_key_available = parent.columns.iter().any(|c| c.source_index == pkey_ci);
+    let Some(parent_keys) = index.parent_key_set(parent_idx, pkey_ci) else {
+        return LinkValidationSummary::default();
+    };
+    let Some(child_src) = index.sources.get(child_idx) else {
+        return LinkValidationSummary::default();
+    };
+
+    let mut out = LinkValidationSummary {
+        parent_key_available,
+        ..Default::default()
+    };
+    if let Some(link_col) = child_src.col_keys.get(link_ci) {
+        for k in link_col {
+            out.total_child_rows += 1;
+            if k.is_empty() {
+                out.empty_link_rows += 1;
+                out.orphan_rows += 1;
+            } else if parent_keys.contains(k) {
+                out.matched_rows += 1;
+            } else {
+                out.orphan_rows += 1;
+            }
+        }
+    } else if child_src.total_rows > 0 {
+        out.total_child_rows = child_src.total_rows;
+        out.empty_link_rows = child_src.total_rows;
+        out.orphan_rows = child_src.total_rows;
+    }
+    out
 }
 
 /// Valida a integridade da coluna de ligação entre origem filha e origem pai (I40, I41, I44).
@@ -2854,6 +3173,70 @@ mod tests {
         let val_it = validate_multi_source_link(&path, &specs[1], &specs[0]);
         assert_eq!(val_it.matched_rows, 1);
         assert_eq!(val_it.orphan_rows, 1);
+
+        // Verifica que o carregador em passagem única + índice em memória produz resultados idênticos.
+        let refs: Vec<ExcelSourceRef> = table_sources.iter().map(|s| s.source.clone()).collect();
+        let (previews, mut link_idx) =
+            load_multi_source_previews_and_index(&path, &refs, true, None, "Coluna").unwrap();
+        assert_eq!(previews.len(), 3);
+        let mut idx_specs: Vec<MultiSourceSpec> = table_sources
+            .iter()
+            .zip(previews)
+            .enumerate()
+            .map(|(idx, (s, prev))| {
+                let clean_name = s
+                    .source
+                    .table_name
+                    .as_deref()
+                    .map(|t| t.strip_prefix("tb").unwrap_or(t))
+                    .unwrap_or(&s.source.sheet_name)
+                    .to_string();
+                MultiSourceSpec {
+                    source: s.source.clone(),
+                    block_name: clean_name,
+                    has_header: true,
+                    header_row_1based: None,
+                    role: if idx == 0 {
+                        MultiSourceRole::Root
+                    } else {
+                        MultiSourceRole::ChildOfImported {
+                            parent_source_idx: 0,
+                        }
+                    },
+                    columns: prev.columns,
+                    existing_target_type: None,
+                    append_columns: Vec::new(),
+                    link_source_col_idx: None,
+                    parent_key_col_idx: None,
+                    keep_unmatched_link_as_data: false,
+                    orphan_policy: OrphanPolicy::CreateEmptyParent,
+                }
+            })
+            .collect();
+        suggest_multi_source_relations_with_index(&link_idx, &mut idx_specs);
+        assert_eq!(idx_specs[1].link_source_col_idx, Some(0));
+        assert_eq!(idx_specs[1].parent_key_col_idx, Some(0));
+        assert_eq!(idx_specs[2].link_source_col_idx, Some(0));
+        assert_eq!(idx_specs[2].parent_key_col_idx, Some(1));
+        let idx_val_it = validate_multi_source_link_with_index(
+            &mut link_idx,
+            1,
+            &idx_specs[1],
+            0,
+            &idx_specs[0],
+        );
+        assert_eq!(idx_val_it.matched_rows, val_it.matched_rows);
+        assert_eq!(idx_val_it.orphan_rows, val_it.orphan_rows);
+        assert_eq!(idx_val_it.total_child_rows, val_it.total_child_rows);
+        let idx_val_lote = validate_multi_source_link_with_index(
+            &mut link_idx,
+            2,
+            &idx_specs[2],
+            1,
+            &idx_specs[1],
+        );
+        assert_eq!(idx_val_lote.matched_rows, 1);
+        assert_eq!(idx_val_lote.orphan_rows, 0);
 
         let cancel = AtomicBool::new(false);
         let rep = import_excel_multi_new_document(

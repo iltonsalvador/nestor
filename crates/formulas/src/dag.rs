@@ -34,6 +34,7 @@ pub struct ColumnMeta {
     pub uses_sibling_position: bool,
     pub is_volatile: bool,
     pub all_blocks: HashSet<TypeId>,
+    pub same_parent_blocks: HashSet<TypeId>,
 }
 
 /// Grafo dirigido acíclico de dependências entre colunas e coleções do schema.
@@ -173,22 +174,53 @@ pub fn analyze_expr(expr: &CompiledExpr, context_type: TypeId, schema: &Schema) 
     meta
 }
 
+fn add_collection_lineage_deps(
+    schema: &Schema,
+    mut tid: TypeId,
+    stop_at: Option<TypeId>,
+    deps: &mut HashSet<FieldId>,
+) {
+    let mut guard = 0usize;
+    while Some(tid) != stop_at {
+        let Some((parent_tid, coll_fid)) = schema.parent_of_type(tid) else {
+            break;
+        };
+        deps.insert(coll_fid);
+        tid = parent_tid;
+        guard += 1;
+        if guard > 64 {
+            break;
+        }
+    }
+}
+
 fn walk_expr(expr: &CompiledExpr, context_type: TypeId, schema: &Schema, meta: &mut ColumnMeta) {
     match expr {
         CompiledExpr::Number(_)
         | CompiledExpr::Text(_)
         | CompiledExpr::Boolean(_)
         | CompiledExpr::Error(_)
-        | CompiledExpr::AllUnresolved => {}
+        | CompiledExpr::AllUnresolved
+        | CompiledExpr::SameParentUnresolved => {}
         CompiledExpr::Ref(r) => match r {
             FieldRef::SameRow(fid) => {
                 meta.deps.insert(*fid);
             }
             FieldRef::Scoped {
-                target_type: _,
+                target_type,
                 field_id,
             } => {
                 meta.deps.insert(*field_id);
+                if *target_type != context_type
+                    && schema.subtree_types(context_type).contains(target_type)
+                {
+                    add_collection_lineage_deps(
+                        schema,
+                        *target_type,
+                        Some(context_type),
+                        &mut meta.deps,
+                    );
+                }
             }
             FieldRef::Collection(coll_fid) => {
                 meta.deps.insert(*coll_fid);
@@ -201,6 +233,20 @@ fn walk_expr(expr: &CompiledExpr, context_type: TypeId, schema: &Schema, meta: &
         } => {
             meta.deps.insert(*field_id);
             meta.all_blocks.insert(*target_type);
+            add_collection_lineage_deps(schema, *target_type, None, &mut meta.deps);
+        }
+        CompiledExpr::SameParent {
+            target_type,
+            field_id,
+        } => {
+            meta.deps.insert(*field_id);
+            meta.same_parent_blocks.insert(*target_type);
+            let stop_at = if *target_type == context_type {
+                schema.parent_of_type(context_type).map(|(p, _)| p)
+            } else {
+                schema.lowest_common_ancestor_type(context_type, *target_type)
+            };
+            add_collection_lineage_deps(schema, *target_type, stop_at, &mut meta.deps);
         }
         CompiledExpr::Unary { expr, .. } | CompiledExpr::Percent(expr) => {
             walk_expr(expr, context_type, schema, meta);

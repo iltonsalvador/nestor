@@ -617,15 +617,555 @@
     "error_count_one": "1 erro",
     "error_count_many": "{0} erros",
     "error_jump_tooltip": "Clique para ir até a próxima célula com erro de fórmula",
-    "copy_suffix": "(Cópia)"
+    "copy_suffix": "(Cópia)",
+    "categories": {
+      "aggregation": "Agregação",
+      "conditional": "Com critério",
+      "logical": "Lógicas",
+      "lookup": "Relacionar",
+      "text": "Texto",
+      "date_time": "Data e Hora",
+      "math": "Matemáticas",
+      "statistics": "Estatísticas",
+      "positional": "Posicionais"
+    },
+    "errors": {
+      "div_zero": { "code": "#DIV/0!", "description": "Divisão por zero." },
+      "ref": { "code": "#REF!", "description": "Referência a coluna ou bloco excluído ou inválido." },
+      "type": { "code": "#TIPO!", "description": "Tipo de dado incompatível com a operação ou função." },
+      "name": { "code": "#NOME?", "description": "Nome de função, coluna ou bloco não reconhecido." },
+      "not_found": { "code": "#N/D", "description": "Valor procurado não encontrado." },
+      "cycle": { "code": "#CICLO!", "description": "Referência circular detectada entre fórmulas." },
+      "value": { "code": "#VALOR!", "description": "Argumento ou valor inválido na expressão." },
+      "num": { "code": "#NUM!", "description": "Resultado numérico fora do domínio ou dos limites suportados." }
+    },
+    "keywords": {
+      "bool_true": "VERDADEIRO",
+      "bool_false": "FALSO",
+      "bool_true_aliases": ["TRUE", "SIM", "YES"],
+      "bool_false_aliases": ["FALSE", "NÃO", "NAO", "NO"],
+      "list_display": "[Lista ({0})]"
+    },
+    "syntax": {
+      "unclosed_quote": "Aspas duplas não fechadas",
+      "invalid_bracket": "Referência de coluna [...] inválida ou não fechada",
+      "invalid_block_quote": "Nome de bloco '...' inválido ou não fechado",
+      "invalid_number": "Número inválido",
+      "unexpected_char": "Caractere inesperado '{0}'",
+      "canonical_expected_lparen": "Esperado '(' na referência canônica",
+      "canonical_unclosed_rparen": "Referência canônica sem ')'",
+      "canonical_invalid_field_id": "FieldId inválido em @F(...)",
+      "canonical_invalid_collection_id": "FieldId inválido em @C(...)",
+      "canonical_expected_scoped": "Esperado '@B(type_id, field_id)'",
+      "canonical_invalid_type_id": "TypeId inválido em @B(...)",
+      "canonical_invalid_scoped_field_id": "FieldId inválido em @B(...)",
+      "canonical_unknown_tag": "Tag canônica desconhecida @{0}",
+      "unknown_error_literal": "Erro desconhecido: {0}",
+      "empty_formula": "Fórmula vazia",
+      "unexpected_trailing_token": "Trecho inesperado após a expressão",
+      "unexpected_end": "Fim inesperado da fórmula",
+      "missing_closing_paren": "Parêntese ')' não fechado",
+      "expected_closing_paren": "Esperado ')'",
+      "expected_column_after_block": "Esperado '[Coluna]' após o nome do bloco",
+      "expected_primary": "Esperado valor, referência ou função",
+      "incomplete_block_path": "Caminho de bloco incompleto",
+      "invalid_block_segment": "Segmento de bloco inválido",
+      "expected_column": "Esperado '[Coluna]'",
+      "unclosed_func_call": "Chamada de função sem ')' de fechamento",
+      "wrong_arg_separator": "Use ';' para separar argumentos (',' é separador decimal)",
+      "expected_arg_sep_or_paren": "Esperado ';' ou ')'"
+    },
+    "compile": {
+      "circular_reference": "Referência circular detectada (#CICLO!)",
+      "invalid_column_ref": "Referência de coluna inválida",
+      "invalid_collection_ref": "Referência de coleção inválida",
+      "invalid_block_ref": "Referência de bloco inválida",
+      "unknown_column_in_this_block": "Coluna '[{0}]' não encontrada neste bloco",
+      "unknown_name": "Nome desconhecido '{0}'",
+      "unknown_function": "Função '{0}' desconhecida",
+      "func_min_args": "Função '{0}' espera pelo menos {1} argumento(s)",
+      "func_max_args": "Função '{0}' aceita no máximo {1} argumento(s)",
+      "invalid_scope_ref": "Referência inválida em {0}(...)",
+      "unknown_column": "Coluna '[{0}]' não encontrada",
+      "scope_expects_block_col": "{0}(...) espera uma referência do tipo Bloco[Coluna]",
+      "block_not_found": "Bloco não encontrado",
+      "column_not_found_in_block": "Coluna '[{0}]' não encontrada no bloco '{1}'",
+      "unrelated_block_use_scope": "Bloco '{0}' não é ancestral nem descendente; use {1}({2}[{3}])",
+      "unknown_block": "Bloco '{0}' não encontrado",
+      "ambiguous_block": "Bloco '{0}' ambíguo; qualifique com o caminho do pai (ex.: Pai › {0})"
+    },
+    "functions": {
+      "ALL": {
+        "name": "TUDO",
+        "aliases": [],
+        "params": ["bloco[coluna]"],
+        "description": "Retorna todos os valores de uma coluna de qualquer bloco do documento.",
+        "example": "=BUSCAR([Produto]; TUDO(Catálogo[Produto]); TUDO(Catálogo[Preço]))"
+      },
+      "ALL_PARENT": {
+        "name": "TUDO.PAI",
+        "aliases": ["TUDO_PAI", "MESMO.PAI", "MESMO_PAI", "TUDO.MESMO.PAI", "TUDO_DO_MESMO_PAI"],
+        "params": ["bloco[coluna]"],
+        "description": "Retorna os valores de uma coluna pertencentes ao mesmo registro pai (ancestral comum) da linha atual.",
+        "example": "=SOMA(TUDO.PAI(Pagamentos[Valor]))"
+      },
+      "SUM": {
+        "name": "SOMA",
+        "aliases": [],
+        "params": ["valores", "..."],
+        "description": "Soma os números da lista ou dos argumentos. Células vazias valem 0.",
+        "example": "=SOMA(Itens[Total])"
+      },
+      "SUM_VISIBLE": {
+        "name": "SOMA_VISÍVEIS",
+        "aliases": ["SOMA_VISIVEIS"],
+        "params": ["valores", "..."],
+        "description": "Soma apenas os valores dos registros atualmente visíveis após filtros.",
+        "example": "=SOMA_VISÍVEIS(Itens[Total])"
+      },
+      "AVERAGE": {
+        "name": "MÉDIA",
+        "aliases": ["MEDIA"],
+        "params": ["valores", "..."],
+        "description": "Calcula a média aritmética ignorando células vazias.",
+        "example": "=MÉDIA(Itens[Unitário])"
+      },
+      "AVERAGE_VISIBLE": {
+        "name": "MÉDIA_VISÍVEIS",
+        "aliases": ["MEDIA_VISIVEIS", "MEDIA_VISÍVEIS", "MÉDIA_VISIVEIS"],
+        "params": ["valores", "..."],
+        "description": "Calcula a média apenas dos registros visíveis após filtros, ignorando vazios.",
+        "example": "=MÉDIA_VISÍVEIS(Itens[Unitário])"
+      },
+      "MIN": {
+        "name": "MÍN",
+        "aliases": ["MIN"],
+        "params": ["valores", "..."],
+        "description": "Retorna o menor valor entre listas ou argumentos avulsos, ignorando vazios.",
+        "example": "=MÍN(Itens[Unitário])"
+      },
+      "MIN_VISIBLE": {
+        "name": "MÍN_VISÍVEIS",
+        "aliases": ["MIN_VISIVEIS", "MIN_VISÍVEIS", "MÍN_VISIVEIS"],
+        "params": ["valores", "..."],
+        "description": "Retorna o menor valor entre registros visíveis.",
+        "example": "=MÍN_VISÍVEIS(Itens[Unitário])"
+      },
+      "MAX": {
+        "name": "MÁX",
+        "aliases": ["MAX"],
+        "params": ["valores", "..."],
+        "description": "Retorna o maior valor entre listas ou argumentos avulsos, ignorando vazios.",
+        "example": "=MÁX(Itens[Unitário])"
+      },
+      "MAX_VISIBLE": {
+        "name": "MÁX_VISÍVEIS",
+        "aliases": ["MAX_VISIVEIS", "MAX_VISÍVEIS", "MÁX_VISIVEIS"],
+        "params": ["valores", "..."],
+        "description": "Retorna o maior valor entre registros visíveis.",
+        "example": "=MÁX_VISÍVEIS(Itens[Unitário])"
+      },
+      "COUNT": {
+        "name": "CONTAR",
+        "aliases": ["CONT.VALORES"],
+        "params": ["coleção_ou_valores", "..."],
+        "description": "Conta registros de uma coleção filha ou células não vazias.",
+        "example": "=CONTAR(Itens)"
+      },
+      "COUNT_VISIBLE": {
+        "name": "CONTAR_VISÍVEIS",
+        "aliases": ["CONTAR_VISIVEIS"],
+        "params": ["coleção_ou_valores", "..."],
+        "description": "Conta registros visíveis de uma coleção ou células visíveis não vazias.",
+        "example": "=CONTAR_VISÍVEIS(Itens)"
+      },
+      "COUNTNUM": {
+        "name": "CONT.NÚM",
+        "aliases": ["CONT.NUM"],
+        "params": ["valores", "..."],
+        "description": "Conta quantos valores numéricos existem na lista, ignorando vazios e textos.",
+        "example": "=CONT.NÚM(Itens[Qtde])"
+      },
+      "COUNTNUM_VISIBLE": {
+        "name": "CONT.NÚM_VISÍVEIS",
+        "aliases": ["CONT.NUM_VISIVEIS", "CONT.NÚM_VISIVEIS"],
+        "params": ["valores", "..."],
+        "description": "Conta valores numéricos apenas nos registros visíveis.",
+        "example": "=CONT.NÚM_VISÍVEIS(Itens[Qtde])"
+      },
+      "DISTINCT": {
+        "name": "DISTINTOS",
+        "aliases": [],
+        "params": ["lista"],
+        "description": "Conta quantos valores distintos não vazios existem na lista.",
+        "example": "=DISTINTOS(Itens[Produto])"
+      },
+      "DISTINCT_VISIBLE": {
+        "name": "DISTINTOS_VISÍVEIS",
+        "aliases": ["DISTINTOS_VISIVEIS"],
+        "params": ["lista"],
+        "description": "Conta valores distintos não vazios entre registros visíveis.",
+        "example": "=DISTINTOS_VISÍVEIS(Itens[Produto])"
+      },
+      "SUMIF": {
+        "name": "SOMASE",
+        "aliases": [],
+        "params": ["lista_soma", "lista_critério", "critério"],
+        "description": "Soma os valores cujo critério correspondente é satisfeito.",
+        "example": "=SOMASE(Itens[Total]; Itens[Produto]; \"Mouse*\")"
+      },
+      "SUMIFS": {
+        "name": "SOMASES",
+        "aliases": [],
+        "params": ["lista_soma", "lista_critério1", "critério1", "..."],
+        "description": "Soma valores que atendem a todos os pares (lista; critério) simultaneamente.",
+        "example": "=SOMASES(Itens[Total]; Itens[Produto]; \"Mouse*\"; Itens[Qtde]; \">2\")"
+      },
+      "COUNTIF": {
+        "name": "CONT.SE",
+        "aliases": [],
+        "params": ["lista", "critério"],
+        "description": "Conta itens da lista que satisfazem o critério informado.",
+        "example": "=CONT.SE(Itens[Qtde]; \">3\")"
+      },
+      "COUNTIFS": {
+        "name": "CONT.SES",
+        "aliases": [],
+        "params": ["lista_critério1", "critério1", "..."],
+        "description": "Conta registros que atendem a todos os critérios informados.",
+        "example": "=CONT.SES(Itens[Produto]; \"Mouse*\"; Itens[Qtde]; \">1\")"
+      },
+      "AVERAGEIF": {
+        "name": "MÉDIASE",
+        "aliases": ["MEDIASE"],
+        "params": ["lista_média", "lista_critério", "critério"],
+        "description": "Calcula a média dos valores que atendem ao critério.",
+        "example": "=MÉDIASE(Itens[Unitário]; Itens[Qtde]; \">=2\")"
+      },
+      "AVERAGEIFS": {
+        "name": "MÉDIASES",
+        "aliases": ["MEDIASES"],
+        "params": ["lista_média", "lista_critério1", "critério1", "..."],
+        "description": "Calcula a média dos valores que atendem a todos os critérios.",
+        "example": "=MÉDIASES(Itens[Unitário]; Itens[Produto]; \"Mouse*\"; Itens[Qtde]; \">1\")"
+      },
+      "MAXIFS": {
+        "name": "MÁXIMOSE",
+        "aliases": ["MAXIMOSE", "MÁXIMOSES", "MAXIMOSES"],
+        "params": ["lista_máx", "lista_critério1", "critério1", "..."],
+        "description": "Retorna o maior valor entre os itens que satisfazem todos os critérios.",
+        "example": "=MÁXIMOSE(Itens[Unitário]; Itens[Qtde]; \">1\")"
+      },
+      "MINIFS": {
+        "name": "MÍNIMOSE",
+        "aliases": ["MINIMOSE", "MÍNIMOSES", "MINIMOSES"],
+        "params": ["lista_mín", "lista_critério1", "critério1", "..."],
+        "description": "Retorna o menor valor entre os itens que satisfazem todos os critérios.",
+        "example": "=MÍNIMOSE(Itens[Unitário]; Itens[Qtde]; \">1\")"
+      },
+      "IF": {
+        "name": "SE",
+        "aliases": [],
+        "params": ["condição", "valor_se_verdadeiro", "[valor_se_falso]"],
+        "description": "Avalia uma condição lógica com curto-circuito e retorna um dos ramos.",
+        "example": "=SE([Qtde] > 5; \"Atacado\"; \"Varejo\")"
+      },
+      "AND": {
+        "name": "E",
+        "aliases": [],
+        "params": ["condição1", "..."],
+        "description": "Retorna VERDADEIRO se todas as condições forem verdadeiras.",
+        "example": "=E([Qtde] > 0; [Unitário] > 0)"
+      },
+      "OR": {
+        "name": "OU",
+        "aliases": [],
+        "params": ["condição1", "..."],
+        "description": "Retorna VERDADEIRO se pelo menos uma condição for verdadeira.",
+        "example": "=OU([Qtde] = 0; ÉVAZIO([Produto]))"
+      },
+      "NOT": {
+        "name": "NÃO",
+        "aliases": ["NAO"],
+        "params": ["lógico"],
+        "description": "Inverte o valor lógico (VERDADEIRO ↔ FALSO).",
+        "example": "=NÃO(ÉVAZIO([Cliente]))"
+      },
+      "IFERROR": {
+        "name": "SEERRO",
+        "aliases": [],
+        "params": ["valor", "valor_se_erro"],
+        "description": "Retorna o segundo argumento caso o primeiro resulte em erro.",
+        "example": "=SEERRO([Total] / [Qtde]; 0)"
+      },
+      "ISBLANK": {
+        "name": "ÉVAZIO",
+        "aliases": ["EVAZIO"],
+        "params": ["valor"],
+        "description": "Retorna VERDADEIRO se o valor for vazio.",
+        "example": "=ÉVAZIO([Desconto])"
+      },
+      "LOOKUP": {
+        "name": "BUSCAR",
+        "aliases": ["PROCX"],
+        "params": ["valor", "coluna_chave", "coluna_resultado"],
+        "description": "Busca correspondência exata na coluna chave e devolve a primeira ocorrência na coluna resultado (ou #N/D).",
+        "example": "=BUSCAR([Produto]; TUDO(Catálogo[Produto]); TUDO(Catálogo[Preço]))"
+      },
+      "FILTER": {
+        "name": "FILTRAR",
+        "aliases": [],
+        "params": ["lista", "condições"],
+        "description": "Filtra os elementos da lista onde o critério/condição é verdadeiro.",
+        "example": "=SOMA(FILTRAR(Itens[Total]; Itens[Total] > 100))"
+      },
+      "CONCAT": {
+        "name": "CONCATENAR",
+        "aliases": [],
+        "params": ["texto1", "..."],
+        "description": "Une textos e valores em uma única cadeia de texto.",
+        "example": "=CONCATENAR([Produto]; \" (x\"; [Qtde]; \")\")"
+      },
+      "LEFT": {
+        "name": "ESQUERDA",
+        "aliases": [],
+        "params": ["texto", "[núm_caract]"],
+        "description": "Extrai os primeiros caracteres à esquerda do texto.",
+        "example": "=ESQUERDA([Produto]; 5)"
+      },
+      "RIGHT": {
+        "name": "DIREITA",
+        "aliases": [],
+        "params": ["texto", "[núm_caract]"],
+        "description": "Extrai os últimos caracteres à direita do texto.",
+        "example": "=DIREITA([Código]; 4)"
+      },
+      "MID": {
+        "name": "EXT.TEXTO",
+        "aliases": [],
+        "params": ["texto", "pos_inicial", "núm_caract"],
+        "description": "Extrai trecho de texto a partir da posição 1-based.",
+        "example": "=EXT.TEXTO([Código]; 2; 3)"
+      },
+      "UPPER": {
+        "name": "MAIÚSCULA",
+        "aliases": ["MAIUSCULA"],
+        "params": ["texto"],
+        "description": "Converte o texto para letras maiúsculas.",
+        "example": "=MAIÚSCULA([Cliente])"
+      },
+      "LOWER": {
+        "name": "MINÚSCULA",
+        "aliases": ["MINUSCULA"],
+        "params": ["texto"],
+        "description": "Converte o texto para letras minúsculas.",
+        "example": "=MINÚSCULA([Email])"
+      },
+      "TRIM": {
+        "name": "ARRUMAR",
+        "aliases": [],
+        "params": ["texto"],
+        "description": "Remove espaços extras no início, fim e entre palavras.",
+        "example": "=ARRUMAR([Cliente])"
+      },
+      "LEN": {
+        "name": "NÚM.CARACT",
+        "aliases": ["NUM.CARACT"],
+        "params": ["texto"],
+        "description": "Retorna o número de caracteres do texto.",
+        "example": "=NÚM.CARACT([Produto])"
+      },
+      "TEXT": {
+        "name": "TEXTO",
+        "aliases": [],
+        "params": ["valor", "formato"],
+        "description": "Formata um valor usando a sintaxe de formatos do Nestor (R108).",
+        "example": "=TEXTO([Total]; \"R$ #.##0,00\")"
+      },
+      "TODAY": {
+        "name": "HOJE",
+        "aliases": [],
+        "params": [],
+        "description": "Retorna a data atual (volátil: atualiza ao abrir ou recalcular).",
+        "example": "=DIAS(HOJE(); [Data])"
+      },
+      "NOW": {
+        "name": "AGORA",
+        "aliases": [],
+        "params": [],
+        "description": "Retorna a data e hora atuais (volátil: atualiza ao abrir ou recalcular).",
+        "example": "=AGORA()"
+      },
+      "DATE": {
+        "name": "DATA",
+        "aliases": [],
+        "params": ["ano", "mês", "dia"],
+        "description": "Constrói uma data a partir de ano, mês e dia.",
+        "example": "=DATA(2026; 12; 25)"
+      },
+      "YEAR": {
+        "name": "ANO",
+        "aliases": [],
+        "params": ["data"],
+        "description": "Extrai o ano de uma data ou data/hora.",
+        "example": "=ANO([Data])"
+      },
+      "MONTH": {
+        "name": "MÊS",
+        "aliases": ["MES"],
+        "params": ["data"],
+        "description": "Extrai o mês (1 a 12) de uma data ou data/hora.",
+        "example": "=MÊS([Data])"
+      },
+      "DAY": {
+        "name": "DIA",
+        "aliases": [],
+        "params": ["data"],
+        "description": "Extrai o dia do mês (1 a 31) de uma data ou data/hora.",
+        "example": "=DIA([Data])"
+      },
+      "HOUR": {
+        "name": "HORA",
+        "aliases": [],
+        "params": ["hora_ou_datahora"],
+        "description": "Extrai a hora (0 a 23) de um horário, data/hora ou duração.",
+        "example": "=HORA([Horário])"
+      },
+      "MINUTE": {
+        "name": "MINUTO",
+        "aliases": [],
+        "params": ["hora_ou_datahora"],
+        "description": "Extrai o minuto (0 a 59) de um horário, data/hora ou duração.",
+        "example": "=MINUTO([Horário])"
+      },
+      "SECOND": {
+        "name": "SEGUNDO",
+        "aliases": [],
+        "params": ["hora_ou_datahora"],
+        "description": "Extrai o segundo (0 a 59) de um horário, data/hora ou duração.",
+        "example": "=SEGUNDO([Horário])"
+      },
+      "DAYS": {
+        "name": "DIAS",
+        "aliases": [],
+        "params": ["data_final", "data_inicial"],
+        "description": "Retorna a diferença em dias entre duas datas.",
+        "example": "=DIAS([Entrega]; [Data])"
+      },
+      "EDATE": {
+        "name": "DATAM",
+        "aliases": [],
+        "params": ["data_inicial", "meses"],
+        "description": "Soma ou subtrai meses inteiros a uma data.",
+        "example": "=DATAM([Data]; 1)"
+      },
+      "ROUND": {
+        "name": "ARRED",
+        "aliases": [],
+        "params": ["número", "casas_decimais"],
+        "description": "Arredonda o número para a quantidade de casas decimais especificada.",
+        "example": "=ARRED([Unitário] * 1,15; 2)"
+      },
+      "ROUNDUP": {
+        "name": "ARREDONDAR.PARA.CIMA",
+        "aliases": ["ARRED.CIMA"],
+        "params": ["número", "casas_decimais"],
+        "description": "Arredonda afastando de zero.",
+        "example": "=ARREDONDAR.PARA.CIMA([Taxa]; 2)"
+      },
+      "ROUNDDOWN": {
+        "name": "ARREDONDAR.PARA.BAIXO",
+        "aliases": ["ARRED.BAIXO"],
+        "params": ["número", "casas_decimais"],
+        "description": "Arredonda aproximando de zero (trunca).",
+        "example": "=ARREDONDAR.PARA.BAIXO([Taxa]; 2)"
+      },
+      "ABS": {
+        "name": "ABS",
+        "aliases": [],
+        "params": ["número"],
+        "description": "Retorna o valor absoluto do número.",
+        "example": "=ABS([Saldo])"
+      },
+      "MOD": {
+        "name": "MOD",
+        "aliases": [],
+        "params": ["dividendo", "divisor"],
+        "description": "Retorna o resto da divisão com o sinal do divisor.",
+        "example": "=MOD([Número]; 2)"
+      },
+      "POWER": {
+        "name": "POTÊNCIA",
+        "aliases": ["POTENCIA"],
+        "params": ["base", "expoente"],
+        "description": "Eleva a base ao expoente informado.",
+        "example": "=POTÊNCIA([Lado]; 2)"
+      },
+      "SQRT": {
+        "name": "RAIZ",
+        "aliases": [],
+        "params": ["número"],
+        "description": "Retorna a raiz quadrada de um número não negativo.",
+        "example": "=RAIZ([Área])"
+      },
+      "MEDIAN": {
+        "name": "MEDIANA",
+        "aliases": [],
+        "params": ["valores", "..."],
+        "description": "Retorna a mediana dos valores numéricos, ignorando vazios.",
+        "example": "=MEDIANA(Itens[Unitário])"
+      },
+      "MODE": {
+        "name": "MODO",
+        "aliases": [],
+        "params": ["valores", "..."],
+        "description": "Retorna o número mais frequente da lista (ou #N/D se todos forem únicos).",
+        "example": "=MODO(Itens[Qtde])"
+      },
+      "STDEV": {
+        "name": "DESVPAD",
+        "aliases": ["DESVPAD.A"],
+        "params": ["valores", "..."],
+        "description": "Calcula o desvio padrão amostral (N-1), ignorando vazios.",
+        "example": "=DESVPAD(Itens[Unitário])"
+      },
+      "PERCENTILE": {
+        "name": "PERCENTIL",
+        "aliases": ["PERCENTIL.INC"],
+        "params": ["lista", "k (0..1)"],
+        "description": "Retorna o k-ésimo percentil inclusivo (k entre 0 e 1).",
+        "example": "=PERCENTIL(Itens[Unitário]; 0,9)"
+      },
+      "ROWNUM": {
+        "name": "NUM.REG",
+        "aliases": [],
+        "params": [],
+        "description": "Retorna a posição (1-based) do registro entre seus irmãos na ordem física.",
+        "example": "=NUM.REG()"
+      },
+      "SIBLINGS": {
+        "name": "QTD.IRMÃOS",
+        "aliases": ["QTD.IRMAOS"],
+        "params": [],
+        "description": "Retorna a quantidade total de registros irmãos no mesmo pai (ou na raiz).",
+        "example": "=QTD.IRMÃOS()"
+      },
+      "RUNNINGSUM": {
+        "name": "ACUMULADO",
+        "aliases": [],
+        "params": ["[coluna]"],
+        "description": "Retorna a soma acumulada da coluna desde o primeiro irmão até o registro atual.",
+        "example": "=ACUMULADO([Valor])"
+      }
+    }
   },
   "excel": {
     "imp_title": "Importar do Excel",
     "exp_title": "Exportar para Excel",
     "step_origin": "1. Origem",
-    "step_columns": "2. Colunas",
-    "step_preview": "3. Prévia",
-    "step_done": "4. Concluir",
+    "step_columns": "3. Colunas",
+    "step_preview": "4. Prévia",
+    "step_done": "5. Concluir",
     "back": "Voltar",
     "next": "Avançar",
     "finish_import": "Importar",
@@ -659,7 +1199,7 @@
     "skip_calculated": "Não exportar campos calculados",
     "step_destination": "2. Destino",
     "mode_new_file": "Arquivo novo",
-    "mode_append": "Arquivo atual (incrementar)",
+    "mode_append": "Arquivo atual (incremental)",
     "mode_merge_soon": "Mesclar (em versão futura)",
     "target_block_label": "Bloco de destino:",
     "under_selected_parent": "Sob o registro pai selecionado na grade ({0})",
@@ -757,6 +1297,14 @@
     "quick_reimport_no_profile": "Nenhum perfil salvo neste documento para reimportação rápida.",
     "clipboard_empty": "Área de transferência vazia ou sem dados tabulares.",
     "eda_blocks_imported": "Importados {0} bloco(s) de {1}.",
-    "eda_blocks_none": "Nenhum bloco compatível encontrado em {0}."
+    "eda_blocks_none": "Nenhum bloco compatível encontrado em {0}.",
+    "card_name_prefix": "Nome",
+    "card_block_prefix": "Bloco",
+    "card_role_prefix": "Papel",
+    "root_hierarchy_caption": "Ponto de partida da hierarquia",
+    "link_all_have_parent": "Todas as linhas têm pai",
+    "link_orphan_hint": "{0} linhas sem pai — serão tratadas pela opção ao lado",
+    "link_select_cols_hint": "Selecione a coluna de ligação e a chave no pai",
+    "loading_sources": "Lendo tabelas selecionadas…"
   }
 }

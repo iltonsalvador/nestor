@@ -32,7 +32,7 @@ use crate::theme::Palette;
 use nestor_core::{CellOverride, DataOp, NaiveDate, Operation, ScalarKind};
 use nestor_format::parse_user_input_with_format;
 use nestor_formulas::completion_context;
-use nestor_i18n::{fmt1, fmt2, Locale};
+use nestor_i18n::{fmt1, fmt2};
 use nestor_layout::GridTarget;
 use nestor_view::Selection;
 
@@ -279,7 +279,7 @@ fn draw_standard_address_input(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Pal
 
 fn draw_formula_editor_controls(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
     let t = app.t();
-    let is_en = app.locale == Locale::En;
+    let ui_locale = app.locale;
     let formula_locale = app.formula_locale();
 
     let Some(mut session) = app.formula_edit.take() else {
@@ -420,7 +420,7 @@ fn draw_formula_editor_controls(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Pa
             .selected_completion
             .min(comp_before.items.len().saturating_sub(1));
         if let Some(item) = comp_before.items.get(idx) {
-            apply_completion_item(&mut session, &comp_before, item, is_en);
+            apply_completion_item(&mut session, &comp_before, item, ui_locale);
         }
     }
 

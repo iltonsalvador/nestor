@@ -24,28 +24,22 @@ use crate::ast::{
     BinaryOp, FormulaLocale, ParsedExprKind, ParsedLiteral, ParsedNode, Span, UnaryOp,
 };
 use crate::lexer::{tokenize, SyntaxError, Token, TokenKind};
+use nestor_i18n::{FormulaSyntaxStrings, Locale};
 
 pub fn parse_formula(input: &str, locale: FormulaLocale) -> Result<ParsedNode, SyntaxError> {
+    let syn = &locale.i18n_locale().strings().formulas.syntax;
     let trimmed = input.trim();
     if trimmed.is_empty() || trimmed == "=" {
         return Err(SyntaxError {
             span: Span::new(0, input.len()),
-            message: if locale == FormulaLocale::En {
-                "Empty formula".to_string()
-            } else {
-                "Fórmula vazia".to_string()
-            },
+            message: syn.empty_formula.clone(),
         });
     }
     let tokens = tokenize(input, locale)?;
     if tokens.is_empty() {
         return Err(SyntaxError {
             span: Span::new(0, input.len()),
-            message: if locale == FormulaLocale::En {
-                "Empty formula".to_string()
-            } else {
-                "Fórmula vazia".to_string()
-            },
+            message: syn.empty_formula.clone(),
         });
     }
     let mut parser = Parser {
@@ -58,11 +52,7 @@ pub fn parse_formula(input: &str, locale: FormulaLocale) -> Result<ParsedNode, S
     if let Some(tok) = parser.peek() {
         return Err(SyntaxError {
             span: tok.span,
-            message: if locale == FormulaLocale::En {
-                "Unexpected token after expression".to_string()
-            } else {
-                "Trecho inesperado após a expressão".to_string()
-            },
+            message: syn.unexpected_trailing_token.clone(),
         });
     }
     Ok(node)
@@ -92,6 +82,10 @@ impl<'a> Parser<'a> {
 
     fn eof_span(&self) -> Span {
         Span::new(self.input_len.saturating_sub(1), self.input_len)
+    }
+
+    fn syn(&self) -> &'static FormulaSyntaxStrings {
+        &self.locale.i18n_locale().strings().formulas.syntax
     }
 
     fn parse_comparison(&mut self) -> Result<ParsedNode, SyntaxError> {
@@ -250,14 +244,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_primary(&mut self) -> Result<ParsedNode, SyntaxError> {
+        let syn = self.syn();
         let Some(tok) = self.peek().cloned() else {
             return Err(SyntaxError {
                 span: self.eof_span(),
-                message: if self.locale == FormulaLocale::En {
-                    "Unexpected end of formula".to_string()
-                } else {
-                    "Fim inesperado da fórmula".to_string()
-                },
+                message: syn.unexpected_end.clone(),
             });
         };
 
@@ -296,20 +287,12 @@ impl<'a> Parser<'a> {
                 let inner = self.parse_comparison()?;
                 let end_tok = self.next().ok_or_else(|| SyntaxError {
                     span: Span::new(start, self.input_len),
-                    message: if self.locale == FormulaLocale::En {
-                        "Missing closing ')'".to_string()
-                    } else {
-                        "Parêntese ')' não fechado".to_string()
-                    },
+                    message: syn.missing_closing_paren.clone(),
                 })?;
                 if end_tok.kind != TokenKind::RParen {
                     return Err(SyntaxError {
                         span: end_tok.span,
-                        message: if self.locale == FormulaLocale::En {
-                            "Expected ')'".to_string()
-                        } else {
-                            "Esperado ')'".to_string()
-                        },
+                        message: syn.expected_closing_paren.clone(),
                     });
                 }
                 Ok(ParsedNode {
@@ -366,20 +349,12 @@ impl<'a> Parser<'a> {
                 }
                 Err(SyntaxError {
                     span: tok.span,
-                    message: if self.locale == FormulaLocale::En {
-                        "Expected '[Column]' after block name".to_string()
-                    } else {
-                        "Esperado '[Coluna]' após o nome do bloco".to_string()
-                    },
+                    message: syn.expected_column_after_block.clone(),
                 })
             }
             _ => Err(SyntaxError {
                 span: tok.span,
-                message: if self.locale == FormulaLocale::En {
-                    "Expected value, reference, or function".to_string()
-                } else {
-                    "Esperado valor, referência ou função".to_string()
-                },
+                message: syn.expected_primary.clone(),
             }),
         }
     }
@@ -406,6 +381,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_scoped_ref(&mut self) -> Result<ParsedNode, SyntaxError> {
+        let syn = self.syn();
         let first = self.next().unwrap();
         let start = first.span.start;
         let mut block_path = Vec::new();
@@ -417,26 +393,26 @@ impl<'a> Parser<'a> {
             self.next();
             let seg = self.next().ok_or_else(|| SyntaxError {
                 span: self.eof_span(),
-                message: "Caminho de bloco incompleto".to_string(),
+                message: syn.incomplete_block_path.clone(),
             })?;
             match &seg.kind {
                 TokenKind::Ident(s) | TokenKind::QuotedBlock(s) => block_path.push(s.clone()),
                 _ => {
                     return Err(SyntaxError {
                         span: seg.span,
-                        message: "Segmento de bloco inválido".to_string(),
+                        message: syn.invalid_block_segment.clone(),
                     })
                 }
             }
         }
         let col_tok = self.next().ok_or_else(|| SyntaxError {
             span: self.eof_span(),
-            message: "Esperado '[Coluna]'".to_string(),
+            message: syn.expected_column.clone(),
         })?;
         let TokenKind::BracketRef(col) = &col_tok.kind else {
             return Err(SyntaxError {
                 span: col_tok.span,
-                message: "Esperado '[Coluna]'".to_string(),
+                message: syn.expected_column.clone(),
             });
         };
         Ok(ParsedNode {
@@ -453,6 +429,7 @@ impl<'a> Parser<'a> {
         name: String,
         name_span: Span,
     ) -> Result<ParsedNode, SyntaxError> {
+        let syn = self.syn();
         self.next(); // ident
         self.next(); // LParen
         let mut args = Vec::new();
@@ -462,42 +439,34 @@ impl<'a> Parser<'a> {
                 let Some(sep) = self.peek().cloned() else {
                     return Err(SyntaxError {
                         span: Span::new(name_span.start, self.input_len),
-                        message: if self.locale == FormulaLocale::En {
-                            "Unclosed function call ')'".to_string()
-                        } else {
-                            "Chamada de função sem ')' de fechamento".to_string()
-                        },
+                        message: syn.unclosed_func_call.clone(),
                     });
                 };
+                let uses_semi = self.locale.uses_decimal_comma();
                 match sep.kind {
                     TokenKind::RParen => break,
-                    TokenKind::Semi if self.locale == FormulaLocale::PtBr => {
+                    TokenKind::Semi if uses_semi => {
                         self.next();
                     }
-                    TokenKind::Comma if self.locale != FormulaLocale::PtBr => {
+                    TokenKind::Comma if !uses_semi => {
                         self.next();
                     }
-                    TokenKind::Comma if self.locale == FormulaLocale::PtBr => {
+                    TokenKind::Comma if uses_semi => {
                         return Err(SyntaxError {
                             span: sep.span,
-                            message: "Use ';' para separar argumentos (',' é separador decimal)"
-                                .to_string(),
+                            message: syn.wrong_arg_separator.clone(),
                         });
                     }
-                    TokenKind::Semi if self.locale != FormulaLocale::PtBr => {
+                    TokenKind::Semi if !uses_semi => {
                         return Err(SyntaxError {
                             span: sep.span,
-                            message: "Use ',' to separate arguments".to_string(),
+                            message: syn.wrong_arg_separator.clone(),
                         });
                     }
                     _ => {
                         return Err(SyntaxError {
                             span: sep.span,
-                            message: if self.locale == FormulaLocale::En {
-                                "Expected ',' or ')'".to_string()
-                            } else {
-                                "Esperado ';' ou ')'".to_string()
-                            },
+                            message: syn.expected_arg_sep_or_paren.clone(),
                         });
                     }
                 }
@@ -505,7 +474,7 @@ impl<'a> Parser<'a> {
         }
         let close = self.next().ok_or_else(|| SyntaxError {
             span: Span::new(name_span.start, self.input_len),
-            message: "Esperado ')'".to_string(),
+            message: syn.expected_closing_paren.clone(),
         })?;
         Ok(ParsedNode {
             span: Span::new(name_span.start, close.span.end),
@@ -519,17 +488,22 @@ impl<'a> Parser<'a> {
 }
 
 fn parse_bool_ident(name: &str, locale: FormulaLocale) -> Option<bool> {
-    let up = name.to_uppercase();
-    match locale {
-        FormulaLocale::PtBr => match up.as_str() {
-            "VERDADEIRO" | "TRUE" => Some(true),
-            "FALSO" | "FALSE" => Some(false),
-            _ => None,
-        },
-        FormulaLocale::En | FormulaLocale::Canonical => match up.as_str() {
-            "TRUE" => Some(true),
-            "FALSE" => Some(false),
-            _ => None,
-        },
-    }
+    let up = name.trim().to_uppercase();
+    let check_locale = |loc: Locale| -> Option<bool> {
+        let kw = &loc.strings().formulas.keywords;
+        if kw.bool_true.trim().to_uppercase() == up {
+            return Some(true);
+        }
+        if kw.bool_false.trim().to_uppercase() == up {
+            return Some(false);
+        }
+        None
+    };
+    check_locale(locale.i18n_locale()).or_else(|| {
+        if locale != FormulaLocale::En && locale != FormulaLocale::Canonical {
+            check_locale(Locale::En)
+        } else {
+            None
+        }
+    })
 }

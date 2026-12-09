@@ -101,6 +101,11 @@ impl AppPaths {
 }
 
 #[cfg(any(test, all(unix, not(target_os = "macos"))))]
+fn is_unix_absolute(path: &str) -> bool {
+    path.starts_with('/')
+}
+
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
 fn resolve_unix_xdg_paths(
     xdg_config_home: Option<&str>,
     xdg_state_home: Option<&str>,
@@ -113,13 +118,13 @@ fn resolve_unix_xdg_paths(
 
     let config_base = xdg_config_home
         .map(str::trim)
-        .filter(|s| !s.is_empty() && Path::new(s).is_absolute())
+        .filter(|s| is_unix_absolute(s))
         .map(PathBuf::from)
         .or_else(|| home_path.as_ref().map(|h| h.join(".config")))?;
 
     let state_base = xdg_state_home
         .map(str::trim)
-        .filter(|s| !s.is_empty() && Path::new(s).is_absolute())
+        .filter(|s| is_unix_absolute(s))
         .map(PathBuf::from)
         .or_else(|| home_path.as_ref().map(|h| h.join(".local").join("state")))?;
 
@@ -646,8 +651,14 @@ mod tests {
             Some("/home/alice"),
         )
         .unwrap();
-        assert_eq!(resolved.config_dir, PathBuf::from("/custom/cfg/nestor"));
-        assert_eq!(resolved.state_dir, PathBuf::from("/custom/state/nestor"));
+        assert_eq!(
+            resolved.config_dir,
+            PathBuf::from("/custom/cfg").join("nestor")
+        );
+        assert_eq!(
+            resolved.state_dir,
+            PathBuf::from("/custom/state").join("nestor")
+        );
 
         let fallback = resolve_unix_xdg_paths(
             Some("relative/cfg"),
@@ -657,11 +668,14 @@ mod tests {
         .unwrap();
         assert_eq!(
             fallback.config_dir,
-            PathBuf::from("/home/alice/.config/nestor")
+            PathBuf::from("/home/alice").join(".config").join("nestor")
         );
         assert_eq!(
             fallback.state_dir,
-            PathBuf::from("/home/alice/.local/state/nestor")
+            PathBuf::from("/home/alice")
+                .join(".local")
+                .join("state")
+                .join("nestor")
         );
 
         let win = resolve_windows_paths(
@@ -681,7 +695,10 @@ mod tests {
         let mac = resolve_macos_paths(Some("/Users/alice")).unwrap();
         assert_eq!(
             mac.config_dir,
-            PathBuf::from("/Users/alice/Library/Application Support/nestor")
+            PathBuf::from("/Users/alice")
+                .join("Library")
+                .join("Application Support")
+                .join("nestor")
         );
         assert_eq!(mac.config_dir, mac.state_dir);
     }

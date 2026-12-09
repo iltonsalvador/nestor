@@ -24,6 +24,7 @@
 use crate::ast::{FormulaLocale, Span};
 use crate::error::FormulaError;
 use nestor_core::{Decimal, FieldId, TypeId};
+use nestor_i18n::fmt1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TokenKind {
@@ -73,6 +74,8 @@ pub fn tokenize(input: &str, locale: FormulaLocale) -> Result<Vec<Token>, Syntax
     let bytes = input.as_bytes();
     let mut i = 0usize;
 
+    let syn = &locale.i18n_locale().strings().formulas.syntax;
+
     while i < bytes.len() && bytes[i].is_ascii_whitespace() {
         i += 1;
     }
@@ -80,9 +83,10 @@ pub fn tokenize(input: &str, locale: FormulaLocale) -> Result<Vec<Token>, Syntax
         i += 1;
     }
 
-    let dec_sep = match locale {
-        FormulaLocale::PtBr => ',',
-        FormulaLocale::En | FormulaLocale::Canonical => '.',
+    let dec_sep = if locale.uses_decimal_comma() {
+        ','
+    } else {
+        '.'
     };
 
     while i < input.len() {
@@ -247,7 +251,7 @@ pub fn tokenize(input: &str, locale: FormulaLocale) -> Result<Vec<Token>, Syntax
                 if !closed {
                     return Err(SyntaxError {
                         span: Span::new(start, i),
-                        message: msg_unclosed_quote(locale),
+                        message: syn.unclosed_quote.clone(),
                     });
                 }
                 tokens.push(Token {
@@ -271,7 +275,7 @@ pub fn tokenize(input: &str, locale: FormulaLocale) -> Result<Vec<Token>, Syntax
                 if !closed || name.trim().is_empty() {
                     return Err(SyntaxError {
                         span: Span::new(start, i),
-                        message: msg_invalid_bracket(locale),
+                        message: syn.invalid_bracket.clone(),
                     });
                 }
                 tokens.push(Token {
@@ -301,7 +305,7 @@ pub fn tokenize(input: &str, locale: FormulaLocale) -> Result<Vec<Token>, Syntax
                 if !closed || name.trim().is_empty() {
                     return Err(SyntaxError {
                         span: Span::new(start, i),
-                        message: msg_invalid_block_quote(locale),
+                        message: syn.invalid_block_quote.clone(),
                     });
                 }
                 tokens.push(Token {
@@ -314,7 +318,7 @@ pub fn tokenize(input: &str, locale: FormulaLocale) -> Result<Vec<Token>, Syntax
                 let Some(tag) = input[i..].chars().next() else {
                     return Err(SyntaxError {
                         span: Span::new(start, i),
-                        message: msg_unexpected_char(locale, '@'),
+                        message: fmt1(&syn.unexpected_char, '@'),
                     });
                 };
                 let tag_up = tag.to_ascii_uppercase();
@@ -325,13 +329,13 @@ pub fn tokenize(input: &str, locale: FormulaLocale) -> Result<Vec<Token>, Syntax
                 if !input[i..].starts_with('(') {
                     return Err(SyntaxError {
                         span: Span::new(start, i),
-                        message: "Esperado '(' na referência canônica".to_string(),
+                        message: syn.canonical_expected_lparen.clone(),
                     });
                 }
                 i += 1;
                 let close_rel = input[i..].find(')').ok_or_else(|| SyntaxError {
                     span: Span::new(start, input.len()),
-                    message: "Referência canônica sem ')'".to_string(),
+                    message: syn.canonical_unclosed_rparen.clone(),
                 })?;
                 let inner = &input[i..i + close_rel];
                 i += close_rel + 1;
@@ -340,7 +344,7 @@ pub fn tokenize(input: &str, locale: FormulaLocale) -> Result<Vec<Token>, Syntax
                     'F' => {
                         let fid = FieldId::parse_str(inner.trim()).map_err(|_| SyntaxError {
                             span,
-                            message: "FieldId inválido em @F(...)".to_string(),
+                            message: syn.canonical_invalid_field_id.clone(),
                         })?;
                         tokens.push(Token {
                             kind: TokenKind::CanonicalField(fid),
@@ -350,7 +354,7 @@ pub fn tokenize(input: &str, locale: FormulaLocale) -> Result<Vec<Token>, Syntax
                     'C' => {
                         let fid = FieldId::parse_str(inner.trim()).map_err(|_| SyntaxError {
                             span,
-                            message: "FieldId inválido em @C(...)".to_string(),
+                            message: syn.canonical_invalid_collection_id.clone(),
                         })?;
                         tokens.push(Token {
                             kind: TokenKind::CanonicalCollection(fid),
@@ -361,16 +365,16 @@ pub fn tokenize(input: &str, locale: FormulaLocale) -> Result<Vec<Token>, Syntax
                         let Some((t_s, f_s)) = inner.split_once(',') else {
                             return Err(SyntaxError {
                                 span,
-                                message: "Esperado '@B(type_id, field_id)'".to_string(),
+                                message: syn.canonical_expected_scoped.clone(),
                             });
                         };
                         let tid = TypeId::parse_str(t_s.trim()).map_err(|_| SyntaxError {
                             span,
-                            message: "TypeId inválido em @B(...)".to_string(),
+                            message: syn.canonical_invalid_type_id.clone(),
                         })?;
                         let fid = FieldId::parse_str(f_s.trim()).map_err(|_| SyntaxError {
                             span,
-                            message: "FieldId inválido em @B(...)".to_string(),
+                            message: syn.canonical_invalid_scoped_field_id.clone(),
                         })?;
                         tokens.push(Token {
                             kind: TokenKind::CanonicalScoped {
@@ -383,7 +387,7 @@ pub fn tokenize(input: &str, locale: FormulaLocale) -> Result<Vec<Token>, Syntax
                     _ => {
                         return Err(SyntaxError {
                             span,
-                            message: format!("Tag canônica desconhecida @{tag_up}"),
+                            message: fmt1(&syn.canonical_unknown_tag, tag_up),
                         });
                     }
                 }
@@ -410,7 +414,7 @@ pub fn tokenize(input: &str, locale: FormulaLocale) -> Result<Vec<Token>, Syntax
                 } else {
                     return Err(SyntaxError {
                         span: Span::new(start, i),
-                        message: format!("erro desconhecido: {raw_err}"),
+                        message: fmt1(&syn.unknown_error_literal, raw_err),
                     });
                 }
             }
@@ -434,12 +438,12 @@ pub fn tokenize(input: &str, locale: FormulaLocale) -> Result<Vec<Token>, Syntax
                 if raw.ends_with('.') {
                     return Err(SyntaxError {
                         span: Span::new(start, i),
-                        message: msg_invalid_number(locale),
+                        message: syn.invalid_number.clone(),
                     });
                 }
                 let dec = Decimal::parse_canonical(&raw).map_err(|_| SyntaxError {
                     span: Span::new(start, i),
-                    message: msg_invalid_number(locale),
+                    message: syn.invalid_number.clone(),
                 })?;
                 tokens.push(Token {
                     kind: TokenKind::Number(dec),
@@ -463,7 +467,7 @@ pub fn tokenize(input: &str, locale: FormulaLocale) -> Result<Vec<Token>, Syntax
             other => {
                 return Err(SyntaxError {
                     span: Span::new(start, start + other.len_utf8()),
-                    message: msg_unexpected_char(locale, other),
+                    message: fmt1(&syn.unexpected_char, other),
                 });
             }
         }
@@ -478,44 +482,4 @@ fn is_ident_start(c: char) -> bool {
 
 fn is_ident_cont(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '.'
-}
-
-fn msg_unclosed_quote(locale: FormulaLocale) -> String {
-    if locale == FormulaLocale::En {
-        "Unclosed string literal".to_string()
-    } else {
-        "Aspas duplas não fechadas".to_string()
-    }
-}
-
-fn msg_invalid_bracket(locale: FormulaLocale) -> String {
-    if locale == FormulaLocale::En {
-        "Invalid or unclosed column reference [...]".to_string()
-    } else {
-        "Referência de coluna [...] inválida ou não fechada".to_string()
-    }
-}
-
-fn msg_invalid_block_quote(locale: FormulaLocale) -> String {
-    if locale == FormulaLocale::En {
-        "Invalid or unclosed block name '...'".to_string()
-    } else {
-        "Nome de bloco '...' inválido ou não fechado".to_string()
-    }
-}
-
-fn msg_invalid_number(locale: FormulaLocale) -> String {
-    if locale == FormulaLocale::En {
-        "Invalid numeric literal".to_string()
-    } else {
-        "Número inválido".to_string()
-    }
-}
-
-fn msg_unexpected_char(locale: FormulaLocale, c: char) -> String {
-    if locale == FormulaLocale::En {
-        format!("Unexpected character '{c}'")
-    } else {
-        format!("Caractere inesperado '{c}'")
-    }
 }

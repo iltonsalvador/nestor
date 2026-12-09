@@ -15,30 +15,40 @@
 // You should have received a copy of the GNU General Public License
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
-//! Internacionalização (`pt-BR` e `en`) para o aplicativo `nestor` (Nested Data Editor).
+//! Internacionalização (`pt-BR`, `en`, `es`, `fr` e `zh-CN`) para o aplicativo `nestor` (Nested Data Editor).
 //!
 //! Os pacotes JSON são embutidos no binário via `include_str!` e desserializados uma
-//! única vez sob demanda com `OnceLock`, evitando leitura de disco em tempo de execução.
+//! única vez sob demanda com `OnceLock`, aplicando fallback automático para inglês (`en`)
+//! em qualquer chave ausente.
 
 use serde::Deserialize;
 use std::sync::OnceLock;
 
 const PT_BR_JSON: &str = include_str!("../locales/pt-BR.json");
 const EN_JSON: &str = include_str!("../locales/en.json");
+const ES_JSON: &str = include_str!("../locales/es.json");
+const FR_JSON: &str = include_str!("../locales/fr.json");
+const ZH_CN_JSON: &str = include_str!("../locales/zh-CN.json");
 
 static PT_BR_BUNDLE: OnceLock<Translations> = OnceLock::new();
 static EN_BUNDLE: OnceLock<Translations> = OnceLock::new();
+static ES_BUNDLE: OnceLock<Translations> = OnceLock::new();
+static FR_BUNDLE: OnceLock<Translations> = OnceLock::new();
+static ZH_CN_BUNDLE: OnceLock<Translations> = OnceLock::new();
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Locale {
     PtBr,
     En,
+    Es,
+    Fr,
+    ZhCn,
 }
 
 impl Locale {
     #[must_use]
     pub const fn all() -> &'static [Self] {
-        &[Self::PtBr, Self::En]
+        &[Self::PtBr, Self::En, Self::Es, Self::Fr, Self::ZhCn]
     }
 
     #[must_use]
@@ -46,6 +56,9 @@ impl Locale {
         match self {
             Self::PtBr => "pt-BR",
             Self::En => "en",
+            Self::Es => "es",
+            Self::Fr => "fr",
+            Self::ZhCn => "zh-CN",
         }
     }
 
@@ -54,6 +67,9 @@ impl Locale {
         match self {
             Self::PtBr => "PT-BR",
             Self::En => "EN",
+            Self::Es => "ES",
+            Self::Fr => "FR",
+            Self::ZhCn => "ZH-CN",
         }
     }
 
@@ -62,14 +78,25 @@ impl Locale {
         match self {
             Self::PtBr => "Português (Brasil)",
             Self::En => "English",
+            Self::Es => "Español",
+            Self::Fr => "Français",
+            Self::ZhCn => "简体中文",
         }
+    }
+
+    #[must_use]
+    pub const fn uses_decimal_comma(self) -> bool {
+        matches!(self, Self::PtBr | Self::Es | Self::Fr)
     }
 
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
             Self::PtBr => Self::En,
-            Self::En => Self::PtBr,
+            Self::En => Self::Es,
+            Self::Es => Self::Fr,
+            Self::Fr => Self::ZhCn,
+            Self::ZhCn => Self::PtBr,
         }
     }
 
@@ -89,6 +116,12 @@ impl Locale {
             Some(Self::PtBr)
         } else if norm == "en" || norm.starts_with("en-") {
             Some(Self::En)
+        } else if norm == "es" || norm.starts_with("es-") {
+            Some(Self::Es)
+        } else if norm == "fr" || norm.starts_with("fr-") {
+            Some(Self::Fr)
+        } else if norm == "zh" || norm.starts_with("zh-") {
+            Some(Self::ZhCn)
         } else {
             None
         }
@@ -125,10 +158,21 @@ impl Locale {
     pub fn strings(self) -> &'static Translations {
         match self {
             Self::PtBr => PT_BR_BUNDLE.get_or_init(|| {
-                Translations::from_json_str(PT_BR_JSON).expect("valid pt-BR locale JSON")
+                Translations::from_json_with_en_fallback(PT_BR_JSON)
+                    .expect("valid pt-BR locale JSON")
             }),
             Self::En => EN_BUNDLE.get_or_init(|| {
                 Translations::from_json_str(EN_JSON).expect("valid en locale JSON")
+            }),
+            Self::Es => ES_BUNDLE.get_or_init(|| {
+                Translations::from_json_with_en_fallback(ES_JSON).expect("valid es locale JSON")
+            }),
+            Self::Fr => FR_BUNDLE.get_or_init(|| {
+                Translations::from_json_with_en_fallback(FR_JSON).expect("valid fr locale JSON")
+            }),
+            Self::ZhCn => ZH_CN_BUNDLE.get_or_init(|| {
+                Translations::from_json_with_en_fallback(ZH_CN_JSON)
+                    .expect("valid zh-CN locale JSON")
             }),
         }
     }
@@ -198,6 +242,34 @@ pub struct Translations {
 impl Translations {
     pub fn from_json_str(raw: &str) -> Result<Self, serde_json::Error> {
         serde_json::from_str(raw)
+    }
+
+    /// Desserializa um pacote de idioma aplicando fallback recursivo para o inglês (`en.json`)
+    /// em qualquer chave ausente.
+    pub fn from_json_with_en_fallback(raw: &str) -> Result<Self, serde_json::Error> {
+        let mut base: serde_json::Value = serde_json::from_str(EN_JSON)?;
+        let overlay: serde_json::Value = serde_json::from_str(raw)?;
+        merge_json_values(&mut base, overlay);
+        serde_json::from_value(base)
+    }
+}
+
+fn merge_json_values(base: &mut serde_json::Value, overlay: serde_json::Value) {
+    match (base, overlay) {
+        (serde_json::Value::Object(b_map), serde_json::Value::Object(o_map)) => {
+            for (k, o_val) in o_map {
+                if o_val.is_null() {
+                    continue;
+                }
+                if let Some(b_val) = b_map.get_mut(&k) {
+                    merge_json_values(b_val, o_val);
+                } else {
+                    b_map.insert(k, o_val);
+                }
+            }
+        }
+        (_, serde_json::Value::Null) => {}
+        (b, o) => *b = o,
     }
 }
 
@@ -808,6 +880,119 @@ pub struct SchemaDefaultStrings {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct FormulaCategoryStrings {
+    pub aggregation: String,
+    pub conditional: String,
+    pub logical: String,
+    pub lookup: String,
+    pub text: String,
+    pub date_time: String,
+    pub math: String,
+    pub statistics: String,
+    pub positional: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FormulaErrorEntry {
+    pub code: String,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FormulaErrorStrings {
+    pub div_zero: FormulaErrorEntry,
+    #[serde(rename = "ref")]
+    pub r#ref: FormulaErrorEntry,
+    #[serde(rename = "type")]
+    pub r#type: FormulaErrorEntry,
+    pub name: FormulaErrorEntry,
+    pub not_found: FormulaErrorEntry,
+    pub cycle: FormulaErrorEntry,
+    pub value: FormulaErrorEntry,
+    pub num: FormulaErrorEntry,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FormulaKeywordsStrings {
+    pub bool_true: String,
+    pub bool_false: String,
+    #[serde(default)]
+    pub bool_true_aliases: Vec<String>,
+    #[serde(default)]
+    pub bool_false_aliases: Vec<String>,
+    pub list_display: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FormulaSyntaxStrings {
+    pub unclosed_quote: String,
+    pub invalid_bracket: String,
+    pub invalid_block_quote: String,
+    pub invalid_number: String,
+    pub unexpected_char: String,
+    pub canonical_expected_lparen: String,
+    pub canonical_unclosed_rparen: String,
+    pub canonical_invalid_field_id: String,
+    pub canonical_invalid_collection_id: String,
+    pub canonical_expected_scoped: String,
+    pub canonical_invalid_type_id: String,
+    pub canonical_invalid_scoped_field_id: String,
+    pub canonical_unknown_tag: String,
+    pub unknown_error_literal: String,
+    pub empty_formula: String,
+    pub unexpected_trailing_token: String,
+    pub unexpected_end: String,
+    pub missing_closing_paren: String,
+    pub expected_closing_paren: String,
+    pub expected_column_after_block: String,
+    pub expected_primary: String,
+    pub incomplete_block_path: String,
+    pub invalid_block_segment: String,
+    pub expected_column: String,
+    pub unclosed_func_call: String,
+    pub wrong_arg_separator: String,
+    pub expected_arg_sep_or_paren: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FormulaCompileStrings {
+    pub circular_reference: String,
+    pub invalid_column_ref: String,
+    pub invalid_collection_ref: String,
+    pub invalid_block_ref: String,
+    pub unknown_column_in_this_block: String,
+    pub unknown_name: String,
+    pub unknown_function: String,
+    pub func_min_args: String,
+    pub func_max_args: String,
+    pub invalid_scope_ref: String,
+    pub unknown_column: String,
+    pub scope_expects_block_col: String,
+    pub block_not_found: String,
+    pub column_not_found_in_block: String,
+    pub unrelated_block_use_scope: String,
+    pub unknown_block: String,
+    pub ambiguous_block: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FormulaFuncStrings {
+    pub name: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    pub params: Vec<String>,
+    pub description: String,
+    pub example: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FormulaStrings {
     pub fx_tooltip: String,
     pub scope_cell_only: String,
@@ -846,6 +1031,12 @@ pub struct FormulaStrings {
     pub error_count_many: String,
     pub error_jump_tooltip: String,
     pub copy_suffix: String,
+    pub categories: FormulaCategoryStrings,
+    pub errors: FormulaErrorStrings,
+    pub keywords: FormulaKeywordsStrings,
+    pub syntax: FormulaSyntaxStrings,
+    pub compile: FormulaCompileStrings,
+    pub functions: std::collections::HashMap<String, FormulaFuncStrings>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -989,6 +1180,14 @@ pub struct ExcelStrings {
     pub clipboard_empty: String,
     pub eda_blocks_imported: String,
     pub eda_blocks_none: String,
+    pub card_name_prefix: String,
+    pub card_block_prefix: String,
+    pub card_role_prefix: String,
+    pub root_hierarchy_caption: String,
+    pub link_all_have_parent: String,
+    pub link_orphan_hint: String,
+    pub link_select_cols_hint: String,
+    pub loading_sources: String,
 }
 
 #[cfg(test)]
@@ -996,37 +1195,68 @@ mod tests {
     use super::*;
 
     #[test]
-    fn both_locale_packages_parse_cleanly() {
-        let pt = Locale::PtBr.strings();
-        let en = Locale::En.strings();
-        assert_eq!(pt.app.name, "nestor");
-        assert_eq!(en.app.name, "nestor");
-        assert_eq!(pt.app.description, "Nested Data Editor");
-        assert_eq!(en.app.description, "Nested Data Editor");
-        assert!(!pt.ribbon.group_file.is_empty());
-        assert!(!en.ribbon.group_file.is_empty());
+    fn all_locale_packages_parse_cleanly() {
+        for &loc in Locale::all() {
+            let t = loc.strings();
+            assert_eq!(t.app.name, "nestor", "locale {}", loc.code());
+            assert!(!t.app.description.is_empty(), "locale {}", loc.code());
+            assert!(!t.ribbon.group_file.is_empty(), "locale {}", loc.code());
+        }
     }
 
     #[test]
-    fn placeholders_match_between_pt_br_and_en() {
-        let pt_val: serde_json::Value = serde_json::from_str(PT_BR_JSON).unwrap();
+    fn partial_locale_falls_back_to_english() {
+        let partial = r#"{
+            "app": {
+                "untitled": "Sin título"
+            },
+            "ribbon": {
+                "save": "Guardar"
+            }
+        }"#;
+        let merged = Translations::from_json_with_en_fallback(partial).unwrap();
+        let en = Locale::En.strings();
+        assert_eq!(merged.app.untitled, "Sin título");
+        assert_eq!(merged.ribbon.save, "Guardar");
+        assert_eq!(merged.app.name, en.app.name);
+        assert_eq!(merged.ribbon.open, en.ribbon.open);
+        assert_eq!(
+            merged.formulas.functions["SUM"].name,
+            en.formulas.functions["SUM"].name
+        );
+    }
+
+    #[test]
+    fn placeholders_match_across_all_locales() {
         let en_val: serde_json::Value = serde_json::from_str(EN_JSON).unwrap();
 
-        fn check_node(path: &str, a: &serde_json::Value, b: &serde_json::Value) {
+        fn check_node(loc: &str, path: &str, a: &serde_json::Value, b: &serde_json::Value) {
             match (a, b) {
                 (serde_json::Value::Object(ma), serde_json::Value::Object(mb)) => {
-                    assert_eq!(ma.len(), mb.len(), "key count mismatch at {path}");
+                    assert_eq!(ma.len(), mb.len(), "key count mismatch at {loc}:{path}");
                     for (k, va) in ma {
                         let vb = mb
                             .get(k)
-                            .unwrap_or_else(|| panic!("missing key {path}.{k} in en"));
-                        check_node(&format!("{path}.{k}"), va, vb);
+                            .unwrap_or_else(|| panic!("missing key {path}.{k} in {loc}"));
+                        check_node(loc, &format!("{path}.{k}"), va, vb);
                     }
                 }
                 (serde_json::Value::Array(aa), serde_json::Value::Array(ab)) => {
-                    assert_eq!(aa.len(), ab.len(), "array len mismatch at {path}");
-                    for (idx, (va, vb)) in aa.iter().zip(ab.iter()).enumerate() {
-                        check_node(&format!("{path}[{idx}]"), va, vb);
+                    let allow_var_len = path.ends_with(".aliases")
+                        || path.ends_with(".bool_true_aliases")
+                        || path.ends_with(".bool_false_aliases");
+                    if !allow_var_len {
+                        assert_eq!(aa.len(), ab.len(), "array len mismatch at {loc}:{path}");
+                        for (idx, (va, vb)) in aa.iter().zip(ab.iter()).enumerate() {
+                            check_node(loc, &format!("{path}[{idx}]"), va, vb);
+                        }
+                    } else {
+                        for (idx, va) in aa.iter().enumerate() {
+                            assert!(va.is_string(), "expected string at en:{path}[{idx}]");
+                        }
+                        for (idx, vb) in ab.iter().enumerate() {
+                            assert!(vb.is_string(), "expected string at {loc}:{path}[{idx}]");
+                        }
                     }
                 }
                 (serde_json::Value::String(sa), serde_json::Value::String(sb)) => {
@@ -1034,15 +1264,24 @@ mod tests {
                         assert_eq!(
                             sa.contains(ph),
                             sb.contains(ph),
-                            "placeholder {ph} mismatch at {path}: pt='{sa}' vs en='{sb}'"
+                            "placeholder {ph} mismatch at {loc}:{path}: en='{sa}' vs {loc}='{sb}'"
                         );
                     }
                 }
-                _ => panic!("type mismatch at {path}"),
+                _ => panic!("type mismatch at {loc}:{path}"),
             }
         }
 
-        check_node("root", &pt_val, &en_val);
+        for (name, raw) in [
+            ("pt-BR", PT_BR_JSON),
+            ("es", ES_JSON),
+            ("fr", FR_JSON),
+            ("zh-CN", ZH_CN_JSON),
+        ] {
+            let val: serde_json::Value =
+                serde_json::from_str(raw).unwrap_or_else(|e| panic!("invalid JSON in {name}: {e}"));
+            check_node(name, "root", &en_val, &val);
+        }
     }
 
     #[test]
@@ -1052,12 +1291,28 @@ mod tests {
         assert_eq!(Locale::from_tag("pt"), Some(Locale::PtBr));
         assert_eq!(Locale::from_tag("en_US.UTF-8"), Some(Locale::En));
         assert_eq!(Locale::from_tag("en"), Some(Locale::En));
-        assert_eq!(Locale::from_tag("fr"), None);
+        assert_eq!(Locale::from_tag("es"), Some(Locale::Es));
+        assert_eq!(Locale::from_tag("es_ES.UTF-8"), Some(Locale::Es));
+        assert_eq!(Locale::from_tag("fr"), Some(Locale::Fr));
+        assert_eq!(Locale::from_tag("fr_FR.UTF-8"), Some(Locale::Fr));
+        assert_eq!(Locale::from_tag("zh-CN"), Some(Locale::ZhCn));
+        assert_eq!(Locale::from_tag("zh_CN.UTF-8"), Some(Locale::ZhCn));
+        assert_eq!(Locale::from_tag("zh-Hans"), Some(Locale::ZhCn));
+        assert_eq!(Locale::from_tag("de"), None);
 
         let args_pt = vec!["nestor".into(), "--lang=pt-BR".into()];
         assert_eq!(Locale::detect(&args_pt), Locale::PtBr);
 
         let args_en = vec!["nestor".into(), "--lang".into(), "en".into()];
         assert_eq!(Locale::detect(&args_en), Locale::En);
+
+        let args_es = vec!["nestor".into(), "--lang=es".into()];
+        assert_eq!(Locale::detect(&args_es), Locale::Es);
+
+        let args_fr = vec!["nestor".into(), "--lang=fr".into()];
+        assert_eq!(Locale::detect(&args_fr), Locale::Fr);
+
+        let args_zh = vec!["nestor".into(), "--lang=zh-CN".into()];
+        assert_eq!(Locale::detect(&args_zh), Locale::ZhCn);
     }
 }

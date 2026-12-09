@@ -44,6 +44,39 @@ pub enum FormulaLocale {
     Canonical,
     PtBr,
     En,
+    Es,
+    Fr,
+    ZhCn,
+}
+
+impl FormulaLocale {
+    #[must_use]
+    pub const fn from_i18n(locale: nestor_i18n::Locale) -> Self {
+        match locale {
+            nestor_i18n::Locale::PtBr => Self::PtBr,
+            nestor_i18n::Locale::En => Self::En,
+            nestor_i18n::Locale::Es => Self::Es,
+            nestor_i18n::Locale::Fr => Self::Fr,
+            nestor_i18n::Locale::ZhCn => Self::ZhCn,
+        }
+    }
+
+    #[must_use]
+    pub const fn i18n_locale(self) -> nestor_i18n::Locale {
+        match self {
+            Self::PtBr => nestor_i18n::Locale::PtBr,
+            Self::En | Self::Canonical => nestor_i18n::Locale::En,
+            Self::Es => nestor_i18n::Locale::Es,
+            Self::Fr => nestor_i18n::Locale::Fr,
+            Self::ZhCn => nestor_i18n::Locale::ZhCn,
+        }
+    }
+
+    /// Idiomas que usam `,` como separador decimal e `;` como separador de argumentos.
+    #[must_use]
+    pub const fn uses_decimal_comma(self) -> bool {
+        matches!(self, Self::PtBr | Self::Es | Self::Fr)
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -142,6 +175,11 @@ pub enum CompiledExpr {
         field_id: FieldId,
     },
     AllUnresolved,
+    SameParent {
+        target_type: TypeId,
+        field_id: FieldId,
+    },
+    SameParentUnresolved,
     Unary {
         op: UnaryOp,
         expr: Box<CompiledExpr>,

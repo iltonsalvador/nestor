@@ -309,8 +309,9 @@ pub fn draw_status_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
 
 fn format_int_grouped(n: usize, locale: Locale) -> String {
     let sep = match locale {
-        Locale::PtBr => '.',
-        Locale::En => ',',
+        Locale::PtBr | Locale::Es => '.',
+        Locale::Fr => ' ',
+        Locale::En | Locale::ZhCn => ',',
     };
     let s = n.to_string();
     let bytes = s.as_bytes();
