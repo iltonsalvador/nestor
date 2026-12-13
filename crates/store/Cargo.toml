@@ -18,3 +18,4 @@ thiserror.workspace = true
 
 [dev-dependencies]
 nestor-core = { workspace = true, features = ["test-fixtures"] }
+proptest = "1"

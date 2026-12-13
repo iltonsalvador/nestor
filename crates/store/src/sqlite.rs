@@ -1247,7 +1247,7 @@ mod tests {
     use super::*;
     use crate::{detect_sync_or_network_path, DocumentLock};
     use nestor_core::synthetic::build_demo_document;
-    use nestor_core::{CellAddress, ScalarKind};
+    use nestor_core::{CellAddress, CellOverride, DataOp, Operation, ScalarKind, UndoHistory};
     use nestor_view::{AggKind, SortDirection};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1830,5 +1830,140 @@ mod tests {
         let (loaded, _) = store.load(&path).unwrap();
         assert_eq!(loaded.total_records(), doc.total_records());
         let _ = fs::remove_file(&path);
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(24))]
+        #[test]
+        fn prop_sqlite_eda_roundtrip_preserves_random_trees_values_formats_and_view_l07(
+            root_specs in proptest::collection::vec(
+                (
+                    "[a-zA-Z0-9 áéãç]{0,20}",
+                    -100_000i64..100_000i64,
+                    proptest::bool::ANY,
+                    0u32..500u32,
+                    proptest::collection::vec(
+                        ("[A-Za-z0-9_ ]{1,16}", 1i64..200i64, proptest::bool::ANY),
+                        0..4,
+                    ),
+                ),
+                0..6,
+            ),
+            collapse_items in proptest::bool::ANY,
+            sort_asc in proptest::bool::ANY,
+        ) {
+            let mut schema = Schema::new_empty_with_root_name("Pedido");
+            let root_tid = schema.root_type;
+            let f_txt = FieldDef::scalar("Cliente", ScalarKind::Text);
+            let f_num = FieldDef::scalar("Valor", ScalarKind::Number);
+            let f_bool = FieldDef::scalar("Ativo", ScalarKind::Boolean);
+            let f_date = FieldDef::scalar("Data", ScalarKind::Date);
+
+            let c_txt = FieldDef::scalar("Item", ScalarKind::Text);
+            let c_qty = FieldDef::scalar("Qtde", ScalarKind::Number);
+            let c_inv = FieldDef::scalar("Nota", ScalarKind::Number);
+            let item_td = TypeDef::new("Itens", vec![c_txt.clone(), c_qty.clone(), c_inv.clone()]);
+            let item_tid = item_td.id;
+            schema.types.insert(item_tid, item_td);
+
+            let list_f = FieldDef::list("Itens", item_tid);
+            let list_fid = list_f.id;
+            schema.type_def_mut(root_tid).unwrap().fields = vec![
+                f_txt.clone(),
+                f_num.clone(),
+                f_bool.clone(),
+                f_date.clone(),
+                list_f,
+            ];
+
+            let mut doc = Document::from_parts("PropRoundtrip", schema);
+            let mut hist = UndoHistory::new();
+            let mut view = ViewState::new();
+            if collapse_items {
+                view.collapsed_blocks.insert(list_fid);
+            }
+            view.sorts.insert(
+                root_tid,
+                nestor_view::BlockSort {
+                    field_id: f_txt.id,
+                    direction: if sort_asc {
+                        nestor_view::SortDirection::Asc
+                    } else {
+                        nestor_view::SortDirection::Desc
+                    },
+                },
+            );
+
+            for (ri, (txt, num, flag, day_off, children)) in root_specs.iter().enumerate() {
+                let mut r_sub = RecordSubtree::new_empty(RecordId::new(), root_tid);
+                r_sub.scalar_values.insert(f_txt.id, Value::Text(txt.clone()));
+                r_sub.scalar_values.insert(
+                    f_num.id,
+                    Value::Number(Decimal::from_parts(i128::from(*num), 2).unwrap()),
+                );
+                r_sub.scalar_values.insert(f_bool.id, Value::Boolean(*flag));
+                if let Ok(d) = NaiveDate::from_ymd(2026, 1, 1) {
+                    let _ = day_off;
+                    r_sub.scalar_values.insert(f_date.id, Value::Date(d));
+                }
+                let mut child_subs = Vec::new();
+                for (ctext, qty, mark_invalid) in children {
+                    let mut c_sub = RecordSubtree::new_empty(RecordId::new(), item_tid);
+                    c_sub.scalar_values.insert(c_txt.id, Value::Text(ctext.clone()));
+                    c_sub.scalar_values.insert(c_qty.id, Value::Number(Decimal::from_i64(*qty)));
+                    c_sub.scalar_values.insert(
+                        c_inv.id,
+                        if *mark_invalid {
+                            Value::Invalid {
+                                raw: "abc".into(),
+                                target: ScalarKind::Number,
+                            }
+                        } else {
+                            Value::Null
+                        },
+                    );
+                    child_subs.push(c_sub);
+                }
+                if !child_subs.is_empty() {
+                    r_sub.children.insert(list_fid, child_subs);
+                }
+                let rid = r_sub.id;
+                hist.apply(&mut doc, Operation::Data(DataOp::InsertRecord { record: r_sub, index: ri }), "ins").unwrap();
+                if *flag {
+                    doc.cell_formats.insert(
+                        CellAddress::new(rid, f_num.id),
+                        Format { bold: Some(true), ..Format::default() },
+                    );
+                    doc.cell_overrides.insert(
+                        CellAddress::new(rid, f_txt.id),
+                        CellOverride::Literal(Value::Text("OV".into())),
+                    );
+                }
+            }
+
+            let tmp = std::env::temp_dir().join(format!(
+                "nestor_l07_prop_{}_{}.eda",
+                std::process::id(),
+                RecordId::new()
+            ));
+            let _ = fs::remove_file(&tmp);
+            let store = SqliteStore::new();
+            store.save(&tmp, &doc, &view).unwrap();
+            let (loaded, loaded_view) = store.load(&tmp).unwrap();
+
+            assert_eq!(loaded.title, doc.title);
+            assert_eq!(loaded.root_records, doc.root_records);
+            assert_eq!(loaded.total_records(), doc.total_records());
+            assert_eq!(loaded.cell_formats, doc.cell_formats);
+            assert_eq!(loaded.cell_overrides, doc.cell_overrides);
+            assert_eq!(loaded_view.collapsed_blocks, view.collapsed_blocks);
+            for rid in &doc.root_records {
+                let a = doc.record(*rid).unwrap();
+                let b = loaded.record(*rid).unwrap();
+                assert_eq!(a.scalar_values, b.scalar_values);
+                assert_eq!(a.children(list_fid), b.children(list_fid));
+            }
+            let _ = fs::remove_file(&tmp);
+        }
     }
 }

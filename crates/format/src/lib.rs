@@ -973,4 +973,138 @@ mod tests {
         );
         assert!(mail.is_link);
     }
+
+    #[test]
+    fn number_formats_currency_accounting_scientific_and_negative_styles_l07() {
+        let neg = Decimal::parse_canonical("-1234.5").unwrap();
+        let thou_paren = Format {
+            number_format: Some(NumberFormat::Thousands {
+                decimals: 2,
+                negative: NegativeStyle::RedParens,
+            }),
+            ..Format::default()
+        };
+        let s = format_value_styled(
+            &Value::Number(neg),
+            &resolve_format(None, Some(&thou_paren), ScalarKind::Number),
+            NumberLocale::PT_BR,
+        );
+        assert_eq!(s.text, "(1.234,50)");
+        assert!(s.color_override.is_some());
+
+        let dec3 = Format {
+            number_format: Some(NumberFormat::Decimal(3)),
+            ..Format::default()
+        };
+        assert_eq!(
+            format_value_with_locale(
+                &Value::Number(Decimal::parse_canonical("12.3").unwrap()),
+                &resolve_format(None, Some(&dec3), ScalarKind::Number),
+                NumberLocale::PT_BR,
+            ),
+            "12,300"
+        );
+
+        let acct = Format {
+            number_format: Some(NumberFormat::Accounting {
+                symbol: "R$".into(),
+                decimals: 2,
+            }),
+            ..Format::default()
+        };
+        let acct_res = format_value_styled(
+            &Value::Number(Decimal::parse_canonical("50").unwrap()),
+            &resolve_format(None, Some(&acct), ScalarKind::Number),
+            NumberLocale::EN,
+        );
+        assert_eq!(acct_res.accounting_prefix.as_deref(), Some("R$"));
+        assert_eq!(acct_res.text, "50.00");
+
+        let sci = Format {
+            number_format: Some(NumberFormat::Scientific { decimals: 2 }),
+            ..Format::default()
+        };
+        let sci_txt = format_value_with_locale(
+            &Value::Number(Decimal::parse_canonical("1500").unwrap()),
+            &resolve_format(None, Some(&sci), ScalarKind::Number),
+            NumberLocale::EN,
+        );
+        assert_eq!(sci_txt, "1.50E+03");
+    }
+
+    #[test]
+    fn date_formats_and_bool_variants_cover_five_locales_l07() {
+        let d = NaiveDate::from_ymd(2026, 3, 5).unwrap();
+        assert_eq!(
+            format_date_with_locale(d, &DateFormat::PtBr, NumberLocale::PT_BR),
+            "05/03/2026"
+        );
+        assert_eq!(
+            format_date_with_locale(d, &DateFormat::PtBrShortYear, NumberLocale::EN),
+            "05/03/26"
+        );
+        assert_eq!(
+            format_date_with_locale(d, &DateFormat::Iso, NumberLocale::EN),
+            "2026-03-05"
+        );
+        assert_eq!(
+            format_date_with_locale(
+                d,
+                &DateFormat::MonthYear,
+                NumberLocale::from_locale(Locale::Es)
+            ),
+            "03/2026"
+        );
+        assert_eq!(
+            format_date_with_locale(
+                d,
+                &DateFormat::LongPtBr,
+                NumberLocale::from_locale(Locale::Fr)
+            ),
+            "05 mars 2026"
+        );
+
+        let b_yesno = Format {
+            bool_format: Some(BoolFormat::YesNo),
+            ..Format::default()
+        };
+        let res_fr = format_value_with_locale(
+            &Value::Boolean(true),
+            &resolve_format(None, Some(&b_yesno), ScalarKind::Boolean),
+            NumberLocale::from_locale(Locale::Fr),
+        );
+        assert_eq!(res_fr, Locale::Fr.strings().format.yes_label);
+
+        let b_tf = Format {
+            bool_format: Some(BoolFormat::TrueFalse),
+            ..Format::default()
+        };
+        assert_eq!(
+            format_value_with_locale(
+                &Value::Boolean(false),
+                &resolve_format(None, Some(&b_tf), ScalarKind::Boolean),
+                NumberLocale::EN,
+            ),
+            "False"
+        );
+    }
+
+    #[test]
+    fn custom_format_conditions_four_sections_and_errors_l07() {
+        let code = "[>100][Green]#,##0.0;[Red](#,##0.0);\"-\";\"txt:\"@";
+        let hi = apply_custom_format(
+            &Value::Number(Decimal::parse_canonical("250.25").unwrap()),
+            code,
+            NumberLocale::PT_BR,
+        );
+        assert_eq!(hi.text, "250,3");
+        assert!(hi.color_override.is_some());
+
+        let txt = apply_custom_format(&Value::Text("OK".into()), code, NumberLocale::PT_BR);
+        assert_eq!(txt.text, "txt:OK");
+
+        assert!(validate_custom_format("0;0;0;0;0").is_err());
+        assert!(validate_custom_format("[unclosed").is_err());
+        assert!(validate_custom_format("0;;").is_err());
+    }
 }

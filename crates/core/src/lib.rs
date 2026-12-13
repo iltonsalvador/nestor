@@ -600,39 +600,43 @@ mod tests {
         );
     }
 
+    #[allow(clippy::type_complexity)]
+    fn snapshot_tree(
+        doc: &Document,
+    ) -> (
+        Vec<RecordId>,
+        Vec<(
+            RecordId,
+            TypeId,
+            Option<(RecordId, FieldId)>,
+            Vec<(FieldId, Vec<RecordId>)>,
+        )>,
+        usize,
+    ) {
+        let mut recs: Vec<_> = doc
+            .iter_records()
+            .map(|r| {
+                let mut cl: Vec<(FieldId, Vec<RecordId>)> = r
+                    .child_lists
+                    .iter()
+                    .filter(|(_, v)| !v.is_empty())
+                    .map(|(f, v)| (*f, v.clone()))
+                    .collect();
+                cl.sort_by_key(|(f, _)| f.0);
+                (r.id, r.type_id, r.parent, cl)
+            })
+            .collect();
+        recs.sort_by_key(|(id, ..)| id.0);
+        let total_fields: usize = doc.schema.types.values().map(|t| t.fields.len()).sum();
+        (
+            doc.root_records.clone(),
+            recs,
+            doc.schema.types.len() * 1000 + total_fields,
+        )
+    }
+
     #[test]
     fn invalid_operations_leave_document_unchanged_i02() {
-        #[allow(clippy::type_complexity)]
-        fn snapshot_tree(
-            doc: &Document,
-        ) -> (
-            Vec<RecordId>,
-            Vec<(
-                RecordId,
-                TypeId,
-                Option<(RecordId, FieldId)>,
-                Vec<(FieldId, Vec<RecordId>)>,
-            )>,
-            usize,
-        ) {
-            let mut recs: Vec<_> = doc
-                .iter_records()
-                .map(|r| {
-                    let mut cl: Vec<(FieldId, Vec<RecordId>)> =
-                        r.child_lists.iter().map(|(f, v)| (*f, v.clone())).collect();
-                    cl.sort_by_key(|(f, _)| f.0);
-                    (r.id, r.type_id, r.parent, cl)
-                })
-                .collect();
-            recs.sort_by_key(|(id, ..)| id.0);
-            let total_fields: usize = doc.schema.types.values().map(|t| t.fields.len()).sum();
-            (
-                doc.root_records.clone(),
-                recs,
-                doc.schema.types.len() * 1000 + total_fields,
-            )
-        }
-
         let (mut doc, ids) = build_demo_document();
         let mut hist = UndoHistory::new();
         let snap0 = snapshot_tree(&doc);
@@ -753,5 +757,214 @@ mod tests {
         );
         assert!(r5b.is_err());
         assert_eq!(snapshot_tree(&doc), snap0);
+    }
+
+    fn assert_tree_invariants(doc: &Document) {
+        let mut count = 0usize;
+        let mut seen_ids = std::collections::HashSet::new();
+        for rec in doc.iter_records() {
+            count += 1;
+            assert!(
+                seen_ids.insert(rec.id),
+                "RecordId duplicado no SlotMap: {:?}",
+                rec.id
+            );
+            assert!(doc.schema.type_def(rec.type_id).is_some());
+            match rec.parent {
+                None => {
+                    assert_eq!(rec.type_id, doc.schema.root_type);
+                    assert!(doc.root_records.contains(&rec.id));
+                }
+                Some((pid, coll_fid)) => {
+                    assert!(!doc.root_records.contains(&rec.id));
+                    let p = doc.record(pid).expect("pai deve existir (sem órfãos)");
+                    let p_td = doc.schema.type_def(p.type_id).unwrap();
+                    let list_f = p_td.field(coll_fid).expect("campo coleção no pai");
+                    assert_eq!(list_f.list_item_type(), Some(rec.type_id));
+                    let siblings = p
+                        .child_lists
+                        .get(&coll_fid)
+                        .expect("lista de filhos deve existir no pai");
+                    assert_eq!(siblings.iter().filter(|&&id| id == rec.id).count(), 1);
+                }
+            }
+            for (&coll_fid, children) in &rec.child_lists {
+                let mut child_seen = std::collections::HashSet::new();
+                for &cid in children {
+                    assert!(child_seen.insert(cid), "filho duplicado na lista");
+                    let c = doc.record(cid).expect("filho apontado deve existir");
+                    assert_eq!(c.parent, Some((rec.id, coll_fid)));
+                }
+            }
+            // Caminhada até raiz sem ciclo e terminando em root_records
+            let mut cur = rec.id;
+            let mut hops = 0usize;
+            while let Some((pid, _)) = doc.record(cur).unwrap().parent {
+                cur = pid;
+                hops += 1;
+                assert!(hops <= doc.total_records(), "ciclo na hierarquia de dados");
+            }
+            assert!(doc.root_records.contains(&cur));
+        }
+        assert_eq!(count, doc.total_records());
+
+        let mut roots_seen = std::collections::HashSet::new();
+        for &rid in &doc.root_records {
+            assert!(roots_seen.insert(rid), "raiz duplicada em root_records");
+            let r = doc.record(rid).expect("root_records aponta para existente");
+            assert!(r.parent.is_none());
+        }
+        for addr in doc.cell_formats.keys() {
+            assert!(
+                doc.record(addr.record_id).is_some(),
+                "formato órfão em cell_formats"
+            );
+        }
+        for addr in doc.cell_overrides.keys() {
+            assert!(
+                doc.record(addr.record_id).is_some(),
+                "override órfão em cell_overrides"
+            );
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    enum PropOp {
+        InsertRoot(usize),
+        InsertChild(usize, usize),
+        EditText(usize, String),
+        SetOverride(usize, String),
+        MoveChild(usize, usize),
+        DeleteChild(usize),
+        DeleteRoot(usize),
+        Undo,
+        Redo,
+    }
+
+    fn prop_op_strategy() -> impl proptest::strategy::Strategy<Value = PropOp> {
+        use proptest::prelude::*;
+        prop_oneof![
+            (0usize..32).prop_map(PropOp::InsertRoot),
+            (0usize..32, 0usize..32).prop_map(|(a, b)| PropOp::InsertChild(a, b)),
+            (0usize..64, "[a-zA-Z0-9 ]{0,16}").prop_map(|(i, s)| PropOp::EditText(i, s)),
+            (0usize..64, "[a-zA-Z0-9]{1,12}").prop_map(|(i, s)| PropOp::SetOverride(i, s)),
+            (0usize..64, 0usize..32).prop_map(|(a, b)| PropOp::MoveChild(a, b)),
+            (0usize..64).prop_map(PropOp::DeleteChild),
+            (0usize..32).prop_map(PropOp::DeleteRoot),
+            Just(PropOp::Undo),
+            Just(PropOp::Redo),
+        ]
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(40))]
+        #[test]
+        fn prop_tree_invariants_and_full_undo_redo_roundtrip_l07(
+            ops in proptest::collection::vec(prop_op_strategy(), 1..50)
+        ) {
+            let (mut doc, ids) = build_demo_document();
+            let initial_snap = snapshot_tree(&doc);
+            let mut hist = UndoHistory::new();
+            assert_tree_invariants(&doc);
+
+            for step in ops {
+                match step {
+                    PropOp::InsertRoot(pos) => {
+                        let idx = pos % (doc.root_records.len() + 1);
+                        let sub = RecordSubtree::new_empty(RecordId::new(), ids.root_type);
+                        let _ = hist.apply(&mut doc, Operation::Data(DataOp::InsertRecord { record: sub, index: idx }), "ins-r");
+                    }
+                    PropOp::InsertChild(r_pick, pos) => {
+                        if !doc.root_records.is_empty() {
+                            let pid = doc.root_records[r_pick % doc.root_records.len()];
+                            let cur_len = doc.record(pid).map(|r| r.children(ids.ped_itens).len()).unwrap_or(0);
+                            let idx = pos % (cur_len + 1);
+                            let sub = RecordSubtree::new_empty(RecordId::new(), ids.item_type);
+                            let _ = hist.apply(&mut doc, Operation::Data(DataOp::InsertChildRecord {
+                                parent_id: pid,
+                                collection_field: ids.ped_itens,
+                                record: sub,
+                                index: idx,
+                            }), "ins-c");
+                        }
+                    }
+                    PropOp::EditText(pick, text) => {
+                        if !doc.root_records.is_empty() {
+                            let rid = doc.root_records[pick % doc.root_records.len()];
+                            let _ = hist.apply(&mut doc, Operation::Data(DataOp::SetCellValue {
+                                address: CellAddress::new(rid, ids.ped_cliente),
+                                value: Value::Text(text),
+                            }), "edit");
+                        }
+                    }
+                    PropOp::SetOverride(pick, txt) => {
+                        let all_rids: Vec<RecordId> = doc.iter_records().map(|r| r.id).collect();
+                        if !all_rids.is_empty() {
+                            let rid = all_rids[pick % all_rids.len()];
+                            let rec_tid = doc.record(rid).unwrap().type_id;
+                            if let Some(fid) = doc.schema.type_def(rec_tid).and_then(|td| td.scalar_fields().next()).map(|f| f.id) {
+                                let _ = hist.apply(&mut doc, Operation::Data(DataOp::SetCellOverride {
+                                    address: CellAddress::new(rid, fid),
+                                    override_val: CellOverride::Literal(Value::Text(txt)),
+                                }), "ov");
+                            }
+                        }
+                    }
+                    PropOp::MoveChild(c_pick, p_pick) => {
+                        let item_ids: Vec<RecordId> = doc.iter_records()
+                            .filter(|r| r.type_id == ids.item_type)
+                            .map(|r| r.id)
+                            .collect();
+                        if !item_ids.is_empty() && !doc.root_records.is_empty() {
+                            let cid = item_ids[c_pick % item_ids.len()];
+                            let pid = doc.root_records[p_pick % doc.root_records.len()];
+                            let _ = hist.apply(&mut doc, Operation::Data(DataOp::MoveRecord {
+                                record_id: cid,
+                                new_parent: Some((pid, ids.ped_itens)),
+                                new_index: 0,
+                            }), "mv");
+                        }
+                    }
+                    PropOp::DeleteChild(c_pick) => {
+                        let item_ids: Vec<RecordId> = doc.iter_records()
+                            .filter(|r| r.type_id == ids.item_type)
+                            .map(|r| r.id)
+                            .collect();
+                        if !item_ids.is_empty() {
+                            let cid = item_ids[c_pick % item_ids.len()];
+                            let _ = hist.apply(&mut doc, Operation::Data(DataOp::DeleteRecord { record_id: cid }), "del-c");
+                        }
+                    }
+                    PropOp::DeleteRoot(r_pick) => {
+                        if doc.root_records.len() > 1 {
+                            let rid = doc.root_records[r_pick % doc.root_records.len()];
+                            let _ = hist.apply(&mut doc, Operation::Data(DataOp::DeleteRecord { record_id: rid }), "del-r");
+                        }
+                    }
+                    PropOp::Undo => {
+                        let _ = hist.undo(&mut doc);
+                    }
+                    PropOp::Redo => {
+                        let _ = hist.redo(&mut doc);
+                    }
+                }
+                assert_tree_invariants(&doc);
+            }
+
+            let peak_snap = snapshot_tree(&doc);
+            let mut steps_to_peak = 0usize;
+            while hist.can_undo() {
+                hist.undo(&mut doc).unwrap();
+                steps_to_peak += 1;
+                assert_tree_invariants(&doc);
+            }
+            assert_eq!(snapshot_tree(&doc), initial_snap);
+
+            for _ in 0..steps_to_peak {
+                hist.redo(&mut doc).unwrap();
+                assert_tree_invariants(&doc);
+            }
+            assert_eq!(snapshot_tree(&doc), peak_snap);
+        }
     }
 }
