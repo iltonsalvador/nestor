@@ -1516,17 +1516,6 @@ fn draw_ribbon_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) 
                     menu_separator(ui, pal);
                     if menu_item(
                         ui,
-                        MenuItem::new(&t.ribbon.imp_open_demo).icon(Icon::BlocksPlus),
-                        pal,
-                    )
-                    .1
-                    {
-                        app.load_demo();
-                        keep_open = false;
-                    }
-                    menu_separator(ui, pal);
-                    if menu_item(
-                        ui,
                         MenuItem::new(&t.ribbon.imp_excel).icon(Icon::ImportSheet),
                         pal,
                     )
@@ -2216,10 +2205,10 @@ fn draw_format_catalog_menu(
             }
             if st.active_submenu == Some(1) {
                 for (sym, lbl) in [
-                    ("R$", "Real (R$)"),
-                    ("US$", "Dólar (US$)"),
-                    ("€", "Euro (€)"),
-                    ("£", "Libra (£)"),
+                    ("R$", t.ribbon.currency_brl.as_str()),
+                    ("US$", t.ribbon.currency_usd.as_str()),
+                    ("€", t.ribbon.currency_eur.as_str()),
+                    ("£", t.ribbon.currency_gbp.as_str()),
                 ] {
                     let nf = NumberFormat::Currency {
                         symbol: sym.into(),
@@ -2530,9 +2519,9 @@ fn draw_column_config_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &Pa
                 ui.label(egui::RichText::new(&t.dialogs.col_cfg_align).size(pal.fonts.small));
                 ui.horizontal(|ui| {
                     for (al, lbl) in [
-                        (Alignment::Left, "Esq."),
-                        (Alignment::Center, "Centro"),
-                        (Alignment::Right, "Dir."),
+                        (Alignment::Left, t.dialogs.align_short_left.as_str()),
+                        (Alignment::Center, t.dialogs.align_short_center.as_str()),
+                        (Alignment::Right, t.dialogs.align_short_right.as_str()),
                     ] {
                         let active = col_fmt.alignment == Some(al);
                         if ui.selectable_label(active, lbl).clicked() {
@@ -2749,7 +2738,7 @@ fn draw_custom_format_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &Pa
                 let validation = validate_custom_format(&canonical);
                 if let Err(err) = &validation {
                     ui.label(
-                        egui::RichText::new(err.to_string())
+                        egui::RichText::new(err.message_for_locale(app.locale))
                             .size(pal.fonts.small)
                             .color(pal.invalid_fg),
                     );
@@ -2777,7 +2766,8 @@ fn draw_custom_format_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &Pa
                     );
                     let zero_ex =
                         apply_custom_format(&Value::Number(Decimal::ZERO), &canonical, loc);
-                    let txt_ex = apply_custom_format(&Value::Text("Texto".into()), &canonical, loc);
+                    let txt_ex =
+                        apply_custom_format(&Value::Text(t.app.kind_text.clone()), &canonical, loc);
                     ui.label(
                         egui::RichText::new(format!(
                             "+: {}  |  −: {}  |  0: {}  |  Aa: {}",
@@ -3196,7 +3186,7 @@ fn draw_active_dialog(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
                     ui.add(
                         egui::TextEdit::singleline(&mut app.import_history_filter)
                             .desired_width(140.0)
-                            .hint_text("Filtrar..."),
+                            .hint_text(&t.excel.history_filter_hint),
                     );
                 });
                 ui.separator();
@@ -3207,13 +3197,13 @@ fn draw_active_dialog(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
                         .striped(true)
                         .spacing([12.0, 6.0])
                         .show(ui, |ui| {
-                            ui.strong("Arquivo");
-                            ui.strong("Modo");
-                            ui.strong("Blocos");
-                            ui.strong("+Novos");
-                            ui.strong("~Atual.");
-                            ui.strong("-Excl.");
-                            ui.strong("Backup");
+                            ui.strong(&t.excel.history_col_file);
+                            ui.strong(&t.excel.history_col_mode);
+                            ui.strong(&t.excel.history_col_blocks);
+                            ui.strong(&t.excel.history_col_new);
+                            ui.strong(&t.excel.history_col_updated);
+                            ui.strong(&t.excel.history_col_deleted);
+                            ui.strong(&t.excel.history_col_backup);
                             ui.end_row();
                             for entry in &app.document.import_history {
                                 if !filter_q.is_empty()

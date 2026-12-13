@@ -11,3 +11,6 @@ repository.workspace = true
 [dependencies]
 nestor-core.workspace = true
 nestor-view.workspace = true
+
+[dev-dependencies]
+nestor-core = { workspace = true, features = ["test-fixtures"] }

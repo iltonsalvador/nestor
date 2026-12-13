@@ -26,6 +26,7 @@ use crate::excel_import::{
 use crate::ImportExportError;
 use calamine::{open_workbook, Data, Range, Reader, Xlsx};
 use nestor_core::{Document, RecordId, TypeId, UniquePolicy, UniqueScope, Value};
+use nestor_i18n::{fmt1, Locale};
 use quick_xml::events::Event;
 use quick_xml::Reader as XmlReader;
 use serde::{Deserialize, Serialize};
@@ -62,20 +63,19 @@ pub struct ImportValidationError {
     pub severity: ValidationSeverity,
 }
 
-/// Exporta relatório de erros de validação para CSV UTF-8 com BOM/escape padrão (I69).
+/// Exporta relatório de erros de validação para CSV UTF-8 no idioma especificado (`I69`).
 #[must_use]
-pub fn validation_errors_to_csv(errors: &[ImportValidationError], delimiter: char) -> String {
-    let mut out = String::from("\u{FEFF}Origem;Linha;Coluna;Valor;Motivo;Severidade\n");
-    if delimiter != ';' {
-        out = format!(
-            "\u{FEFF}Source{d}Row{d}Column{d}Value{d}Reason{d}Severity\n",
-            d = delimiter
-        );
-    }
+pub fn validation_errors_to_csv_localized(
+    errors: &[ImportValidationError],
+    delimiter: char,
+    locale: Locale,
+) -> String {
+    let ex = &locale.strings().excel;
+    let mut out = fmt1(&ex.csv_val_header, delimiter);
     for e in errors {
         let sev = match e.severity {
-            ValidationSeverity::Error => "error",
-            ValidationSeverity::Warning => "warning",
+            ValidationSeverity::Error => &ex.csv_val_error,
+            ValidationSeverity::Warning => &ex.csv_val_warning,
         };
         let fields = [
             csv_cell(&e.source, delimiter),
@@ -83,12 +83,18 @@ pub fn validation_errors_to_csv(errors: &[ImportValidationError], delimiter: cha
             csv_cell(&e.col_name, delimiter),
             csv_cell(&e.raw_value, delimiter),
             csv_cell(&e.reason, delimiter),
-            sev.to_string(),
+            sev.clone(),
         ];
         out.push_str(&fields.join(&delimiter.to_string()));
         out.push('\n');
     }
     out
+}
+
+/// Exporta relatório de erros de validação para CSV UTF-8 com BOM/escape padrão (I69).
+#[must_use]
+pub fn validation_errors_to_csv(errors: &[ImportValidationError], delimiter: char) -> String {
+    validation_errors_to_csv_localized(errors, delimiter, Locale::from_is_en(delimiter == ','))
 }
 
 pub(crate) fn csv_cell(s: &str, delimiter: char) -> String {
@@ -610,16 +616,16 @@ pub fn check_uniqueness_violations(
                     }
                 };
                 if is_dup {
+                    let ex = &Locale::PtBr.strings().excel;
                     errors.push(ImportValidationError {
                         source: source_name.to_string(),
                         row_1based: *row_1based,
                         col_name: f.name.clone(),
                         raw_value: raw,
                         reason: if f.unique_policy == UniquePolicy::Enforce {
-                            "Valor duplicado em coluna com unicidade obrigatória.".to_string()
+                            ex.err_unique_enforce.clone()
                         } else {
-                            "Valor duplicado em coluna marcada para sinalizar duplicados."
-                                .to_string()
+                            ex.warn_unique_dup.clone()
                         },
                         severity: sev,
                     });

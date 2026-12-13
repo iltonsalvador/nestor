@@ -36,30 +36,6 @@ pub enum AggKind {
 
 impl AggKind {
     #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Count => "Contagem",
-            Self::Sum => "Soma",
-            Self::Avg => "Média",
-            Self::Min => "Mínimo",
-            Self::Max => "Máximo",
-            Self::Distinct => "Distintos",
-        }
-    }
-
-    #[must_use]
-    pub const fn short_label(self) -> &'static str {
-        match self {
-            Self::Count => "Cont.",
-            Self::Sum => "Σ",
-            Self::Avg => "Méd.",
-            Self::Min => "Mín.",
-            Self::Max => "Máx.",
-            Self::Distinct => "Dist.",
-        }
-    }
-
-    #[must_use]
     pub const fn all() -> &'static [Self] {
         &[
             Self::Count,

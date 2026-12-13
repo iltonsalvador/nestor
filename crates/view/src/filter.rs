@@ -40,21 +40,6 @@ pub enum FilterOp {
 
 impl FilterOp {
     #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Eq => "É igual a",
-            Self::Ne => "É diferente de",
-            Self::Gt => "Maior que",
-            Self::Ge => "Maior ou igual a",
-            Self::Lt => "Menor que",
-            Self::Le => "Menor ou igual a",
-            Self::Contains => "Contém",
-            Self::IsEmpty => "Está vazio",
-            Self::NotEmpty => "Não está vazio",
-        }
-    }
-
-    #[must_use]
     pub const fn needs_operand(self) -> bool {
         !matches!(self, Self::IsEmpty | Self::NotEmpty)
     }

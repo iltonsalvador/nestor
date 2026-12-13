@@ -2108,6 +2108,7 @@ name = "nestor-format"
 version = "0.3.1"
 dependencies = [
  "nestor-core",
+ "nestor-i18n",
  "serde",
 ]
 
@@ -2141,6 +2142,7 @@ dependencies = [
  "nestor-core",
  "nestor-format",
  "nestor-formulas",
+ "nestor-i18n",
  "nestor-view",
  "quick-xml 0.42.0",
  "rust_xlsxwriter",

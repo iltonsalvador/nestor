@@ -46,3 +46,7 @@ Thumbs.db
 
 # Tools
 rust-code-analysis-cli
+
+# Scripts
+*.py
+*.sh

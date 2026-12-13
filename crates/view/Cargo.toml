@@ -12,3 +12,6 @@ repository.workspace = true
 nestor-core.workspace = true
 nestor-formulas.workspace = true
 serde.workspace = true
+
+[dev-dependencies]
+nestor-core = { workspace = true, features = ["test-fixtures"] }

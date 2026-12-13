@@ -23,16 +23,16 @@ Prebuilt binaries for **Linux** and **Windows** are available on the [Releases p
 
 ## Quick start
 
-Open the app with demo data (an Order / Items / Payment example):
+Launch Nestor to start with an empty document:
 
 ```bash
-nestor --demo
+nestor
 ```
 
 Or launch in a specific language (`en`, `pt-BR`, `es`, `fr`, `zh-CN`):
 
 ```bash
-nestor --lang es --demo
+nestor --lang es
 ```
 
 Or open an existing document:
@@ -116,7 +116,7 @@ Requires a recent stable [Rust toolchain](https://rustup.rs).
 git clone https://github.com/iltonsalvador/nestor.git
 cd nestor
 cargo build --release
-cargo run --release -p nestor -- --demo
+cargo run --release -p nestor
 ```
 
 Run the tests:

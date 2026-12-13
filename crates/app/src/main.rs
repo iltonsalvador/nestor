@@ -42,7 +42,7 @@ mod theme;
 use crate::prefs::{AppSessionState, UserSettings, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH};
 use crate::state::EditorApp;
 use crate::theme::ThemeMode;
-use nestor_i18n::Locale;
+use nestor_i18n::{fmt1, fmt2, fmt3, Locale};
 
 #[must_use]
 pub const fn resolve_initial_decorations(cli_flag: bool, saved_pref: bool) -> bool {
@@ -234,7 +234,8 @@ impl eframe::App for NestorApplication {
 
         popovers::draw_popovers_and_dialogs(ctx, &mut self.app, &pal);
         about::draw_about_window(ctx, &mut self.app, &pal);
-        gallery::draw_component_gallery(ctx, &mut self.app.show_dev_gallery, &pal);
+        let t = self.app.t();
+        gallery::draw_component_gallery(ctx, &mut self.app.show_dev_gallery, t, &pal);
     }
 }
 
@@ -297,6 +298,19 @@ fn handle_window_resize_handles(ctx: &egui::Context) {
     }
 }
 
+fn resolve_cli_locale(args: &[String]) -> Locale {
+    let has_cli_lang = args
+        .iter()
+        .any(|a| a == "--lang" || a.starts_with("--lang="));
+    if has_cli_lang {
+        Locale::detect(args)
+    } else {
+        UserSettings::load()
+            .parsed_locale()
+            .unwrap_or_else(|| Locale::detect(args))
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
@@ -308,36 +322,42 @@ fn main() -> eframe::Result<()> {
         );
         return Ok(());
     }
+    let locale = resolve_cli_locale(&args);
+    let t = locale.strings();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "{} {} - {}\nUsage: nestor [--demo] [--bench] [--lang <pt-BR|en>] [--native-decorations] [--import-profile <name> --source <file> <doc.eda>] [<doc.eda>]",
-            env!("CARGO_PKG_NAME"),
-            env!("CARGO_PKG_VERSION"),
-            env!("CARGO_PKG_DESCRIPTION")
+            "{}",
+            fmt3(
+                &t.cli.usage,
+                env!("CARGO_PKG_NAME"),
+                env!("CARGO_PKG_VERSION"),
+                env!("CARGO_PKG_DESCRIPTION"),
+            )
         );
         return Ok(());
     }
 
-    match parse_cli_import_args(&args) {
+    match parse_cli_import_args(&args, locale) {
         Ok(Some(cli_imp)) => {
             match run_headless_import_profile(
                 &cli_imp.doc_path,
                 &cli_imp.profile_name,
                 &cli_imp.source_path,
+                locale,
             ) {
                 Ok(msg) => {
                     println!("{msg}");
                     return Ok(());
                 }
                 Err(err) => {
-                    eprintln!("Error: {err}");
+                    eprintln!("{}", fmt1(&t.cli.error_prefix, &err));
                     std::process::exit(1);
                 }
             }
         }
         Ok(None) => {}
         Err(err) => {
-            eprintln!("Error: {err}");
+            eprintln!("{}", fmt1(&t.cli.error_prefix, &err));
             std::process::exit(2);
         }
     }
@@ -355,18 +375,7 @@ fn main() -> eframe::Result<()> {
     }
     let prefs = UserSettings::load();
     let session_state = AppSessionState::load();
-    let start_with_demo = args.iter().any(|a| a == "--demo");
     let show_dev_gallery = args.iter().any(|a| a == "--dev-gallery");
-    let has_cli_lang = args
-        .iter()
-        .any(|a| a == "--lang" || a.starts_with("--lang="));
-    let locale = if has_cli_lang {
-        Locale::detect(&args)
-    } else {
-        prefs
-            .parsed_locale()
-            .unwrap_or_else(|| Locale::detect(&args))
-    };
     let native_decorations_cli = args.iter().any(|a| a == "--native-decorations");
     let use_native_decorations =
         resolve_initial_decorations(native_decorations_cli, prefs.native_decorations);
@@ -424,13 +433,7 @@ fn main() -> eframe::Result<()> {
         "nestor",
         options,
         Box::new(move |cc| {
-            let mut app = EditorApp::new_with_prefs(
-                start_with_demo,
-                locale,
-                prefs,
-                session_state,
-                native_override,
-            );
+            let mut app = EditorApp::new_with_prefs(locale, prefs, session_state, native_override);
             app.show_dev_gallery = show_dev_gallery;
             if let Some(rs) = &cc.wgpu_render_state {
                 let info = rs.adapter.get_info();
@@ -464,7 +467,8 @@ struct CliImportArgs {
     doc_path: std::path::PathBuf,
 }
 
-fn parse_cli_import_args(args: &[String]) -> Result<Option<CliImportArgs>, String> {
+fn parse_cli_import_args(args: &[String], locale: Locale) -> Result<Option<CliImportArgs>, String> {
+    let t = locale.strings();
     let mut profile: Option<String> = None;
     let mut source: Option<std::path::PathBuf> = None;
     let mut doc: Option<std::path::PathBuf> = None;
@@ -475,15 +479,13 @@ fn parse_cli_import_args(args: &[String]) -> Result<Option<CliImportArgs>, Strin
             i += 1;
             let val = args
                 .get(i)
-                .ok_or_else(|| "missing value for --import-profile".to_string())?;
+                .ok_or_else(|| t.cli.missing_import_profile.clone())?;
             profile = Some(val.clone());
         } else if let Some(val) = a.strip_prefix("--import-profile=") {
             profile = Some(val.to_string());
         } else if a == "--source" {
             i += 1;
-            let val = args
-                .get(i)
-                .ok_or_else(|| "missing value for --source".to_string())?;
+            let val = args.get(i).ok_or_else(|| t.cli.missing_source.clone())?;
             source = Some(std::path::PathBuf::from(val));
         } else if let Some(val) = a.strip_prefix("--source=") {
             source = Some(std::path::PathBuf::from(val));
@@ -497,11 +499,9 @@ fn parse_cli_import_args(args: &[String]) -> Result<Option<CliImportArgs>, Strin
 
     match (profile, source, doc) {
         (None, None, _) => Ok(None),
-        (Some(_), None, _) => Err("--import-profile requires --source <file>".to_string()),
-        (None, Some(_), _) => Err("--source requires --import-profile <name>".to_string()),
-        (Some(_), Some(_), None) => {
-            Err("--import-profile requires target <doc.eda> argument".to_string())
-        }
+        (Some(_), None, _) => Err(t.cli.profile_requires_source.clone()),
+        (None, Some(_), _) => Err(t.cli.source_requires_profile.clone()),
+        (Some(_), Some(_), None) => Err(t.cli.profile_requires_doc.clone()),
         (Some(profile_name), Some(source_path), Some(doc_path)) => Ok(Some(CliImportArgs {
             profile_name,
             source_path,
@@ -515,6 +515,7 @@ fn run_headless_import_profile(
     doc_path: &std::path::Path,
     profile_name: &str,
     source_path: &std::path::Path,
+    locale: Locale,
 ) -> Result<String, String> {
     use nestor_core::{Operation, UndoHistory};
     use nestor_import_export::{
@@ -528,6 +529,8 @@ fn run_headless_import_profile(
     use nestor_store::{SqliteStore, Store};
     use std::sync::atomic::AtomicBool;
 
+    let t = locale.strings();
+    let is_en = !locale.uses_decimal_comma();
     let store = SqliteStore::new();
     let (mut doc, view) = store.load(doc_path).map_err(|e| e.to_string())?;
     let prof_rec = doc
@@ -535,17 +538,12 @@ fn run_headless_import_profile(
         .iter()
         .find(|p| p.name.eq_ignore_ascii_case(profile_name))
         .cloned()
-        .ok_or_else(|| {
-            format!(
-                "profile '{profile_name}' not found in {}",
-                doc_path.display()
-            )
-        })?;
+        .ok_or_else(|| fmt2(&t.cli.profile_not_found, profile_name, doc_path.display()))?;
     let cfg = import_profile_json(&prof_rec.config_json).map_err(|e| e.to_string())?;
     let psrc = cfg
         .sources
         .first()
-        .ok_or_else(|| "import profile has no configured source".to_string())?;
+        .ok_or_else(|| t.cli.profile_no_source.clone())?;
 
     let sources = inspect_excel_sources(source_path).map_err(|e| e.to_string())?;
     let src_info = sources
@@ -558,19 +556,14 @@ fn run_headless_import_profile(
             }
         })
         .or_else(|| sources.first())
-        .ok_or_else(|| "no readable sheet found in source workbook".to_string())?;
+        .ok_or_else(|| t.cli.no_readable_sheet.clone())?;
 
     let target_td = doc
         .schema
         .types
         .values()
-        .find(|t| t.name.eq_ignore_ascii_case(&psrc.target_block_name))
-        .ok_or_else(|| {
-            format!(
-                "target block '{}' does not exist in document schema",
-                psrc.target_block_name
-            )
-        })?;
+        .find(|td| td.name.eq_ignore_ascii_case(&psrc.target_block_name))
+        .ok_or_else(|| fmt1(&t.cli.target_block_missing, &psrc.target_block_name))?;
     let target_type = target_td.id;
     let target_block_name = target_td.name.clone();
 
@@ -579,13 +572,13 @@ fn run_headless_import_profile(
         &src_info.source.sheet_name,
         psrc.has_header,
         psrc.header_row_1based,
-        "Col",
+        &t.schema_defaults.fallback_column_prefix,
         &cfg.dirty_options,
     )
     .map_err(|e| e.to_string())?;
     let prev = dirty_res
         .preview
-        .ok_or_else(|| "unable to preview source sheet".to_string())?;
+        .ok_or_else(|| t.cli.preview_failed.clone())?;
 
     let cancel = AtomicBool::new(false);
     let mut history = UndoHistory::new();
@@ -630,7 +623,7 @@ fn run_headless_import_profile(
                 keys = suggest_merge_keys(&doc, target_type, &prev.columns);
             }
             if keys.is_empty() {
-                return Err("merge profile has no resolvable key column".to_string());
+                return Err(t.cli.merge_no_key.clone());
             }
             let spec = MergeSourceSpec {
                 source: src_info.source.clone(),
@@ -657,15 +650,19 @@ fn run_headless_import_profile(
                 source_path,
                 &[spec],
                 cfg.error_policy,
-                "R$",
-                false,
+                &t.ribbon.currency_symbol,
+                is_en,
                 &|_, _| {},
                 &cancel,
             )
             .map_err(|e| e.to_string())?;
             if !outcome.operations.is_empty() {
                 history
-                    .apply(&mut doc, Operation::Batch(outcome.operations), "CLI merge")
+                    .apply(
+                        &mut doc,
+                        Operation::Batch(outcome.operations),
+                        &t.cli.op_cli_merge,
+                    )
                     .map_err(|e| e.to_string())?;
             }
             doc.import_history.insert(
@@ -683,10 +680,13 @@ fn run_headless_import_profile(
                     None,
                 ),
             );
-            format!(
-                "Merged via profile '{}': +{} inserted, ~{} updated, {} errors",
-                profile_name, outcome.inserted, outcome.updated, outcome.error_count
+            fmt3(
+                &t.cli.merged_summary,
+                profile_name,
+                outcome.inserted,
+                outcome.updated,
             )
+            .replace("{3}", &outcome.error_count.to_string())
         } else {
             let mut mappings = build_append_mappings(&doc, target_type, &prev.columns);
             for m in &mut mappings {
@@ -711,8 +711,8 @@ fn run_headless_import_profile(
                 parent_id: None,
                 position: InsertPosition::EndOfBlock,
                 replace_all_formulas: cfg.replace_all_formulas,
-                currency_symbol: "R$".to_string(),
-                is_en: false,
+                currency_symbol: t.ribbon.currency_symbol.clone(),
+                is_en,
                 columns: mappings,
             };
             let outcome = build_append_import_plan(&doc, source_path, &spec, &|_, _| {}, &cancel)
@@ -720,7 +720,11 @@ fn run_headless_import_profile(
             let inserted = outcome.inserted_record_ids.len();
             if !outcome.operations.is_empty() {
                 history
-                    .apply(&mut doc, Operation::Batch(outcome.operations), "CLI append")
+                    .apply(
+                        &mut doc,
+                        Operation::Batch(outcome.operations),
+                        &t.cli.op_cli_append,
+                    )
                     .map_err(|e| e.to_string())?;
             }
             doc.import_history.insert(
@@ -738,10 +742,7 @@ fn run_headless_import_profile(
                     None,
                 ),
             );
-            format!(
-                "Appended via profile '{}': +{} inserted",
-                profile_name, inserted
-            )
+            fmt2(&t.cli.appended_summary, profile_name, inserted)
         };
 
     store
@@ -764,27 +765,35 @@ mod tests {
 
     #[test]
     fn cli_import_profile_parses_and_executes_roundtrip() {
-        let parsed = parse_cli_import_args(&[
-            "nestor".into(),
-            "--import-profile".into(),
-            "Atualizar".into(),
-            "--source".into(),
-            "dados.xlsx".into(),
-            "doc.eda".into(),
-        ])
+        let parsed = parse_cli_import_args(
+            &[
+                "nestor".into(),
+                "--import-profile".into(),
+                "Atualizar".into(),
+                "--source".into(),
+                "dados.xlsx".into(),
+                "doc.eda".into(),
+            ],
+            Locale::En,
+        )
         .unwrap()
         .unwrap();
         assert_eq!(parsed.profile_name, "Atualizar");
         assert_eq!(parsed.source_path, std::path::PathBuf::from("dados.xlsx"));
         assert_eq!(parsed.doc_path, std::path::PathBuf::from("doc.eda"));
-        assert!(parse_cli_import_args(&["nestor".into(), "doc.eda".into()])
-            .unwrap()
-            .is_none());
-        assert!(parse_cli_import_args(&[
-            "nestor".into(),
-            "--import-profile".into(),
-            "Atualizar".into(),
-        ])
+        assert!(
+            parse_cli_import_args(&["nestor".into(), "doc.eda".into()], Locale::En)
+                .unwrap()
+                .is_none()
+        );
+        assert!(parse_cli_import_args(
+            &[
+                "nestor".into(),
+                "--import-profile".into(),
+                "Atualizar".into(),
+            ],
+            Locale::En
+        )
         .is_err());
 
         // Execução ponta a ponta com .eda + .xlsx + perfil de mesclagem
@@ -842,7 +851,8 @@ mod tests {
             .save(&doc_path, &doc, &ViewState::new())
             .unwrap();
 
-        let msg = run_headless_import_profile(&doc_path, "reimportcli", &xl_path).unwrap();
+        let msg =
+            run_headless_import_profile(&doc_path, "reimportcli", &xl_path, Locale::En).unwrap();
         assert!(msg.contains("Merged via profile"));
 
         let (reloaded, _) = SqliteStore::new().load(&doc_path).unwrap();

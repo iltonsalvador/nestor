@@ -67,16 +67,16 @@ fn main() {
         }
     }
 
-    if notices.is_empty() {
-        notices.push_str(
-            "Os textos integrais das licenças dependem do cache local de fontes do Cargo ou dos repositórios oficiais de cada crate listada em Bibliotecas.\n",
-        );
-    }
-
-    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR não definido"));
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let dest = out_dir.join("about_generated.rs");
 
     let mut code = String::new();
+    code.push_str("#[allow(dead_code)]\n");
+    code.push_str("pub enum CrateLicense {\n");
+    code.push_str("    Spdx(&'static str),\n");
+    code.push_str("    SeeRepo,\n");
+    code.push_str("    SeeCargoToml,\n");
+    code.push_str("}\n");
     code.push_str(&format!(
         "pub const BUILD_DATE: &str = {};\n",
         rust_str(&build_date)
@@ -85,13 +85,20 @@ fn main() {
         "pub const GIT_COMMIT: &str = {};\n",
         rust_str(&commit)
     ));
-    code.push_str("pub const THIRD_PARTY_CRATES: &[(&str, &str, &str)] = &[\n");
+    code.push_str("pub const THIRD_PARTY_CRATES: &[(&str, &str, CrateLicense)] = &[\n");
     for (name, ver, lic) in &enriched {
+        let lic_expr = match lic {
+            Some(s) => format!("CrateLicense::Spdx({})", rust_str(s)),
+            None if enriched_from_cache(&registry_roots, name, ver) => {
+                "CrateLicense::SeeRepo".to_string()
+            }
+            None => "CrateLicense::SeeCargoToml".to_string(),
+        };
         code.push_str(&format!(
             "    ({}, {}, {}),\n",
             rust_str(name),
             rust_str(ver),
-            rust_str(lic)
+            lic_expr
         ));
     }
     code.push_str("];\n");
@@ -257,11 +264,16 @@ fn collect_cargo_registry_roots() -> Vec<PathBuf> {
     roots
 }
 
+fn enriched_from_cache(roots: &[PathBuf], name: &str, version: &str) -> bool {
+    let dir_name = format!("{name}-{version}");
+    roots.iter().any(|r| r.join(&dir_name).is_dir())
+}
+
 fn find_crate_license_and_notice(
     roots: &[PathBuf],
     name: &str,
     version: &str,
-) -> (String, Option<String>) {
+) -> (Option<String>, Option<String>) {
     let dir_name = format!("{name}-{version}");
     for r in roots {
         let crate_dir = r.join(&dir_name);
@@ -271,8 +283,7 @@ fn find_crate_license_and_notice(
         let manifest = crate_dir.join("Cargo.toml");
         let lic = fs::read_to_string(&manifest)
             .ok()
-            .and_then(|txt| extract_toml_license(&txt))
-            .unwrap_or_else(|| "Consulte o repositório".to_string());
+            .and_then(|txt| extract_toml_license(&txt));
         let mut notice = None;
         for cand in [
             "LICENSE",
@@ -293,7 +304,7 @@ fn find_crate_license_and_notice(
         }
         return (lic, notice);
     }
-    ("MIT / Apache-2.0 (ver Cargo.toml)".to_string(), None)
+    (None, None)
 }
 
 fn extract_toml_license(toml: &str) -> Option<String> {

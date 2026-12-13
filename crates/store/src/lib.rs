@@ -25,9 +25,7 @@
 pub mod lock;
 pub mod sqlite;
 
-pub use lock::{
-    detect_sync_or_network_path, is_likely_synced_or_network_path, DocumentLock, SyncWarningKind,
-};
+pub use lock::{detect_sync_or_network_path, DocumentLock, SyncWarningKind};
 pub use sqlite::SqliteStore;
 
 use nestor_core::Document;

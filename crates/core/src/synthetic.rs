@@ -15,16 +15,20 @@
 // You should have received a copy of the GNU General Public License
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
-//! Geradores de documento de exemplo e datasets sintéticos para benchmark.
+//! Datasets sintéticos para benchmark e fixtures de teste.
 //!
-//! Fornece schemas determinísticos (IDs fixos via `from_u128`) para os modos `--demo`
-//! e `--bench` (100k registros e faixas gigantes com milhares de filhos).
+//! Fornece schemas determinísticos (IDs fixos via `from_u128`) para `--bench`
+//! (100k registros e faixas gigantes com milhares de filhos) e fixtures de teste.
 
 use crate::date::NaiveDate;
 use crate::decimal::Decimal;
 use crate::document::Document;
-use crate::format_model::{Alignment, ColorRgba, DateFormat, Format, NumberFormat};
-use crate::ids::{CellAddress, FieldId, RecordId, TypeId};
+use crate::format_model::{Alignment, DateFormat, NumberFormat};
+#[cfg(any(test, feature = "test-fixtures"))]
+use crate::format_model::{ColorRgba, Format};
+#[cfg(any(test, feature = "test-fixtures"))]
+use crate::ids::CellAddress;
+use crate::ids::{FieldId, RecordId, TypeId};
 use crate::record::RecordSubtree;
 use crate::schema::{FieldDef, ScalarKind, Schema, TypeDef};
 use crate::value::Value;
@@ -179,7 +183,8 @@ pub fn build_order_schema() -> (Schema, OrderSchemaIds) {
     (schema, ids)
 }
 
-/// Cria o documento de demonstração com 4 pedidos fiéis ao esboço da interface.
+/// Cria o documento de demonstração com 4 pedidos (apenas para testes/fixtures).
+#[cfg(any(test, feature = "test-fixtures"))]
 #[must_use]
 pub fn build_demo_document() -> (Document, OrderSchemaIds) {
     let (schema, ids) = build_order_schema();
@@ -343,303 +348,6 @@ pub fn build_demo_document() -> (Document, OrderSchemaIds) {
         .insert(ids.ped_pags, vec![mk_pag("Pix", 1, 100)]);
     p4.children
         .insert(ids.ped_anexos, vec![mk_anexo("nf-504.pdf")]);
-
-    for (idx, p) in [p1, p2, p3, p4].into_iter().enumerate() {
-        doc.insert_subtree_at(None, idx, p);
-    }
-
-    doc.cell_formats.insert(
-        CellAddress::new(suporte_id, ids.item_prod),
-        Format {
-            bold: Some(true),
-            background: Some(ColorRgba::new(255, 244, 206, 255)),
-            foreground: Some(ColorRgba::new(107, 78, 0, 255)),
-            ..Format::default()
-        },
-    );
-
-    (doc, ids)
-}
-
-/// Cria o schema padrão de pedidos em inglês.
-#[must_use]
-pub fn build_order_schema_en() -> (Schema, OrderSchemaIds) {
-    let mut f_lote_cod = FieldDef::scalar("Batch", ScalarKind::Text);
-    f_lote_cod.id = FieldId::from_u128(101);
-    let mut f_lote_val = FieldDef::scalar("Expiry", ScalarKind::Date);
-    f_lote_val.id = FieldId::from_u128(102);
-    f_lote_val.format.date_format = Some(DateFormat::MonthYear);
-    let mut f_lote_qtd = FieldDef::scalar("Qty", ScalarKind::Number);
-    f_lote_qtd.id = FieldId::from_u128(103);
-    f_lote_qtd.format.number_format = Some(NumberFormat::Integer);
-
-    let mut lote_type = TypeDef::new(
-        "Batches",
-        vec![f_lote_cod.clone(), f_lote_val.clone(), f_lote_qtd.clone()],
-    );
-    lote_type.id = TypeId::from_u128(10);
-
-    let mut f_item_prod = FieldDef::scalar("Product", ScalarKind::Text);
-    f_item_prod.id = FieldId::from_u128(201);
-    let mut f_item_qtde = FieldDef::scalar("Qty", ScalarKind::Number);
-    f_item_qtde.id = FieldId::from_u128(202);
-    f_item_qtde.format.number_format = Some(NumberFormat::Integer);
-    let mut f_item_unit = FieldDef::scalar("Unit Price", ScalarKind::Number);
-    f_item_unit.id = FieldId::from_u128(203);
-    f_item_unit.format.number_format = Some(NumberFormat::currency("$", 2));
-    let mut f_item_lotes = FieldDef::list("Batches", lote_type.id);
-    f_item_lotes.id = FieldId::from_u128(204);
-
-    let mut item_type = TypeDef::new(
-        "Items",
-        vec![
-            f_item_prod.clone(),
-            f_item_qtde.clone(),
-            f_item_unit.clone(),
-            f_item_lotes.clone(),
-        ],
-    );
-    item_type.id = TypeId::from_u128(20);
-
-    let mut f_pag_forma = FieldDef::scalar("Method", ScalarKind::Text);
-    f_pag_forma.id = FieldId::from_u128(301);
-    let mut f_pag_parc = FieldDef::scalar("Installments", ScalarKind::Number);
-    f_pag_parc.id = FieldId::from_u128(302);
-    f_pag_parc.format.number_format = Some(NumberFormat::Integer);
-    let mut f_pag_val = FieldDef::scalar("Amount", ScalarKind::Number);
-    f_pag_val.id = FieldId::from_u128(303);
-    f_pag_val.format.number_format = Some(NumberFormat::currency("$", 2));
-
-    let mut pag_type = TypeDef::new(
-        "Payments",
-        vec![f_pag_forma.clone(), f_pag_parc.clone(), f_pag_val.clone()],
-    );
-    pag_type.id = TypeId::from_u128(30);
-
-    let mut f_anexo_nome = FieldDef::scalar("File", ScalarKind::Text);
-    f_anexo_nome.id = FieldId::from_u128(401);
-    let mut anexo_type = TypeDef::new("Attachments", vec![f_anexo_nome.clone()]);
-    anexo_type.id = TypeId::from_u128(40);
-
-    let mut f_ped_num = FieldDef::scalar("Number", ScalarKind::Number);
-    f_ped_num.id = FieldId::from_u128(501);
-    f_ped_num.format.number_format = Some(NumberFormat::Integer);
-    f_ped_num.format.alignment = Some(Alignment::Right);
-    let mut f_ped_cli = FieldDef::scalar("Customer", ScalarKind::Text);
-    f_ped_cli.id = FieldId::from_u128(502);
-    let mut f_ped_data = FieldDef::scalar("Date", ScalarKind::Date);
-    f_ped_data.id = FieldId::from_u128(503);
-    f_ped_data.format.date_format = Some(DateFormat::Iso);
-    let mut f_ped_itens = FieldDef::list("Items", item_type.id);
-    f_ped_itens.id = FieldId::from_u128(504);
-    let mut f_ped_pags = FieldDef::list("Payments", pag_type.id);
-    f_ped_pags.id = FieldId::from_u128(505);
-    let mut f_ped_anexos = FieldDef::list("Attachments", anexo_type.id);
-    f_ped_anexos.id = FieldId::from_u128(506);
-
-    let mut root_type = TypeDef::new(
-        "Order",
-        vec![
-            f_ped_num.clone(),
-            f_ped_cli.clone(),
-            f_ped_data.clone(),
-            f_ped_itens.clone(),
-            f_ped_pags.clone(),
-            f_ped_anexos.clone(),
-        ],
-    );
-    root_type.id = TypeId::from_u128(1);
-
-    let mut types = HashMap::new();
-    types.insert(root_type.id, root_type.clone());
-    types.insert(item_type.id, item_type.clone());
-    types.insert(lote_type.id, lote_type.clone());
-    types.insert(pag_type.id, pag_type.clone());
-    types.insert(anexo_type.id, anexo_type.clone());
-
-    let schema = Schema::from_types(root_type.id, types);
-    let ids = OrderSchemaIds {
-        root_type: root_type.id,
-        ped_num: f_ped_num.id,
-        ped_cliente: f_ped_cli.id,
-        ped_data: f_ped_data.id,
-        ped_itens: f_ped_itens.id,
-        ped_pags: f_ped_pags.id,
-        ped_anexos: f_ped_anexos.id,
-        item_type: item_type.id,
-        item_prod: f_item_prod.id,
-        item_qtde: f_item_qtde.id,
-        item_unit: f_item_unit.id,
-        item_lotes: f_item_lotes.id,
-        lote_type: lote_type.id,
-        lote_cod: f_lote_cod.id,
-        lote_val: f_lote_val.id,
-        lote_qtd: f_lote_qtd.id,
-        pag_type: pag_type.id,
-        pag_forma: f_pag_forma.id,
-        pag_parc: f_pag_parc.id,
-        pag_val: f_pag_val.id,
-        anexo_type: anexo_type.id,
-        anexo_nome: f_anexo_nome.id,
-    };
-    (schema, ids)
-}
-
-/// Cria o documento de demonstração em inglês com 4 pedidos.
-#[must_use]
-pub fn build_demo_document_en() -> (Document, OrderSchemaIds) {
-    let (schema, ids) = build_order_schema_en();
-    let mut doc = Document::from_parts("orders-2026", schema);
-
-    let mk_lote = |code: &str, y: i32, m: u8, q: i64| -> RecordSubtree {
-        let mut s = RecordSubtree::new_empty(RecordId::new(), ids.lote_type);
-        s.scalar_values
-            .insert(ids.lote_cod, Value::Text(code.to_string()));
-        s.scalar_values.insert(
-            ids.lote_val,
-            Value::Date(NaiveDate::from_ymd(y, m, 1).expect("valid date")),
-        );
-        s.scalar_values
-            .insert(ids.lote_qtd, Value::Number(Decimal::from_i64(q)));
-        s
-    };
-
-    let mk_item = |prod: &str, q: i64, unit: i64, lotes: Vec<RecordSubtree>| -> RecordSubtree {
-        let mut s = RecordSubtree::new_empty(RecordId::new(), ids.item_type);
-        s.scalar_values
-            .insert(ids.item_prod, Value::Text(prod.to_string()));
-        s.scalar_values
-            .insert(ids.item_qtde, Value::Number(Decimal::from_i64(q)));
-        s.scalar_values
-            .insert(ids.item_unit, Value::Number(Decimal::from_i64(unit)));
-        if !lotes.is_empty() {
-            s.children.insert(ids.item_lotes, lotes);
-        }
-        s
-    };
-
-    let mk_pag = |forma: &str, parc: i64, val: i64| -> RecordSubtree {
-        let mut s = RecordSubtree::new_empty(RecordId::new(), ids.pag_type);
-        s.scalar_values
-            .insert(ids.pag_forma, Value::Text(forma.to_string()));
-        s.scalar_values
-            .insert(ids.pag_parc, Value::Number(Decimal::from_i64(parc)));
-        s.scalar_values
-            .insert(ids.pag_val, Value::Number(Decimal::from_i64(val)));
-        s
-    };
-
-    let mk_anexo = |nome: &str| -> RecordSubtree {
-        let mut s = RecordSubtree::new_empty(RecordId::new(), ids.anexo_type);
-        s.scalar_values
-            .insert(ids.anexo_nome, Value::Text(nome.to_string()));
-        s
-    };
-
-    let mut p1 = RecordSubtree::new_empty(RecordId::new(), ids.root_type);
-    p1.scalar_values
-        .insert(ids.ped_num, Value::Number(Decimal::from_i64(501)));
-    p1.scalar_values
-        .insert(ids.ped_cliente, Value::Text("Alpha LLC".into()));
-    p1.scalar_values.insert(
-        ids.ped_data,
-        Value::Date(NaiveDate::from_ymd(2026, 11, 10).expect("ok")),
-    );
-    p1.children.insert(
-        ids.ped_itens,
-        vec![
-            mk_item(
-                "Mechanical Keyboard",
-                3,
-                240,
-                vec![mk_lote("B-101", 2027, 10, 2), mk_lote("B-102", 2028, 3, 1)],
-            ),
-            mk_item("Wireless Mouse", 5, 150, vec![mk_lote("B-205", 2027, 8, 4)]),
-            mk_item("USB-C Cable", 2, 50, vec![]),
-        ],
-    );
-    p1.children.insert(
-        ids.ped_pags,
-        vec![mk_pag("Wire", 1, 640), mk_pag("Card", 3, 450)],
-    );
-    p1.children.insert(
-        ids.ped_anexos,
-        vec![
-            mk_anexo("inv-501.pdf"),
-            mk_anexo("statement.pdf"),
-            mk_anexo("receipt.pdf"),
-        ],
-    );
-
-    let mut p2 = RecordSubtree::new_empty(RecordId::new(), ids.root_type);
-    p2.scalar_values
-        .insert(ids.ped_num, Value::Number(Decimal::from_i64(502)));
-    p2.scalar_values
-        .insert(ids.ped_cliente, Value::Text("Beta Commerce".into()));
-    p2.scalar_values.insert(
-        ids.ped_data,
-        Value::Date(NaiveDate::from_ymd(2026, 11, 12).expect("ok")),
-    );
-    let item_suporte = mk_item("Monitor Arm", 2, 210, vec![mk_lote("B-320", 2027, 11, 1)]);
-    let suporte_id = item_suporte.id;
-    p2.children.insert(
-        ids.ped_itens,
-        vec![
-            mk_item(
-                "27\" Monitor",
-                1,
-                1890,
-                vec![mk_lote("B-310", 2028, 1, 1), mk_lote("B-311", 2028, 5, 1)],
-            ),
-            item_suporte,
-        ],
-    );
-
-    let mut p3 = RecordSubtree::new_empty(RecordId::new(), ids.root_type);
-    p3.scalar_values
-        .insert(ids.ped_num, Value::Number(Decimal::from_i64(503)));
-    p3.scalar_values
-        .insert(ids.ped_cliente, Value::Text("Gamma Services".into()));
-    p3.scalar_values.insert(
-        ids.ped_data,
-        Value::Date(NaiveDate::from_ymd(2026, 11, 15).expect("ok")),
-    );
-    p3.children.insert(
-        ids.ped_itens,
-        vec![
-            mk_item("HD Webcam", 4, 280, vec![mk_lote("B-401", 2027, 6, 4)]),
-            mk_item("USB Headset", 2, 320, vec![mk_lote("B-402", 2027, 9, 2)]),
-        ],
-    );
-    p3.children
-        .insert(ids.ped_pags, vec![mk_pag("Invoice", 1, 840)]);
-    p3.children.insert(
-        ids.ped_anexos,
-        vec![mk_anexo("contract.pdf"), mk_anexo("voucher.pdf")],
-    );
-
-    let mut p4 = RecordSubtree::new_empty(RecordId::new(), ids.root_type);
-    p4.scalar_values
-        .insert(ids.ped_num, Value::Number(Decimal::from_i64(504)));
-    p4.scalar_values
-        .insert(ids.ped_cliente, Value::Text("Delta Industry".into()));
-    p4.scalar_values.insert(
-        ids.ped_data,
-        Value::Date(NaiveDate::from_ymd(2026, 11, 18).expect("ok")),
-    );
-    p4.children.insert(
-        ids.ped_itens,
-        vec![mk_item(
-            "7-Port USB-C Hub",
-            1,
-            100,
-            vec![mk_lote("B-501", 2028, 12, 1)],
-        )],
-    );
-    p4.children
-        .insert(ids.ped_pags, vec![mk_pag("Wire", 1, 100)]);
-    p4.children
-        .insert(ids.ped_anexos, vec![mk_anexo("inv-504.pdf")]);
 
     for (idx, p) in [p1, p2, p3, p4].into_iter().enumerate() {
         doc.insert_subtree_at(None, idx, p);

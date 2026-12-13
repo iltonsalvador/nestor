@@ -26,77 +26,80 @@ use crate::menu::{
     MenuItem,
 };
 use crate::theme::Palette;
+use nestor_i18n::{fmt1, Translations};
 
-pub fn draw_component_gallery(ctx: &egui::Context, open: &mut bool, pal: &Palette) {
+pub fn draw_component_gallery(
+    ctx: &egui::Context,
+    open: &mut bool,
+    t: &Translations,
+    pal: &Palette,
+) {
     if !*open {
         return;
     }
-    egui::Window::new("Galeria de Componentes (Dev — R89)")
+    egui::Window::new(&t.messages.gallery_title)
         .open(open)
         .default_width(640.0)
         .show(ctx, |ui| {
             let light_pal = Palette::from_dark_with_fonts(false, pal.fonts);
             let dark_pal = Palette::from_dark_with_fonts(true, pal.fonts);
             ui.columns(2, |cols| {
-                cols[0].strong("Tema Claro");
-                render_sample_menu(&mut cols[0], &light_pal);
-                cols[1].strong("Tema Escuro");
-                render_sample_menu(&mut cols[1], &dark_pal);
+                cols[0].strong(&t.app.theme_light);
+                render_sample_menu(&mut cols[0], t, &light_pal);
+                cols[1].strong(&t.app.theme_dark);
+                render_sample_menu(&mut cols[1], t, &dark_pal);
             });
         });
 }
 
-fn render_sample_menu(ui: &mut egui::Ui, pal: &Palette) {
+fn render_sample_menu(ui: &mut egui::Ui, t: &Translations, pal: &Palette) {
     menu_surface_frame(pal).show(ui, |ui| {
         ui.set_width(270.0);
-        menu_section_label(ui, "Ordenar", pal);
+        menu_section_label(ui, &t.filter.sec_sort, pal);
         let _ = menu_item(
             ui,
-            MenuItem::new("Ordenar de A a Z")
+            MenuItem::new(&t.filter.sort_az)
                 .icon(Icon::SortAZ)
                 .checked(true),
             pal,
         );
-        let _ = menu_item(
-            ui,
-            MenuItem::new("Ordenar de Z a A").icon(Icon::SortZA),
-            pal,
-        );
+        let _ = menu_item(ui, MenuItem::new(&t.filter.sort_za).icon(Icon::SortZA), pal);
         menu_separator(ui, pal);
-        menu_section_label(ui, "Estrutura", pal);
+        menu_section_label(ui, &t.context_menu.sec_structure, pal);
         let _ = menu_item(
             ui,
-            MenuItem::new("Copiar (TSV)")
+            MenuItem::new(&t.context_menu.copy_tsv)
                 .icon(Icon::Copy)
                 .shortcut("Ctrl+C"),
             pal,
         );
         let _ = menu_item(
             ui,
-            MenuItem::new("Filtro por condição")
+            MenuItem::new(&t.filter.condition_submenu)
                 .icon(Icon::Filter)
                 .submenu(true),
             pal,
         );
         let _ = menu_item(
             ui,
-            MenuItem::new("Inserir acima")
+            MenuItem::new(&t.context_menu.insert_above)
                 .icon(Icon::ArrowUp)
                 .enabled(false)
-                .disabled_tip("Com ordenação ativa: só no fim ou filho"),
+                .disabled_tip(&t.context_menu.sorted_insert_hint),
             pal,
         );
         menu_separator(ui, pal);
-        menu_section_label(ui, "Perigo", pal);
+        menu_section_label(ui, &t.context_menu.sec_danger, pal);
+        let del_lbl = fmt1(&t.context_menu.delete_with_children, 3);
         let _ = menu_item(
             ui,
-            MenuItem::new("Excluir (com 3 filho(s))")
+            MenuItem::new(&del_lbl)
                 .icon(Icon::Trash)
                 .shortcut("Ctrl+−")
                 .destructive(true),
             pal,
         );
         menu_separator(ui, pal);
-        let _ = menu_footer_ok_cancel(ui, "Cancelar", "OK", pal);
+        let _ = menu_footer_ok_cancel(ui, &t.filter.cancel, &t.filter.ok, pal);
     });
 }

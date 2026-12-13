@@ -30,19 +30,20 @@ use nestor_import_export::{
     build_merge_column_configs, build_merge_import_plan, build_multi_append_import_plan,
     count_append_key_duplicates, export_document_to_xlsx, export_profile_json,
     import_excel_multi_new_document, import_excel_new_document, import_profile_json,
-    inspect_target_field_formula_kind, load_multi_source_previews_and_index, merge_diffs_to_csv,
-    preflight_excel_export, preview_excel_sheet_dirty, preview_excel_source,
-    reconcile_profile_with_sheet, suggest_merge_keys, suggest_multi_source_relations_with_index,
-    validate_multi_source_link_with_index, validation_errors_to_csv, AppendColumnAction,
-    AppendDuplicateCheck, AppendImportColumn, AppendImportOutcome, AppendImportSpec,
-    DirtySheetOptions, ExcelColumnTypeChoice, ExcelExportOptions, ExcelExportPreflight,
-    ExcelExportResult, ExcelImportReport, ExcelSheetPreview, ExcelSourceInfo, ExcelSourceKind,
-    ExcelSourceRef, FormulaImportPolicy, ImportErrorPolicy, ImportExportError, ImportProfileConfig,
-    InsertPosition, LinkValidationSummary, MergeColumnConfig, MergeDuplicateDocPolicy,
-    MergeDuplicateSheetPolicy, MergeExistingPolicy, MergeKeyColumn, MergeMissingPolicy,
-    MergeNewPolicy, MergeOutcome, MergeSourceSpec, MultiAppendOutcome, MultiSourceLinkIndex,
-    MultiSourceRole, MultiSourceSpec, OrphanPolicy, ParentKeyFallback, ProfileColumnConfig,
-    ProfileReconcileReport, ProfileSourceConfig,
+    inspect_target_field_formula_kind, load_multi_source_previews_and_index,
+    merge_diffs_to_csv_localized, preflight_excel_export, preview_excel_sheet_dirty,
+    preview_excel_source, reconcile_profile_with_sheet, suggest_merge_keys,
+    suggest_multi_source_relations_with_index, validate_multi_source_link_with_index,
+    validation_errors_to_csv_localized, AppendColumnAction, AppendDuplicateCheck,
+    AppendImportColumn, AppendImportOutcome, AppendImportSpec, DirtySheetOptions,
+    ExcelColumnTypeChoice, ExcelExportOptions, ExcelExportPreflight, ExcelExportResult,
+    ExcelImportReport, ExcelSheetPreview, ExcelSourceInfo, ExcelSourceKind, ExcelSourceRef,
+    FormulaImportPolicy, ImportErrorPolicy, ImportExportError, ImportProfileConfig, InsertPosition,
+    LinkValidationSummary, MergeColumnConfig, MergeDuplicateDocPolicy, MergeDuplicateSheetPolicy,
+    MergeExistingPolicy, MergeKeyColumn, MergeMissingPolicy, MergeNewPolicy, MergeOutcome,
+    MergeSourceSpec, MultiAppendOutcome, MultiSourceLinkIndex, MultiSourceRole, MultiSourceSpec,
+    OrphanPolicy, ParentKeyFallback, ProfileColumnConfig, ProfileReconcileReport,
+    ProfileSourceConfig,
 };
 use nestor_view::ViewState;
 use std::collections::{HashMap, HashSet};
@@ -388,7 +389,7 @@ pub struct ExcelExportWizardState {
 
 impl ExcelExportWizardState {
     #[must_use]
-    pub fn new(dest_path: PathBuf, is_en: bool, doc: &Document) -> Self {
+    pub fn new(dest_path: PathBuf, locale: Locale, doc: &Document) -> Self {
         let mut block_checks = HashMap::new();
         let mut field_checks = HashMap::new();
         for (tid, _) in doc.schema.preorder_types() {
@@ -401,20 +402,18 @@ impl ExcelExportWizardState {
                 field_checks.insert(tid, fset);
             }
         }
+        let ex = &locale.strings().excel;
         let stem = dest_path
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or("planilha");
-        let save_profile_name = if is_en {
-            format!("Reimport {stem}")
-        } else {
-            format!("Reimportar {stem}")
-        };
+            .unwrap_or(&ex.default_sheet_stem);
+        let save_profile_name = fmt1(&ex.reimport_profile_name, stem);
         Self {
             step: ExcelExportStep::Options,
             dest_path,
             opts: ExcelExportOptions {
-                is_en,
+                is_en: !locale.uses_decimal_comma(),
+                locale: Some(locale),
                 ..ExcelExportOptions::default()
             },
             block_checks,
@@ -483,7 +482,7 @@ pub fn draw_excel_wizards(ctx: &egui::Context, app: &mut EditorApp, pal: &Palett
 fn draw_import_wizard(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
     let t = app.t();
     let ex = &t.excel;
-    let is_en = app.locale == Locale::En;
+    let is_en = !app.locale.uses_decimal_comma();
     let fallback_col = t.schema_defaults.fallback_column_prefix.clone();
     let currency_sym = t.ribbon.currency_symbol.clone();
     let has_dirty = app.has_unsaved_changes();
@@ -655,8 +654,14 @@ fn draw_import_wizard(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
         && wiz.mode == ExcelImportMode::Merge
         && wiz.merge_preview_cache.is_none()
     {
-        wiz.merge_preview_cache =
-            build_single_merge_outcome(&wiz, &app.document, &currency_sym, is_en).ok();
+        wiz.merge_preview_cache = build_single_merge_outcome(
+            &wiz,
+            &app.document,
+            &currency_sym,
+            is_en,
+            &ex.invalid_source,
+        )
+        .ok();
     }
 
     let wt = WizardTheme::from_palette(pal);
@@ -754,6 +759,7 @@ fn draw_import_wizard(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
                         footer_back_label,
                         footer_cancel_label,
                         footer_primary_label,
+                        &ex.next,
                         footer_primary_enabled,
                         &wt,
                         &mut footer_back,
@@ -925,14 +931,14 @@ fn draw_import_wizard(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
                                 }
                                 ExcelImportStep::Preview => {
                                     draw_preview_step_body(
-                                        ui, &mut wiz, app, ex, is_en, has_dirty, &wt, pal,
+                                        ui, &mut wiz, app, ex, has_dirty, &wt, pal,
                                     );
                                 }
                                 ExcelImportStep::Running => {
                                     draw_running_step_body(ui, &wiz, ex, &wt, pal);
                                 }
                                 ExcelImportStep::Done => {
-                                    draw_done_step_body(ui, &mut wiz, app, ex, is_en, &wt, pal);
+                                    draw_done_step_body(ui, &mut wiz, app, ex, &wt, pal);
                                 }
                             }
                         });
@@ -957,7 +963,7 @@ fn draw_import_wizard(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
     } else if footer_primary {
         match wiz.step {
             ExcelImportStep::Origin => {
-                start_origin_load_worker(&mut wiz, &app.document, &fallback_col, ctx.clone());
+                start_origin_load_worker(&mut wiz, &app.document, &fallback_col, ex, ctx.clone());
             }
             ExcelImportStep::Destination => {
                 if !wiz.is_multi()
@@ -1008,7 +1014,13 @@ fn draw_import_wizard(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
                     start_merge_worker(&mut wiz, &app.document, &currency_sym, is_en, ctx.clone());
                 }
                 (true, ExcelImportMode::NewFile) => {
-                    start_multi_import_worker(&mut wiz, &currency_sym, is_en, ctx.clone());
+                    start_multi_import_worker(
+                        &mut wiz,
+                        &currency_sym,
+                        is_en,
+                        &ex.default_sheet_name,
+                        ctx.clone(),
+                    );
                 }
                 (true, ExcelImportMode::AppendCurrent) => {
                     wiz.pending_backup_path = if wiz.create_backup {
@@ -1252,6 +1264,7 @@ fn draw_export_wizard(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
                         None,
                         footer_cancel_label,
                         footer_primary_label,
+                        &ex.next,
                         footer_primary_enabled,
                         &wt,
                         &mut footer_back,
@@ -1350,7 +1363,9 @@ fn draw_export_wizard(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
                                                 .schema
                                                 .type_def(*tid)
                                                 .map(|td| td.name.clone())
-                                                .unwrap_or_else(|| "Bloco".to_string());
+                                                .unwrap_or_else(|| {
+                                                    t.address_bar.fallback_block.clone()
+                                                });
 
                                             let row_resp = ui.horizontal(|ui| {
                                                 if indent > 0.0 {
@@ -1397,7 +1412,7 @@ fn draw_export_wizard(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
                                                                     if depth <= 1 {
                                                                         draw_count_pill(
                                                                             ui,
-                                                                            "Raiz",
+                                                                            &ex.root_badge,
                                                                             true,
                                                                             &wt,
                                                                             pal,
@@ -1501,7 +1516,7 @@ fn draw_export_wizard(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
                                                 wiz_checkbox_pill(
                                                     ui,
                                                     &mut wiz.opts.truncate_to_excel_limits,
-                                                    "Truncar aos limites do Excel",
+                                                    &ex.truncate_excel_limits,
                                                     &wt,
                                                     pal,
                                                 );
@@ -1579,7 +1594,7 @@ fn draw_export_wizard(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
                                                                 if ui
                                                                     .selectable_label(
                                                                         cur.is_none(),
-                                                                        "uid (UUID)",
+                                                                        &ex.key_uid_uuid,
                                                                     )
                                                                     .clicked()
                                                                 {
@@ -1594,7 +1609,7 @@ fn draw_export_wizard(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
                                                                 if ui
                                                                     .selectable_label(
                                                                         false,
-                                                                        "id (1, 2, 3...)",
+                                                                        &ex.key_seq_id,
                                                                     )
                                                                     .clicked()
                                                                 {
@@ -1763,7 +1778,7 @@ fn draw_export_wizard(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
                                                 wiz_checkbox_pill(
                                                     ui,
                                                     &mut wiz.show_export_log,
-                                                    "Log",
+                                                    &ex.export_log_heading,
                                                     &wt,
                                                     pal,
                                                 );
@@ -3488,6 +3503,7 @@ fn draw_wizard_footer(
     back_label: Option<&str>,
     cancel_label: Option<&str>,
     primary_label: Option<&str>,
+    next_label: &str,
     primary_enabled: bool,
     wt: &WizardTheme,
     out_back: &mut bool,
@@ -3518,7 +3534,7 @@ fn draw_wizard_footer(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
                     if let Some(lbl) = primary_label {
-                        let txt = if lbl == "Avançar" || lbl == "Next" {
+                        let txt = if lbl == next_label {
                             format!("{lbl}  ›")
                         } else {
                             lbl.to_string()
@@ -3834,7 +3850,7 @@ fn draw_origin_step_body(
                                     let nm = jp
                                         .file_stem()
                                         .and_then(|s| s.to_str())
-                                        .unwrap_or("Perfil")
+                                        .unwrap_or(&ex.default_profile_name)
                                         .to_string();
                                     chosen_profile = Some((nm, cfg));
                                 }
@@ -3845,7 +3861,7 @@ fn draw_origin_step_body(
                 }
             });
             if let Some((nm, cfg)) = chosen_profile {
-                apply_profile_config_to_wizard(wiz, &app.document, &nm, &cfg, fallback_col);
+                apply_profile_config_to_wizard(wiz, &app.document, &nm, &cfg, fallback_col, ex);
             }
             if let Some(rec_rep) = &wiz.reconcile_report {
                 if !rec_rep.new_sheet_columns.is_empty()
@@ -3854,11 +3870,11 @@ fn draw_origin_step_body(
                 {
                     draw_info_banner(
                         ui,
-                        &format!(
-                            "Reconciliação: +{} nova(s), -{} ausente(s), {} alvo(s) removido(s).",
+                        &fmt3(
+                            &ex.profile_reconcile_summary,
                             rec_rep.new_sheet_columns.len(),
                             rec_rep.missing_sheet_columns.len(),
-                            rec_rep.missing_schema_targets.len()
+                            rec_rep.missing_schema_targets.len(),
                         ),
                         false,
                         wt,
@@ -4142,7 +4158,13 @@ fn draw_destination_step_body(
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let key_cnt = wiz.merge_keys.len();
-                        draw_count_pill(ui, &format!("{key_cnt} chave(s)"), key_cnt > 0, wt, pal);
+                        draw_count_pill(
+                            ui,
+                            &fmt1(&ex.keys_count_badge, key_cnt),
+                            key_cnt > 0,
+                            wt,
+                            pal,
+                        );
                     });
                 });
                 wiz.refresh_doc_caches(doc);
@@ -4891,7 +4913,7 @@ fn draw_columns_step_body(
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         draw_count_pill(
                             ui,
-                            &format!("{} col(s)", prev.columns.len()),
+                            &fmt1(&ex.cols_count_badge, prev.columns.len()),
                             true,
                             wt,
                             pal,
@@ -5281,7 +5303,6 @@ fn draw_preview_step_body(
     wiz: &mut ExcelImportWizardState,
     app: &mut EditorApp,
     ex: &ExcelStrings,
-    is_en: bool,
     has_dirty: bool,
     wt: &WizardTheme,
     pal: &Palette,
@@ -5302,7 +5323,7 @@ fn draw_preview_step_body(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     draw_count_pill(
                         ui,
-                        &format!("{} bloco(s)", wiz.multi_specs.len()),
+                        &fmt1(&ex.blocks_count_badge, wiz.multi_specs.len()),
                         true,
                         wt,
                         pal,
@@ -5354,7 +5375,13 @@ fn draw_preview_step_body(
                                         .strong()
                                         .color(wt.text_primary),
                                 );
-                                draw_count_pill(ui, &format!("{col_cnt} col(s)"), is_root, wt, pal);
+                                draw_count_pill(
+                                    ui,
+                                    &fmt1(&ex.cols_count_badge, col_cnt),
+                                    is_root,
+                                    wt,
+                                    pal,
+                                );
                                 if !is_root {
                                     let val_sum = wiz
                                         .multi_link_summaries
@@ -5527,11 +5554,29 @@ fn draw_preview_step_body(
                     .replace("{3}", &m.error_count.to_string());
                 ui.horizontal_wrapped(|ui| {
                     ui.strong(summary_txt);
-                    draw_count_pill(ui, &format!("+{} novo(s)", m.inserted), true, wt, pal);
-                    draw_count_pill(ui, &format!("~{} atual.", m.updated), false, wt, pal);
-                    draw_count_pill(ui, &format!("-{} excl.", m.deleted), false, wt, pal);
+                    draw_count_pill(ui, &fmt1(&ex.merge_badge_new, m.inserted), true, wt, pal);
+                    draw_count_pill(
+                        ui,
+                        &fmt1(&ex.merge_badge_updated, m.updated),
+                        false,
+                        wt,
+                        pal,
+                    );
+                    draw_count_pill(
+                        ui,
+                        &fmt1(&ex.merge_badge_deleted, m.deleted),
+                        false,
+                        wt,
+                        pal,
+                    );
                     if m.error_count > 0 {
-                        draw_count_pill(ui, &format!("{} erro(s)", m.error_count), false, wt, pal);
+                        draw_count_pill(
+                            ui,
+                            &fmt1(&ex.merge_badge_errors, m.error_count),
+                            false,
+                            wt,
+                            pal,
+                        );
                     }
                 });
                 wiz_checkbox_pill(
@@ -5546,13 +5591,7 @@ fn draw_preview_step_body(
                 }
                 if wiz.merge_missing_policy == MergeMissingPolicy::Delete {
                     if !m.delete_safeguard_ok {
-                        draw_info_banner(
-                            ui,
-                            "Exclusão bloqueada: chave vazia ou duplicada na planilha.",
-                            true,
-                            wt,
-                            pal,
-                        );
+                        draw_info_banner(ui, &ex.merge_delete_blocked_warn, true, wt, pal);
                     } else {
                         let c_lbl = fmt2(&ex.merge_delete_confirm, m.deleted, m.deleted_children);
                         wiz_checkbox_pill(ui, &mut wiz.merge_delete_confirmed, &c_lbl, wt, pal);
@@ -5562,7 +5601,7 @@ fn draw_preview_step_body(
                     ui.horizontal(|ui| {
                         draw_info_banner(
                             ui,
-                            &format!("{} erro(s) de validação", m.validation_errors.len()),
+                            &fmt1(&ex.validation_errors_count, m.validation_errors.len()),
                             true,
                             wt,
                             pal,
@@ -5570,13 +5609,19 @@ fn draw_preview_step_body(
                         if wiz_small_action_button(ui, &ex.export_errors_csv, wt).clicked() {
                             if let Some(sp) = app
                                 .new_file_dialog()
-                                .set_file_name("erros-importacao.csv")
+                                .set_file_name(&ex.default_errors_csv_name)
                                 .add_filter("CSV", &["csv"])
                                 .save_file()
                             {
-                                let csv = validation_errors_to_csv(
+                                let sep = if app.locale.uses_decimal_comma() {
+                                    ';'
+                                } else {
+                                    ','
+                                };
+                                let csv = validation_errors_to_csv_localized(
                                     &m.validation_errors,
-                                    if is_en { ',' } else { ';' },
+                                    sep,
+                                    app.locale,
                                 );
                                 let _ = std::fs::write(sp, csv);
                             }
@@ -5659,7 +5704,6 @@ fn draw_done_step_body(
     wiz: &mut ExcelImportWizardState,
     app: &mut EditorApp,
     ex: &ExcelStrings,
-    is_en: bool,
     wt: &WizardTheme,
     pal: &Palette,
 ) {
@@ -5710,12 +5754,16 @@ fn draw_done_step_body(
                         {
                             if let Some(sp) = app
                                 .new_file_dialog()
-                                .set_file_name("diferencas-mesclagem.csv")
+                                .set_file_name(&ex.default_diffs_csv_name)
                                 .add_filter("CSV", &["csv"])
                                 .save_file()
                             {
-                                let csv =
-                                    merge_diffs_to_csv(&m.diffs, if is_en { ',' } else { ';' });
+                                let sep = if app.locale.uses_decimal_comma() {
+                                    ';'
+                                } else {
+                                    ','
+                                };
+                                let csv = merge_diffs_to_csv_localized(&m.diffs, sep, app.locale);
                                 let _ = std::fs::write(sp, csv);
                             }
                         }
@@ -5724,13 +5772,19 @@ fn draw_done_step_body(
                         {
                             if let Some(sp) = app
                                 .new_file_dialog()
-                                .set_file_name("erros-importacao.csv")
+                                .set_file_name(&ex.default_errors_csv_name)
                                 .add_filter("CSV", &["csv"])
                                 .save_file()
                             {
-                                let csv = validation_errors_to_csv(
+                                let sep = if app.locale.uses_decimal_comma() {
+                                    ';'
+                                } else {
+                                    ','
+                                };
+                                let csv = validation_errors_to_csv_localized(
                                     &m.validation_errors,
-                                    if is_en { ',' } else { ';' },
+                                    sep,
+                                    app.locale,
                                 );
                                 let _ = std::fs::write(sp, csv);
                             }
@@ -5761,8 +5815,8 @@ fn draw_done_step_body(
                 .document
                 .schema
                 .type_def(wiz.target_type)
-                .map(|t| format!("Perfil {}", t.name))
-                .unwrap_or_else(|| "Perfil Excel".to_string());
+                .map(|t| fmt1(&ex.profile_name_for_file, &t.name))
+                .unwrap_or_else(|| ex.profile_name_default.clone());
         }
         ui.horizontal_wrapped(|ui| {
             wiz_inline_prefixed_text_edit(
@@ -5791,7 +5845,7 @@ fn draw_done_step_body(
                 if let Ok(raw) = export_profile_json(&cfg) {
                     if let Some(jp) = app
                         .new_file_dialog()
-                        .set_file_name("perfil-importacao.json")
+                        .set_file_name(&ex.default_profile_json_name)
                         .add_filter("JSON", &["json"])
                         .save_file()
                     {
@@ -5803,6 +5857,25 @@ fn draw_done_step_body(
     });
 }
 
+#[derive(Clone)]
+struct OriginLoadMsgs {
+    no_source_selected: String,
+    dirty_merged_summary: String,
+    dirty_totals_summary: String,
+    dirty_hidden_summary: String,
+}
+
+impl OriginLoadMsgs {
+    fn from_excel(ex: &ExcelStrings) -> Self {
+        Self {
+            no_source_selected: ex.no_source_selected.clone(),
+            dirty_merged_summary: ex.dirty_merged_summary.clone(),
+            dirty_totals_summary: ex.dirty_totals_summary.clone(),
+            dirty_hidden_summary: ex.dirty_hidden_summary.clone(),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_origin_data(
     file_path: &Path,
@@ -5812,9 +5885,10 @@ fn prepare_origin_data(
     dirty_opts: &DirtySheetOptions,
     fallback_col: &str,
     root_type: TypeId,
+    msgs: &OriginLoadMsgs,
 ) -> Result<PreparedOriginData, String> {
     if checked_sources.is_empty() {
-        return Err("Nenhuma origem selecionada.".to_string());
+        return Err(msgs.no_source_selected.clone());
     }
     if checked_sources.len() == 1 {
         let src = &checked_sources[0].source;
@@ -5830,22 +5904,16 @@ fn prepare_origin_data(
             )
             .map_err(|e| e.to_string())?;
             if extras.merged_cells_expanded > 0 {
-                dirty_notes.push(format!(
-                    "{} célula(s) mesclada(s) expandida(s).",
-                    extras.merged_cells_expanded
+                dirty_notes.push(fmt1(
+                    &msgs.dirty_merged_summary,
+                    extras.merged_cells_expanded,
                 ));
             }
             if extras.ignored_total_rows > 0 {
-                dirty_notes.push(format!(
-                    "{} linha(s) de total ignorada(s).",
-                    extras.ignored_total_rows
-                ));
+                dirty_notes.push(fmt1(&msgs.dirty_totals_summary, extras.ignored_total_rows));
             }
             if extras.ignored_hidden_rows > 0 {
-                dirty_notes.push(format!(
-                    "{} linha(s) oculta(s) ignorada(s).",
-                    extras.ignored_hidden_rows
-                ));
+                dirty_notes.push(fmt1(&msgs.dirty_hidden_summary, extras.ignored_hidden_rows));
             }
             extras.preview
         } else {
@@ -5933,6 +6001,7 @@ fn start_origin_load_worker(
     wiz: &mut ExcelImportWizardState,
     doc: &Document,
     fallback_col: &str,
+    ex: &ExcelStrings,
     ctx: egui::Context,
 ) {
     let checked_indices: Vec<usize> = wiz
@@ -5964,6 +6033,7 @@ fn start_origin_load_worker(
     let dirty_opts = wiz.dirty_opts.clone();
     let fallback = fallback_col.to_string();
     let root_type = doc.schema.root_type;
+    let msgs = OriginLoadMsgs::from_excel(ex);
 
     std::thread::spawn(move || {
         let res = prepare_origin_data(
@@ -5974,13 +6044,19 @@ fn start_origin_load_worker(
             &dirty_opts,
             &fallback,
             root_type,
+            &msgs,
         );
         let _ = tx.send(ExcelImportWorkerMsg::OriginLoaded(Box::new(res)));
         ctx.request_repaint();
     });
 }
 
-fn load_origin_previews(wiz: &mut ExcelImportWizardState, doc: &Document, fallback_col: &str) {
+fn load_origin_previews(
+    wiz: &mut ExcelImportWizardState,
+    doc: &Document,
+    fallback_col: &str,
+    ex: &ExcelStrings,
+) {
     let checked_indices: Vec<usize> = wiz
         .source_checked
         .iter()
@@ -5997,6 +6073,7 @@ fn load_origin_previews(wiz: &mut ExcelImportWizardState, doc: &Document, fallba
         .iter()
         .map(|&i| wiz.sources[i].clone())
         .collect();
+    let msgs = OriginLoadMsgs::from_excel(ex);
     match prepare_origin_data(
         &wiz.file_path,
         &checked_sources,
@@ -6005,6 +6082,7 @@ fn load_origin_previews(wiz: &mut ExcelImportWizardState, doc: &Document, fallba
         &wiz.dirty_opts,
         fallback_col,
         doc.schema.root_type,
+        &msgs,
     ) {
         Ok(data) => apply_prepared_origin_data(wiz, data),
         Err(err) => wiz.preview_error = Some(err),
@@ -6037,6 +6115,7 @@ fn start_multi_import_worker(
     wiz: &mut ExcelImportWizardState,
     currency_sym: &str,
     is_en: bool,
+    default_sheet_name: &str,
     ctx: egui::Context,
 ) {
     wiz.cancel_flag = Arc::new(AtomicBool::new(false));
@@ -6051,7 +6130,7 @@ fn start_multi_import_worker(
         .file_path
         .file_stem()
         .and_then(|s| s.to_str())
-        .unwrap_or("Planilha")
+        .unwrap_or(default_sheet_name)
         .to_string();
     let specs = wiz.multi_specs.clone();
     let curr = currency_sym.to_string();
@@ -6338,9 +6417,10 @@ fn build_single_merge_outcome(
     doc: &Document,
     currency_sym: &str,
     is_en: bool,
+    invalid_source_msg: &str,
 ) -> Result<MergeOutcome, ImportExportError> {
     let Some(spec) = build_single_merge_spec(wiz) else {
-        return Err(ImportExportError::Excel("Origem inválida".to_string()));
+        return Err(ImportExportError::Excel(invalid_source_msg.to_string()));
     };
     let cancel = AtomicBool::new(false);
     build_merge_import_plan(
@@ -6507,6 +6587,7 @@ pub(crate) fn apply_profile_config_to_wizard(
     profile_name: &str,
     cfg: &ImportProfileConfig,
     fallback_col: &str,
+    ex: &ExcelStrings,
 ) {
     wiz.selected_profile_name = Some(profile_name.to_string());
     wiz.dirty_opts = cfg.dirty_options.clone();
@@ -6541,7 +6622,7 @@ pub(crate) fn apply_profile_config_to_wizard(
         {
             wiz.target_type = td.id;
         }
-        load_origin_previews(wiz, doc, fallback_col);
+        load_origin_previews(wiz, doc, fallback_col, ex);
         if let Some(prev) = &wiz.preview {
             let refs: Vec<_> = wiz.sources.iter().map(|s| s.source.clone()).collect();
             wiz.reconcile_report = Some(reconcile_profile_with_sheet(

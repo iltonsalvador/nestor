@@ -34,6 +34,7 @@ use nestor_core::{
     RecordSubtree, SchemaOp, TypeId, UniquePolicy, Value,
 };
 use nestor_formulas::{AllRecordsScope, EvalCache};
+use nestor_i18n::{fmt1, fmt2, Locale};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -153,24 +154,22 @@ pub struct MergeDiffItem {
     pub kind: MergeDiffKind,
 }
 
-/// Exporta diferenças de Mesclar para CSV UTF-8 (`I64`).
+/// Exporta diferenças de Mesclar para CSV UTF-8 no idioma especificado (`I64`).
 #[must_use]
-pub fn merge_diffs_to_csv(diffs: &[MergeDiffItem], delimiter: char) -> String {
-    let mut out = if delimiter == ';' {
-        String::from("\u{FEFF}Bloco;Linha;Registro;Coluna;Tipo;Antes;Depois\n")
-    } else {
-        format!(
-            "\u{FEFF}Block{d}Row{d}Record{d}Column{d}Kind{d}Before{d}After\n",
-            d = delimiter
-        )
-    };
+pub fn merge_diffs_to_csv_localized(
+    diffs: &[MergeDiffItem],
+    delimiter: char,
+    locale: Locale,
+) -> String {
+    let ex = &locale.strings().excel;
+    let mut out = fmt1(&ex.csv_diff_header, delimiter);
     for d_item in diffs {
         let k = match d_item.kind {
-            MergeDiffKind::Insert => "novo",
-            MergeDiffKind::Update => "atualizado",
-            MergeDiffKind::Delete => "excluido",
-            MergeDiffKind::Ignored => "ignorado",
-            MergeDiffKind::Error => "erro",
+            MergeDiffKind::Insert => &ex.csv_diff_new,
+            MergeDiffKind::Update => &ex.csv_diff_updated,
+            MergeDiffKind::Delete => &ex.csv_diff_deleted,
+            MergeDiffKind::Ignored => &ex.csv_diff_ignored,
+            MergeDiffKind::Error => &ex.csv_diff_error,
         };
         let rid_s = d_item
             .record_id
@@ -181,7 +180,7 @@ pub fn merge_diffs_to_csv(diffs: &[MergeDiffItem], delimiter: char) -> String {
             d_item.row_1based.to_string(),
             rid_s,
             csv_cell(&d_item.col_name, delimiter),
-            k.to_string(),
+            k.clone(),
             csv_cell(&d_item.old_value, delimiter),
             csv_cell(&d_item.new_value, delimiter),
         ];
@@ -189,6 +188,12 @@ pub fn merge_diffs_to_csv(diffs: &[MergeDiffItem], delimiter: char) -> String {
         out.push('\n');
     }
     out
+}
+
+/// Exporta diferenças de Mesclar para CSV UTF-8 (`I64`).
+#[must_use]
+pub fn merge_diffs_to_csv(diffs: &[MergeDiffItem], delimiter: char) -> String {
+    merge_diffs_to_csv_localized(diffs, delimiter, Locale::from_is_en(delimiter == ','))
 }
 
 /// Resultado compilado de Mesclar com contadores, salvaguardas, lote atômico e destaques (`I59`–`I64`, `I120`–`I126`).
@@ -402,6 +407,10 @@ pub fn build_merge_import_plan(
     progress: &dyn Fn(usize, usize),
     cancel: &AtomicBool,
 ) -> Result<MergeOutcome, ImportExportError> {
+    let loc = Locale::from_is_en(is_en);
+    let loc_s = loc.strings();
+    let ex = &loc_s.excel;
+
     reject_legacy_xls_if_needed(path)?;
     if cancel.load(Ordering::Relaxed) {
         return Err(ImportExportError::Cancelled);
@@ -458,13 +467,10 @@ pub fn build_merge_import_plan(
         let block_name = td.name.clone();
 
         if sp.match_keys.is_empty() {
-            return Err(ImportExportError::Excel(if is_en {
-                format!("Block '{block_name}' requires at least one matching key column.")
-            } else {
-                format!(
-                    "O bloco '{block_name}' exige pelo menos uma coluna-chave de correspondência."
-                )
-            }));
+            return Err(ImportExportError::Excel(fmt1(
+                &ex.err_merge_needs_key,
+                &block_name,
+            )));
         }
 
         // I114: avisa se alguma chave de correspondência for calculada/derivada.
@@ -477,17 +483,11 @@ pub fn build_merge_import_plan(
                         .any(|(a, o)| a.field_id == fid && matches!(o, CellOverride::Formula(_)));
                     if f.is_calculated() || has_cell_formula {
                         outcome.derived_key_warning = true;
-                        outcome.warnings.push(if is_en {
-                            format!(
-                                "Block '{block_name}': match key '{}' contains formulas.",
-                                f.name
-                            )
-                        } else {
-                            format!(
-                                "Bloco '{block_name}': a chave '{}' usa coluna/célula com fórmula.",
-                                f.name
-                            )
-                        });
+                        outcome.warnings.push(fmt2(
+                            &ex.err_merge_key_formula,
+                            &block_name,
+                            &f.name,
+                        ));
                     }
                 }
             }
@@ -499,8 +499,11 @@ pub fn build_merge_import_plan(
         if grid.range.height() == 0 {
             continue;
         }
-        let (data_start, _, _) =
-            grid.data_start_and_headers(sp.has_header, sp.header_row_1based, "Coluna");
+        let (data_start, _, _) = grid.data_start_and_headers(
+            sp.has_header,
+            sp.header_row_1based,
+            loc_s.schema_defaults.fallback_column_prefix.as_str(),
+        );
         let rel_c0 = grid.c0.saturating_sub(grid.sc);
         let rel_c1 = grid.c1.saturating_sub(grid.sc);
         let max_rel_r = grid
@@ -551,7 +554,11 @@ pub fn build_merge_import_plan(
                     } else {
                         mc.target_name.trim()
                     };
-                    let base = if base.is_empty() { "Coluna" } else { base };
+                    let base = if base.is_empty() {
+                        loc_s.schema_defaults.fallback_column_prefix.as_str()
+                    } else {
+                        base
+                    };
                     let mut final_name = base.to_string();
                     let mut n = 2usize;
                     while !used_names.insert(final_name.to_lowercase()) {
@@ -707,9 +714,9 @@ pub fn build_merge_import_plan(
                             outcome.validation_errors.push(ImportValidationError {
                                 source: sp.source.display_name.clone(),
                                 row_1based,
-                                col_name: "Pai".to_string(),
+                                col_name: ex.fallback_parent_col.clone(),
                                 raw_value: pkey,
-                                reason: "Registro pai não encontrado para mesclagem.".to_string(),
+                                reason: ex.err_merge_parent_missing.clone(),
                                 severity: ValidationSeverity::Error,
                             });
                             if error_policy == ImportErrorPolicy::AbortAll {
@@ -766,7 +773,7 @@ pub fn build_merge_import_plan(
                         row_1based,
                         col_name: mc.col_name.clone(),
                         raw_value: val.to_raw_string(),
-                        reason: "Tipo incompatível na conversão.".to_string(),
+                        reason: ex.err_merge_type_mismatch.clone(),
                         severity: ValidationSeverity::Error,
                     });
                 }
@@ -798,9 +805,9 @@ pub fn build_merge_import_plan(
                             outcome.validation_errors.push(ImportValidationError {
                                 source: sp.source.display_name.clone(),
                                 row_1based,
-                                col_name: "Chave".to_string(),
+                                col_name: ex.label_key_col.clone(),
                                 raw_value: k.clone(),
-                                reason: "Chave duplicada na planilha.".to_string(),
+                                reason: ex.err_merge_dup_key_sheet.clone(),
                                 severity: ValidationSeverity::Error,
                             });
                             continue;
@@ -947,9 +954,9 @@ pub fn build_merge_import_plan(
                 outcome.validation_errors.push(ImportValidationError {
                     source: sp.source.display_name.clone(),
                     row_1based: row.row_1based,
-                    col_name: "Chave".to_string(),
+                    col_name: ex.label_key_col.clone(),
                     raw_value: row.key.clone().unwrap_or_default(),
-                    reason: "Mais de um registro no arquivo possui esta chave.".to_string(),
+                    reason: ex.err_merge_multi_match_doc.clone(),
                     severity: ValidationSeverity::Error,
                 });
                 continue;

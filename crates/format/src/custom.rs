@@ -23,6 +23,7 @@
 
 use crate::{format_decimal_with_locale, FormattedValue, NumberLocale};
 use nestor_core::{ColorRgba, Decimal, NaiveDate, Value};
+use nestor_i18n::{fmt1, Locale};
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,22 +36,24 @@ pub enum CustomFormatError {
     EmptySectionPattern,
 }
 
+impl CustomFormatError {
+    #[must_use]
+    pub fn message_for_locale(&self, locale: Locale) -> String {
+        let f = &locale.strings().format;
+        match self {
+            Self::Empty => f.err_empty_code.clone(),
+            Self::UnclosedQuote => f.err_unclosed_quote.clone(),
+            Self::UnclosedBracket => f.err_unclosed_bracket.clone(),
+            Self::TooManySections => f.err_too_many_sections.clone(),
+            Self::InvalidBracketToken(tok) => fmt1(&f.err_invalid_bracket_token, tok),
+            Self::EmptySectionPattern => f.err_missing_placeholder.clone(),
+        }
+    }
+}
+
 impl fmt::Display for CustomFormatError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Empty => f.write_str("código de formato vazio"),
-            Self::UnclosedQuote => f.write_str("aspas não fechadas no formato"),
-            Self::UnclosedBracket => f.write_str("colchete '[' não fechado no formato"),
-            Self::TooManySections => {
-                f.write_str("máximo de 4 seções (positivo;negativo;zero;texto) excedido")
-            }
-            Self::InvalidBracketToken(tok) => {
-                write!(f, "token entre colchetes inválido: '[{tok}]'")
-            }
-            Self::EmptySectionPattern => {
-                f.write_str("seção sem marcador numérico, de data/hora ou texto ('@')")
-            }
-        }
+        f.write_str(&self.message_for_locale(Locale::En))
     }
 }
 
@@ -266,9 +269,9 @@ pub fn apply_custom_format(value: &Value, canonical: &str, locale: NumberLocale)
         }
         Value::Boolean(b) => {
             let s = if *b {
-                locale.bool_true
+                locale.bool_true()
             } else {
-                locale.bool_false
+                locale.bool_false()
             };
             FormattedValue::plain(s.to_string())
         }
@@ -737,7 +740,7 @@ fn format_datetime_section(
     duration_secs: Option<i64>,
     locale: NumberLocale,
 ) -> String {
-    let is_pt = locale.decimal_sep == ',';
+    let loc = locale.locale;
     let chars: Vec<char> = raw.chars().collect();
     let mut out = String::new();
     let mut i = 0usize;
@@ -792,8 +795,8 @@ fn format_datetime_section(
                         match len {
                             1 => out.push_str(&d.day.to_string()),
                             2 => out.push_str(&format!("{:02}", d.day)),
-                            3 => out.push_str(weekday_short(d, is_pt)),
-                            _ => out.push_str(weekday_full(d, is_pt)),
+                            3 => out.push_str(weekday_short_for_locale(d, loc)),
+                            _ => out.push_str(weekday_full_for_locale(d, loc)),
                         }
                     }
                 }
@@ -817,8 +820,8 @@ fn format_datetime_section(
                         match len {
                             1 => out.push_str(&d.month.to_string()),
                             2 => out.push_str(&format!("{:02}", d.month)),
-                            3 => out.push_str(month_short(d.month, is_pt)),
-                            _ => out.push_str(month_full(d.month, is_pt)),
+                            3 => out.push_str(month_short_for_locale(d.month, loc)),
+                            _ => out.push_str(month_full_for_locale(d.month, loc)),
                         }
                     }
                 }
@@ -861,80 +864,36 @@ fn format_datetime_section(
     out
 }
 
+/// Nome abreviado do mês para o idioma especificado.
+#[must_use]
+pub fn month_short_for_locale(month: u8, locale: Locale) -> &'static str {
+    if (1..=12).contains(&month) {
+        locale.strings().format.months_short[(month - 1) as usize].as_str()
+    } else {
+        "?"
+    }
+}
+
 /// Nome abreviado do mês.
 #[must_use]
 pub fn month_short(month: u8, pt_br: bool) -> &'static str {
-    if pt_br {
-        match month {
-            1 => "jan",
-            2 => "fev",
-            3 => "mar",
-            4 => "abr",
-            5 => "mai",
-            6 => "jun",
-            7 => "jul",
-            8 => "ago",
-            9 => "set",
-            10 => "out",
-            11 => "nov",
-            12 => "dez",
-            _ => "?",
-        }
+    month_short_for_locale(month, Locale::from_is_en(!pt_br))
+}
+
+/// Nome completo do mês para o idioma especificado.
+#[must_use]
+pub fn month_full_for_locale(month: u8, locale: Locale) -> &'static str {
+    if (1..=12).contains(&month) {
+        locale.strings().format.months_full[(month - 1) as usize].as_str()
     } else {
-        match month {
-            1 => "Jan",
-            2 => "Feb",
-            3 => "Mar",
-            4 => "Apr",
-            5 => "May",
-            6 => "Jun",
-            7 => "Jul",
-            8 => "Aug",
-            9 => "Sep",
-            10 => "Oct",
-            11 => "Nov",
-            12 => "Dec",
-            _ => "?",
-        }
+        "?"
     }
 }
 
 /// Nome completo do mês.
 #[must_use]
 pub fn month_full(month: u8, pt_br: bool) -> &'static str {
-    if pt_br {
-        match month {
-            1 => "janeiro",
-            2 => "fevereiro",
-            3 => "março",
-            4 => "abril",
-            5 => "maio",
-            6 => "junho",
-            7 => "julho",
-            8 => "agosto",
-            9 => "setembro",
-            10 => "outubro",
-            11 => "novembro",
-            12 => "dezembro",
-            _ => "?",
-        }
-    } else {
-        match month {
-            1 => "January",
-            2 => "February",
-            3 => "March",
-            4 => "April",
-            5 => "May",
-            6 => "June",
-            7 => "July",
-            8 => "August",
-            9 => "September",
-            10 => "October",
-            11 => "November",
-            12 => "December",
-            _ => "?",
-        }
-    }
+    month_full_for_locale(month, Locale::from_is_en(!pt_br))
 }
 
 /// Dia da semana (0 = domingo .. 6 = sábado) via algoritmo de Sakamoto.
@@ -951,39 +910,25 @@ pub fn weekday_index(d: NaiveDate) -> usize {
 }
 
 #[must_use]
-pub fn weekday_short(d: NaiveDate, pt_br: bool) -> &'static str {
+pub fn weekday_short_for_locale(d: NaiveDate, locale: Locale) -> &'static str {
     let idx = weekday_index(d);
-    if pt_br {
-        ["dom", "seg", "ter", "qua", "qui", "sex", "sáb"][idx]
-    } else {
-        ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][idx]
-    }
+    locale.strings().format.weekdays_short[idx].as_str()
+}
+
+#[must_use]
+pub fn weekday_short(d: NaiveDate, pt_br: bool) -> &'static str {
+    weekday_short_for_locale(d, Locale::from_is_en(!pt_br))
+}
+
+#[must_use]
+pub fn weekday_full_for_locale(d: NaiveDate, locale: Locale) -> &'static str {
+    let idx = weekday_index(d);
+    locale.strings().format.weekdays_full[idx].as_str()
 }
 
 #[must_use]
 pub fn weekday_full(d: NaiveDate, pt_br: bool) -> &'static str {
-    let idx = weekday_index(d);
-    if pt_br {
-        [
-            "domingo",
-            "segunda-feira",
-            "terça-feira",
-            "quarta-feira",
-            "quinta-feira",
-            "sexta-feira",
-            "sábado",
-        ][idx]
-    } else {
-        [
-            "Sunday",
-            "Monday",
-            "Tuesday",
-            "Wednesday",
-            "Thursday",
-            "Friday",
-            "Saturday",
-        ][idx]
-    }
+    weekday_full_for_locale(d, Locale::from_is_en(!pt_br))
 }
 
 #[cfg(test)]

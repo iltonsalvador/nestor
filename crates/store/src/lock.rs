@@ -118,19 +118,3 @@ pub fn detect_sync_or_network_path(path: &Path) -> Option<SyncWarningKind> {
     }
     None
 }
-
-/// Emite aviso preventivo (não bloqueante) se o caminho sugerir pasta sincronizada ou rede.
-#[must_use]
-pub fn is_likely_synced_or_network_path(path: &Path) -> Option<String> {
-    match detect_sync_or_network_path(path)? {
-        SyncWarningKind::NetworkShare => Some(
-            "O arquivo parece estar em um compartilhamento de rede. Evite manter documentos SQLite ativos diretamente na rede.".to_string(),
-        ),
-        SyncWarningKind::SyncedFolder(marker) => Some(format!(
-            "O caminho parece estar em uma pasta sincronizada ({marker}). Recomenda-se editar em pasta local e copiar depois."
-        )),
-        SyncWarningKind::RemoteMount => Some(
-            "O arquivo parece estar em sistema de arquivos remoto montado. Prefira trabalhar em disco local.".to_string(),
-        ),
-    }
-}

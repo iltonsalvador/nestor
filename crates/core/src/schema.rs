@@ -59,18 +59,6 @@ pub enum ScalarKind {
     Boolean,
 }
 
-impl ScalarKind {
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Text => "Texto",
-            Self::Number => "Número",
-            Self::Date => "Data",
-            Self::Boolean => "Booleano",
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FieldKind {
     Scalar(ScalarKind),

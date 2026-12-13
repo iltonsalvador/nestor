@@ -27,6 +27,7 @@ use nestor_core::{
     TypeDef, TypeId,
 };
 use nestor_format::{format_value, resolve_format};
+use nestor_i18n::Locale;
 use nestor_view::ViewCache;
 use std::collections::HashMap;
 
@@ -63,7 +64,7 @@ pub fn inspect_csv(
     let rows = parse_csv_rows(text, delim)?;
     if rows.is_empty() {
         return Err(ImportExportError::InvalidCsv(
-            "arquivo CSV vazio".to_string(),
+            Locale::PtBr.strings().excel.err_csv_empty.clone(),
         ));
     }
 
@@ -123,7 +124,18 @@ pub fn import_csv_new_document(
     type_name: impl Into<String>,
     delimiter: Option<char>,
 ) -> Result<(Document, usize), ImportExportError> {
-    import_csv_new_document_with_col_prefix(bytes, max_bytes, title, type_name, "Coluna", delimiter)
+    import_csv_new_document_with_col_prefix(
+        bytes,
+        max_bytes,
+        title,
+        type_name,
+        Locale::PtBr
+            .strings()
+            .schema_defaults
+            .fallback_column_prefix
+            .as_str(),
+        delimiter,
+    )
 }
 
 /// Importa um CSV criando um documento plano com prefixo de coluna configurável para cabeçalhos vazios.
@@ -368,7 +380,7 @@ fn parse_csv_rows(text: &str, delim: char) -> Result<Vec<Vec<String>>, ImportExp
 
     if in_quotes {
         return Err(ImportExportError::InvalidCsv(
-            "aspas não fechadas no arquivo CSV".to_string(),
+            Locale::PtBr.strings().excel.err_csv_unclosed_quote.clone(),
         ));
     }
     if !cur_cell.is_empty() || !cur_row.is_empty() {

@@ -29,6 +29,7 @@ use nestor_core::{
     NumberFormat, RecordId, ScalarKind, TypeId, UniquePolicy, UniqueScope, Value,
 };
 use nestor_formulas::{AllRecordsScope, EvalCache};
+use nestor_i18n::{fmt1, fmt2, fmt3, Locale};
 use nestor_view::{ViewCache, ViewState};
 use rust_xlsxwriter::{
     ExcelDateTime, Format as XlsxFormat, Table, TableColumn, TableStyle, Workbook, Worksheet,
@@ -54,6 +55,7 @@ pub const EXCEL_MAX_CELL_CHARS: usize = 32_767;
 #[derive(Clone, Debug, Default)]
 pub struct ExcelExportOptions {
     pub is_en: bool,
+    pub locale: Option<Locale>,
     pub only_visible_records: bool,
     pub only_visible_columns: bool,
     pub exclude_calculated_fields: bool,
@@ -71,6 +73,14 @@ pub struct ExcelExportOptions {
     pub truncate_to_excel_limits: bool,
     /// Inclui coluna `uid` também nos blocos folha para mesclagem exata de ida e volta (E43, I117).
     pub export_uid_for_all_blocks: bool,
+}
+
+impl ExcelExportOptions {
+    #[must_use]
+    pub fn resolved_locale(&self) -> Locale {
+        self.locale
+            .unwrap_or_else(|| Locale::from_is_en(self.is_en))
+    }
 }
 
 /// Resolução da chave de ligação de um bloco pai para seus filhos (E30–E36).
@@ -172,6 +182,7 @@ fn check_excel_limits(
     ordered: &[(TypeId, Option<FieldId>)],
     opts: &ExcelExportOptions,
 ) -> Vec<String> {
+    let ex = &opts.resolved_locale().strings().excel;
     let mut warns = Vec::new();
     for (tid, _) in ordered {
         let block_selected = opts
@@ -187,15 +198,19 @@ fn check_excel_limits(
         let row_cnt = doc.iter_records().filter(|r| r.type_id == *tid).count();
         let col_cnt = td.scalar_fields().count() + 1;
         if row_cnt >= EXCEL_MAX_ROWS {
-            warns.push(format!(
-                "{}: {row_cnt} rows exceed Excel limit ({EXCEL_MAX_ROWS}).",
-                td.name
+            warns.push(fmt3(
+                &ex.err_export_rows_limit,
+                &td.name,
+                row_cnt,
+                EXCEL_MAX_ROWS,
             ));
         }
         if col_cnt > EXCEL_MAX_COLS {
-            warns.push(format!(
-                "{}: {col_cnt} columns exceed Excel limit ({EXCEL_MAX_COLS}).",
-                td.name
+            warns.push(fmt3(
+                &ex.err_export_cols_limit,
+                &td.name,
+                col_cnt,
+                EXCEL_MAX_COLS,
             ));
         }
     }
@@ -210,8 +225,10 @@ fn check_excel_limits(
         }
     }
     if long_cells > 0 {
-        warns.push(format!(
-            "{long_cells} cell(s) exceed Excel limit of {EXCEL_MAX_CELL_CHARS} characters."
+        warns.push(fmt2(
+            &ex.warn_export_long_cells,
+            long_cells,
+            EXCEL_MAX_CELL_CHARS,
         ));
     }
     warns
@@ -292,12 +309,14 @@ pub fn export_document_to_xlsx(
         let mut used_tables = HashSet::new();
         let mut sheet_names: HashMap<TypeId, String> = HashMap::new();
         let mut table_names: HashMap<TypeId, String> = HashMap::new();
+        let loc_strings = opts.resolved_locale().strings();
+        let ex = &loc_strings.excel;
         for (tid, _) in &doc.schema.preorder_types() {
             let block_name = doc
                 .schema
                 .type_def(*tid)
                 .map(|t| t.name.as_str())
-                .unwrap_or("Bloco");
+                .unwrap_or(loc_strings.address_bar.fallback_block.as_str());
             let sname = sanitize_sheet_name(block_name, &mut used_sheets);
             let tname = to_table_name(block_name, &mut used_tables);
             sheet_names.insert(*tid, sname);
@@ -320,7 +339,7 @@ pub fn export_document_to_xlsx(
         let mut stats = ExportSanitizeStats::default();
         let mut exported_blocks = Vec::new();
         let mut export_log = Vec::new();
-        let fallback_col_prefix = if opts.is_en { "Column" } else { "Coluna" };
+        let fallback_col_prefix = loc_strings.schema_defaults.fallback_column_prefix.as_str();
 
         export_log.push(format!(
             "Start export: blocks={}, only_visible_records={}, only_visible_cols={}, exclude_calc={}, low_memory={}",
@@ -383,7 +402,7 @@ pub fn export_document_to_xlsx(
                     let parent_sheet = sheet_names
                         .get(&parent_tid)
                         .cloned()
-                        .unwrap_or_else(|| "Pai".to_string());
+                        .unwrap_or_else(|| ex.fallback_parent_col.clone());
                     let dec = parent_decisions.get(&parent_tid).expect("parent_decision");
                     (parent_tid, parent_sheet, dec.clone())
                 })
@@ -391,9 +410,11 @@ pub fn export_document_to_xlsx(
 
             if let Some(dec) = parent_decisions.get(tid) {
                 if dec.empty_key_count > 0 {
-                    warnings.push(format!(
-                        "{}: {} empty parent key(s) in '{}'",
-                        dec.parent_block_name, dec.empty_key_count, dec.key_col_name
+                    warnings.push(fmt3(
+                        &ex.warn_export_empty_parent_keys,
+                        &dec.parent_block_name,
+                        dec.empty_key_count,
+                        &dec.key_col_name,
                     ));
                 }
             }
@@ -442,17 +463,15 @@ pub fn export_document_to_xlsx(
             if opts.truncate_to_excel_limits && rows_rids.len() >= EXCEL_MAX_ROWS {
                 let before = rows_rids.len();
                 rows_rids.truncate(EXCEL_MAX_ROWS - 1);
-                warnings.push(format!(
-                    "{}: truncated from {before} to {} rows (Excel limit).",
-                    td.name,
-                    EXCEL_MAX_ROWS - 1
+                warnings.push(fmt3(
+                    &ex.warn_export_rows_truncated,
+                    &td.name,
+                    before,
+                    EXCEL_MAX_ROWS - 1,
                 ));
             }
             if opts.truncate_to_excel_limits && headers.len() > EXCEL_MAX_COLS {
-                warnings.push(format!(
-                    "{}: >{EXCEL_MAX_COLS} columns exceeds Excel limit.",
-                    td.name
-                ));
+                warnings.push(fmt2(&ex.err_export_cols_exceeded, &td.name, EXCEL_MAX_COLS));
             }
 
             // E44: usa gravação em fluxo (`constant_memory`) em blocos grandes ou quando solicitado.
@@ -624,28 +643,25 @@ pub fn export_document_to_xlsx(
         }
 
         if stats.sanitized_control_chars > 0 {
-            warnings.push(format!(
-                "{} invalid XML control character(s) were stripped (E49).",
-                stats.sanitized_control_chars
+            warnings.push(fmt1(
+                &ex.warn_export_xml_stripped,
+                stats.sanitized_control_chars,
             ));
         }
         if stats.dates_before_1900_as_text > 0 {
-            warnings.push(format!(
-                "{} date(s) before 1900 were written as text (E50).",
-                stats.dates_before_1900_as_text
+            warnings.push(fmt1(
+                &ex.warn_export_pre1900_dates,
+                stats.dates_before_1900_as_text,
             ));
         }
         if stats.long_numbers_as_text > 0 {
-            warnings.push(format!(
-                "{} number(s) with >15 significant digits were written as text to preserve precision (E51).",
-                stats.long_numbers_as_text
+            warnings.push(fmt1(
+                &ex.warn_export_long_numbers,
+                stats.long_numbers_as_text,
             ));
         }
         if stats.truncated_cells > 0 {
-            warnings.push(format!(
-                "{} cell(s) exceeded 32,767 characters and were truncated (E45).",
-                stats.truncated_cells
-            ));
+            warnings.push(fmt1(&ex.warn_export_cells_truncated, stats.truncated_cells));
         }
         export_log.push(format!(
             "Done export: {} sheets, {} rows exported, {} warnings",
@@ -886,7 +902,13 @@ fn resolve_parent_key(
         .schema
         .type_def(parent_tid)
         .map(|t| t.name.clone())
-        .unwrap_or_else(|| "Pai".to_string());
+        .unwrap_or_else(|| {
+            opts.resolved_locale()
+                .strings()
+                .excel
+                .fallback_parent_col
+                .clone()
+        });
     let mut candidates: Vec<(FieldId, String)> = Vec::new();
     if let Some(td) = doc.schema.type_def(parent_tid) {
         for f in td.scalar_fields() {
@@ -1045,7 +1067,11 @@ pub fn sanitize_sheet_name(raw: &str, used_lower: &mut HashSet<String>) -> Strin
         .filter(|&c| !matches!(c, '\\' | '/' | '?' | '*' | '[' | ']' | ':'))
         .collect();
     let trimmed = cleaned.trim().trim_matches('\'').trim();
-    let base = if trimmed.is_empty() { "Bloco" } else { trimmed };
+    let base = if trimmed.is_empty() {
+        Locale::PtBr.strings().address_bar.fallback_block.as_str()
+    } else {
+        trimmed
+    };
 
     let mut suffix_num = 1usize;
     loop {

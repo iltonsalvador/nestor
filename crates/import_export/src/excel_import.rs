@@ -30,6 +30,7 @@ use nestor_core::{
     FieldId, Format, NaiveDate, NumberFormat, Operation, RecordId, RecordSubtree, ScalarKind,
     Schema, SchemaOp, TypeDef, TypeId, Value,
 };
+use nestor_i18n::{fmt1, fmt2, fmt3, Locale};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -307,7 +308,9 @@ pub fn import_excel_new_document(
         .worksheet_range(sheet_name)
         .map_err(|e| ImportExportError::Excel(e.to_string()))?;
 
-    let fallback_prefix = if is_en { "Column" } else { "Coluna" };
+    let loc = Locale::from_is_en(is_en);
+    let loc_s = loc.strings();
+    let fallback_prefix = loc_s.schema_defaults.fallback_column_prefix.as_str();
     let title = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -400,20 +403,13 @@ pub fn import_excel_new_document(
 
     progress(total_scan, total_scan);
 
+    let ex = &loc_s.excel;
     let mut warnings = Vec::new();
     if error_cells > 0 {
-        warnings.push(if is_en {
-            format!("{error_cells} Excel error cell(s) were imported as empty.")
-        } else {
-            format!("{error_cells} célula(s) com erro no Excel foram importadas como vazias.")
-        });
+        warnings.push(fmt1(&ex.warn_excel_error_cells, error_cells));
     }
     if invalid_cells > 0 {
-        warnings.push(if is_en {
-            format!("{invalid_cells} cell(s) failed type conversion and were preserved as invalid.")
-        } else {
-            format!("{invalid_cells} célula(s) não converteram para o tipo escolhido e foram preservadas como inválidas.")
-        });
+        warnings.push(fmt1(&ex.warn_invalid_conversion_cells, invalid_cells));
     }
 
     Ok(ExcelImportReport {
@@ -665,7 +661,15 @@ pub(crate) fn convert_calamine_cell(
         (Data::Int(i), ScalarKind::Text) => Value::Text(i.to_string()),
         (Data::Float(f), ScalarKind::Text) => Value::Text(format_clean_float(*f)),
         (Data::Bool(b), ScalarKind::Text) => {
-            Value::Text(if *b { "Sim" } else { "Não" }.to_string())
+            let fmt_s = &Locale::PtBr.strings().format;
+            Value::Text(
+                if *b {
+                    &fmt_s.yes_label
+                } else {
+                    &fmt_s.no_label
+                }
+                .clone(),
+            )
         }
         (Data::Bool(b), ScalarKind::Boolean) => Value::Boolean(*b),
         (Data::Int(i), ScalarKind::Boolean) => match *i {
@@ -1148,12 +1152,10 @@ pub fn build_append_import_plan(
         .schema
         .parent_of_type(spec.target_type)
         .map(|(_, fid)| fid);
+    let loc_s = Locale::from_is_en(spec.is_en).strings();
+    let ex = &loc_s.excel;
     if collection_field.is_some() && spec.parent_id.is_none() {
-        return Err(ImportExportError::Excel(if spec.is_en {
-            "Select a parent record before importing into a child block.".to_string()
-        } else {
-            "Selecione um registro pai na grade antes de importar para um bloco filho.".to_string()
-        }));
+        return Err(ImportExportError::Excel(ex.err_select_parent_first.clone()));
     }
 
     let mut wb = open_workbook_auto(path).map_err(map_calamine_err)?;
@@ -1164,17 +1166,7 @@ pub fn build_append_import_plan(
     let mut ops: Vec<Operation> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     if spec.columns.len() > 100 {
-        warnings.push(if spec.is_en {
-            format!(
-                "The spreadsheet has {} columns; horizontal scrolling will be required.",
-                spec.columns.len()
-            )
-        } else {
-            format!(
-                "A planilha possui {} colunas; será necessário rolar horizontalmente na grade.",
-                spec.columns.len()
-            )
-        });
+        warnings.push(fmt1(&ex.warn_many_columns_scroll, spec.columns.len()));
     }
 
     let mut existing_names_lower: HashSet<String> = td
@@ -1237,11 +1229,11 @@ pub fn build_append_import_plan(
             }
             AppendColumnAction::CreateNewColumn => {
                 let raw_name = if col.target_name.trim().is_empty() {
-                    if spec.is_en {
-                        format!("Column {}", col.source_index + 1)
-                    } else {
-                        format!("Coluna {}", col.source_index + 1)
-                    }
+                    format!(
+                        "{} {}",
+                        loc_s.schema_defaults.fallback_column_prefix,
+                        col.source_index + 1
+                    )
                 } else {
                     col.target_name.trim().to_string()
                 };
@@ -1413,18 +1405,10 @@ pub fn build_append_import_plan(
     progress(total_scan, total_scan);
 
     if error_cell_count > 0 {
-        warnings.push(if spec.is_en {
-            format!("{error_cell_count} Excel error cell(s) were imported as empty.")
-        } else {
-            format!("{error_cell_count} célula(s) com erro no Excel foram importadas como vazias.")
-        });
+        warnings.push(fmt1(&ex.warn_excel_error_cells, error_cell_count));
     }
     if invalid_cell_count > 0 {
-        warnings.push(if spec.is_en {
-            format!("{invalid_cell_count} cell(s) failed conversion and were preserved as invalid.")
-        } else {
-            format!("{invalid_cell_count} célula(s) não converteram e foram preservadas como inválidas.")
-        });
+        warnings.push(fmt1(&ex.warn_invalid_conversion_cells, invalid_cell_count));
     }
 
     Ok(AppendImportOutcome {
@@ -2051,8 +2035,15 @@ pub fn suggest_multi_source_relations(path: &Path, specs: &mut [MultiSourceSpec]
         let mut total_rows = 0usize;
         if let Some(grid) = grid_opt {
             if grid.range.height() > 0 {
-                let (data_start, _, _) =
-                    grid.data_start_and_headers(sp.has_header, sp.header_row_1based, "Coluna");
+                let (data_start, _, _) = grid.data_start_and_headers(
+                    sp.has_header,
+                    sp.header_row_1based,
+                    Locale::PtBr
+                        .strings()
+                        .schema_defaults
+                        .fallback_column_prefix
+                        .as_str(),
+                );
                 let rel_c0 = grid.c0.saturating_sub(grid.sc);
                 let rel_c1 = grid.c1.saturating_sub(grid.sc);
                 let max_r = grid
@@ -2153,8 +2144,13 @@ pub fn validate_multi_source_link(
 
     let mut parent_keys = HashSet::new();
     if pgrid.range.height() > 0 {
+        let col_fb = Locale::PtBr
+            .strings()
+            .schema_defaults
+            .fallback_column_prefix
+            .as_str();
         let (p_start, _, _) =
-            pgrid.data_start_and_headers(parent.has_header, parent.header_row_1based, "Coluna");
+            pgrid.data_start_and_headers(parent.has_header, parent.header_row_1based, col_fb);
         let p_c0 = pgrid.c0.saturating_sub(pgrid.sc);
         let p_c1 = pgrid.c1.saturating_sub(pgrid.sc);
         let p_max_r = pgrid
@@ -2179,8 +2175,13 @@ pub fn validate_multi_source_link(
         ..Default::default()
     };
     if cgrid.range.height() > 0 {
+        let col_fb = Locale::PtBr
+            .strings()
+            .schema_defaults
+            .fallback_column_prefix
+            .as_str();
         let (c_start, _, _) =
-            cgrid.data_start_and_headers(child.has_header, child.header_row_1based, "Coluna");
+            cgrid.data_start_and_headers(child.has_header, child.header_row_1based, col_fb);
         let c_c0 = cgrid.c0.saturating_sub(cgrid.sc);
         let c_c1 = cgrid.c1.saturating_sub(cgrid.sc);
         let c_max_r = cgrid
@@ -2211,7 +2212,10 @@ pub fn validate_multi_source_link(
 }
 
 /// Ordena origens topologicamente dos pais para os filhos (I42, I43).
-fn topological_source_order(specs: &[MultiSourceSpec]) -> Result<Vec<usize>, ImportExportError> {
+fn topological_source_order(
+    specs: &[MultiSourceSpec],
+    locale: Locale,
+) -> Result<Vec<usize>, ImportExportError> {
     let n = specs.len();
     let mut visited = vec![0u8; n]; // 0=unvisited, 1=visiting, 2=done
     let mut order = Vec::with_capacity(n);
@@ -2221,12 +2225,13 @@ fn topological_source_order(specs: &[MultiSourceSpec]) -> Result<Vec<usize>, Imp
         specs: &[MultiSourceSpec],
         visited: &mut [u8],
         order: &mut Vec<usize>,
+        locale: Locale,
     ) -> Result<(), ImportExportError> {
         match visited[idx] {
             2 => return Ok(()),
             1 => {
                 return Err(ImportExportError::Excel(
-                    "Ciclo detectado na hierarquia de tabelas importadas.".to_string(),
+                    locale.strings().excel.err_hierarchy_cycle.clone(),
                 ));
             }
             _ => {}
@@ -2234,7 +2239,7 @@ fn topological_source_order(specs: &[MultiSourceSpec]) -> Result<Vec<usize>, Imp
         visited[idx] = 1;
         if let MultiSourceRole::ChildOfImported { parent_source_idx } = specs[idx].role {
             if parent_source_idx < specs.len() {
-                visit(parent_source_idx, specs, visited, order)?;
+                visit(parent_source_idx, specs, visited, order, locale)?;
             }
         }
         visited[idx] = 2;
@@ -2243,7 +2248,7 @@ fn topological_source_order(specs: &[MultiSourceSpec]) -> Result<Vec<usize>, Imp
     }
 
     for i in 0..n {
-        visit(i, specs, &mut visited, &mut order)?;
+        visit(i, specs, &mut visited, &mut order, locale)?;
     }
     Ok(order)
 }
@@ -2259,6 +2264,9 @@ pub fn import_excel_multi_new_document(
     progress: &dyn Fn(usize, usize),
     cancel: &AtomicBool,
 ) -> Result<ExcelImportReport, ImportExportError> {
+    let loc = Locale::from_is_en(is_en);
+    let loc_s = loc.strings();
+    let ex = &loc_s.excel;
     reject_legacy_xls_if_needed(path)?;
     if cancel.load(Ordering::Relaxed) {
         return Err(ImportExportError::Cancelled);
@@ -2270,15 +2278,10 @@ pub fn import_excel_multi_new_document(
         .filter_map(|(i, s)| matches!(s.role, MultiSourceRole::Root).then_some(i))
         .collect();
     if root_indices.len() != 1 {
-        return Err(ImportExportError::Excel(if is_en {
-            "Exactly one source must be marked as the root block (single root block rule).".into()
-        } else {
-            "Exatamente uma origem deve ser definida como bloco raiz (regra de bloco raiz único)."
-                .into()
-        }));
+        return Err(ImportExportError::Excel(ex.err_single_root_rule.clone()));
     }
 
-    let order = topological_source_order(specs)?;
+    let order = topological_source_order(specs, loc)?;
     let root_idx = root_indices[0];
     let root_block_name = if specs[root_idx].block_name.trim().is_empty() {
         specs[root_idx].source.display_name.clone()
@@ -2346,7 +2349,11 @@ pub fn import_excel_multi_new_document(
             } else {
                 c.target_name.trim()
             };
-            let base = if base.is_empty() { "Coluna" } else { base };
+            let base = if base.is_empty() {
+                loc_s.schema_defaults.fallback_column_prefix.as_str()
+            } else {
+                base
+            };
             let mut fname = base.to_string();
             let mut suffix = 2usize;
             while !used_names.insert(fname.to_lowercase()) {
@@ -2417,8 +2424,11 @@ pub fn import_excel_multi_new_document(
         if grid.range.height() == 0 {
             continue;
         }
-        let (data_start, _, _) =
-            grid.data_start_and_headers(sp.has_header, sp.header_row_1based, "Coluna");
+        let (data_start, _, _) = grid.data_start_and_headers(
+            sp.has_header,
+            sp.header_row_1based,
+            loc_s.schema_defaults.fallback_column_prefix.as_str(),
+        );
         let rel_c0 = grid.c0.saturating_sub(grid.sc);
         let rel_c1 = grid.c1.saturating_sub(grid.sc);
         let max_rel_r = grid
@@ -2461,21 +2471,12 @@ pub fn import_excel_multi_new_document(
                     } else {
                         match sp.orphan_policy {
                             OrphanPolicy::Error => {
-                                return Err(ImportExportError::Excel(if is_en {
-                                    format!(
-                                        "Orphan row {} in '{}' (missing parent key '{}').",
-                                        rr + 1,
-                                        sp.block_name,
-                                        raw_link_val
-                                    )
-                                } else {
-                                    format!(
-                                        "Linha órfã {} em '{}' (pai '{}' não encontrado).",
-                                        rr + 1,
-                                        sp.block_name,
-                                        raw_link_val
-                                    )
-                                }));
+                                return Err(ImportExportError::Excel(fmt3(
+                                    &ex.err_orphan_row_key,
+                                    rr + 1,
+                                    &sp.block_name,
+                                    &raw_link_val,
+                                )));
                             }
                             OrphanPolicy::Ignore => {
                                 ignored_orphans += 1;
@@ -2582,30 +2583,18 @@ pub fn import_excel_multi_new_document(
         }
 
         if ignored_orphans > 0 {
-            warnings.push(if is_en {
-                format!(
-                    "'{}': {ignored_orphans} orphan row(s) ignored.",
-                    sp.block_name
-                )
-            } else {
-                format!(
-                    "'{}': {ignored_orphans} linha(s) órfã(s) ignorada(s).",
-                    sp.block_name
-                )
-            });
+            warnings.push(fmt2(
+                &ex.warn_orphans_ignored,
+                &sp.block_name,
+                ignored_orphans,
+            ));
         }
         if created_empty_parents > 0 {
-            warnings.push(if is_en {
-                format!(
-                    "'{}': {created_empty_parents} empty parent record(s) created for orphan rows.",
-                    sp.block_name
-                )
-            } else {
-                format!(
-                    "'{}': {created_empty_parents} registro(s) pai vazio(s) criado(s) para linhas órfãs.",
-                    sp.block_name
-                )
-            });
+            warnings.push(fmt2(
+                &ex.warn_empty_parents_created,
+                &sp.block_name,
+                created_empty_parents,
+            ));
         }
     }
 
@@ -2630,12 +2619,15 @@ pub fn build_multi_append_import_plan(
     progress: &dyn Fn(usize, usize),
     cancel: &AtomicBool,
 ) -> Result<MultiAppendOutcome, ImportExportError> {
+    let loc = Locale::from_is_en(is_en);
+    let loc_s = loc.strings();
+    let ex = &loc_s.excel;
     reject_legacy_xls_if_needed(path)?;
     if cancel.load(Ordering::Relaxed) {
         return Err(ImportExportError::Cancelled);
     }
 
-    let order = topological_source_order(specs)?;
+    let order = topological_source_order(specs, loc)?;
     let mut ops = Vec::new();
     let mut override_ops = Vec::new();
     let mut inserted_ids = Vec::new();
@@ -2673,8 +2665,11 @@ pub fn build_multi_append_import_plan(
         if grid.range.height() == 0 {
             continue;
         }
-        let (data_start, _, _) =
-            grid.data_start_and_headers(sp.has_header, sp.header_row_1based, "Coluna");
+        let (data_start, _, _) = grid.data_start_and_headers(
+            sp.has_header,
+            sp.header_row_1based,
+            loc_s.schema_defaults.fallback_column_prefix.as_str(),
+        );
         let rel_c0 = grid.c0.saturating_sub(grid.sc);
         let rel_c1 = grid.c1.saturating_sub(grid.sc);
         let max_rel_r = grid
@@ -2709,7 +2704,7 @@ pub fn build_multi_append_import_plan(
                 }
                 AppendColumnAction::CreateNewColumn => {
                     let base = if ac.target_name.trim().is_empty() {
-                        "Coluna".to_string()
+                        loc_s.schema_defaults.fallback_column_prefix.clone()
                     } else {
                         ac.target_name.trim().to_string()
                     };
@@ -2780,11 +2775,7 @@ pub fn build_multi_append_import_plan(
                     if let Some(pid) = selected_root_parent {
                         Some(pid)
                     } else {
-                        warnings.push(if is_en {
-                            format!("'{}': missing selected parent.", sp.block_name)
-                        } else {
-                            format!("'{}': pai selecionado ausente.", sp.block_name)
-                        });
+                        warnings.push(fmt1(&ex.err_missing_selected_parent, &sp.block_name));
                         break;
                     }
                 }
@@ -2802,11 +2793,11 @@ pub fn build_multi_append_import_plan(
                     } else {
                         match sp.orphan_policy {
                             OrphanPolicy::Error => {
-                                return Err(ImportExportError::Excel(if is_en {
-                                    format!("Orphan row {} in '{}'.", rr + 1, sp.block_name)
-                                } else {
-                                    format!("Linha órfã {} em '{}'.", rr + 1, sp.block_name)
-                                }));
+                                return Err(ImportExportError::Excel(fmt2(
+                                    &ex.err_orphan_row,
+                                    rr + 1,
+                                    &sp.block_name,
+                                )));
                             }
                             OrphanPolicy::Ignore | OrphanPolicy::CreateEmptyParent => continue,
                         }

@@ -90,6 +90,15 @@ impl Locale {
     }
 
     #[must_use]
+    pub const fn from_is_en(is_en: bool) -> Self {
+        if is_en {
+            Self::En
+        } else {
+            Self::PtBr
+        }
+    }
+
+    #[must_use]
     pub const fn next(self) -> Self {
         match self {
             Self::PtBr => Self::En,
@@ -237,6 +246,8 @@ pub struct Translations {
     pub schema_defaults: SchemaDefaultStrings,
     pub formulas: FormulaStrings,
     pub excel: ExcelStrings,
+    pub format: FormatStrings,
+    pub cli: CliStrings,
 }
 
 impl Translations {
@@ -376,7 +387,6 @@ pub struct RibbonStrings {
     pub hint_ctx_prefix: String,
     pub hint_ctx_bold1: String,
     pub hint_ctx_mid: String,
-    pub imp_open_demo: String,
     pub imp_excel: String,
     pub imp_json: String,
     pub imp_csv: String,
@@ -385,6 +395,10 @@ pub struct RibbonStrings {
     pub exp_json_visible: String,
     pub exp_csv_block: String,
     pub save_as: String,
+    pub currency_brl: String,
+    pub currency_usd: String,
+    pub currency_eur: String,
+    pub currency_gbp: String,
     pub color_no_fill: String,
     pub color_auto: String,
     pub color_theme: String,
@@ -745,6 +759,12 @@ pub struct DialogStrings {
     pub custom_fmt_save_name_label: String,
     pub custom_fmt_save_btn: String,
     pub custom_fmt_apply_btn: String,
+    pub align_short_left: String,
+    pub align_short_center: String,
+    pub align_short_right: String,
+    pub about_third_party_fallback: String,
+    pub about_see_repo: String,
+    pub about_see_cargo_toml: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -772,10 +792,10 @@ pub struct StatusBarStrings {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MessageStrings {
-    pub demo_loaded: String,
-    pub demo_loaded_short: String,
     pub empty_doc_ready: String,
     pub new_doc_created: String,
+    pub cols_short_count: String,
+    pub gallery_title: String,
     pub undone: String,
     pub redone: String,
     pub opened_path: String,
@@ -1188,6 +1208,134 @@ pub struct ExcelStrings {
     pub link_orphan_hint: String,
     pub link_select_cols_hint: String,
     pub loading_sources: String,
+    pub default_sheet_stem: String,
+    pub reimport_profile_name: String,
+    pub root_badge: String,
+    pub truncate_excel_limits: String,
+    pub key_uid_uuid: String,
+    pub key_seq_id: String,
+    pub export_log_heading: String,
+    pub default_profile_name: String,
+    pub profile_reconcile_summary: String,
+    pub keys_count_badge: String,
+    pub cols_count_badge: String,
+    pub blocks_count_badge: String,
+    pub merge_badge_new: String,
+    pub merge_badge_updated: String,
+    pub merge_badge_deleted: String,
+    pub merge_badge_errors: String,
+    pub merge_delete_blocked_warn: String,
+    pub validation_errors_count: String,
+    pub default_errors_csv_name: String,
+    pub default_diffs_csv_name: String,
+    pub default_profile_json_name: String,
+    pub profile_name_for_file: String,
+    pub profile_name_default: String,
+    pub no_source_selected: String,
+    pub dirty_merged_summary: String,
+    pub dirty_totals_summary: String,
+    pub dirty_hidden_summary: String,
+    pub default_sheet_name: String,
+    pub invalid_source: String,
+    pub history_filter_hint: String,
+    pub history_col_file: String,
+    pub history_col_mode: String,
+    pub history_col_blocks: String,
+    pub history_col_new: String,
+    pub history_col_updated: String,
+    pub history_col_deleted: String,
+    pub history_col_backup: String,
+    pub warn_excel_error_cells: String,
+    pub warn_invalid_conversion_cells: String,
+    pub err_select_parent_first: String,
+    pub warn_many_columns_scroll: String,
+    pub err_hierarchy_cycle: String,
+    pub err_single_root_rule: String,
+    pub err_orphan_row_key: String,
+    pub err_orphan_row: String,
+    pub warn_orphans_ignored: String,
+    pub warn_empty_parents_created: String,
+    pub err_missing_selected_parent: String,
+    pub err_export_rows_limit: String,
+    pub err_export_cols_limit: String,
+    pub warn_export_long_cells: String,
+    pub warn_export_empty_parent_keys: String,
+    pub warn_export_rows_truncated: String,
+    pub err_export_cols_exceeded: String,
+    pub warn_export_xml_stripped: String,
+    pub warn_export_pre1900_dates: String,
+    pub warn_export_long_numbers: String,
+    pub warn_export_cells_truncated: String,
+    pub fallback_parent_col: String,
+    pub csv_diff_header: String,
+    pub csv_diff_new: String,
+    pub csv_diff_updated: String,
+    pub csv_diff_deleted: String,
+    pub csv_diff_ignored: String,
+    pub csv_diff_error: String,
+    pub csv_val_header: String,
+    pub csv_val_error: String,
+    pub csv_val_warning: String,
+    pub err_merge_needs_key: String,
+    pub err_merge_key_formula: String,
+    pub err_merge_parent_missing: String,
+    pub err_merge_type_mismatch: String,
+    pub err_merge_dup_key_sheet: String,
+    pub err_merge_multi_match_doc: String,
+    pub label_key_col: String,
+    pub err_unique_enforce: String,
+    pub warn_unique_dup: String,
+    pub err_csv_empty: String,
+    pub err_csv_no_cols: String,
+    pub err_csv_unclosed_quote: String,
+    pub err_json_root_empty: String,
+    pub err_json_root_array_objects: String,
+    pub err_json_root_must_be_obj: String,
+    pub warn_json_scalar_array: String,
+    pub warn_json_type_conflict: String,
+    pub warn_json_struct_conflict: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FormatStrings {
+    pub yes_label: String,
+    pub no_label: String,
+    pub true_label: String,
+    pub false_label: String,
+    pub months_short: [String; 12],
+    pub months_full: [String; 12],
+    pub weekdays_short: [String; 7],
+    pub weekdays_full: [String; 7],
+    pub long_date_pattern: String,
+    pub err_empty_code: String,
+    pub err_unclosed_quote: String,
+    pub err_unclosed_bracket: String,
+    pub err_too_many_sections: String,
+    pub err_invalid_bracket_token: String,
+    pub err_missing_placeholder: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CliStrings {
+    pub usage: String,
+    pub error_prefix: String,
+    pub missing_import_profile: String,
+    pub missing_source: String,
+    pub profile_requires_source: String,
+    pub source_requires_profile: String,
+    pub profile_requires_doc: String,
+    pub profile_not_found: String,
+    pub profile_no_source: String,
+    pub no_readable_sheet: String,
+    pub target_block_missing: String,
+    pub preview_failed: String,
+    pub merge_no_key: String,
+    pub op_cli_merge: String,
+    pub op_cli_append: String,
+    pub merged_summary: String,
+    pub appended_summary: String,
 }
 
 #[cfg(test)]

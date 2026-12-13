@@ -36,30 +36,59 @@ use nestor_core::{
     parse_duration_seconds, parse_raw_for_kind, parse_time_seconds, Decimal, NaiveDate, ScalarKind,
     Value,
 };
+use nestor_i18n::{fmt3, Locale};
 
 /// Convenções locais de formatação numérica e booleana.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct NumberLocale {
     pub decimal_sep: char,
     pub thousands_sep: char,
-    pub bool_true: &'static str,
-    pub bool_false: &'static str,
+    pub locale: Locale,
 }
 
 impl NumberLocale {
     pub const PT_BR: Self = Self {
         decimal_sep: ',',
         thousands_sep: '.',
-        bool_true: "Sim",
-        bool_false: "Não",
+        locale: Locale::PtBr,
     };
 
     pub const EN: Self = Self {
         decimal_sep: '.',
         thousands_sep: ',',
-        bool_true: "Yes",
-        bool_false: "No",
+        locale: Locale::En,
     };
+
+    #[must_use]
+    pub const fn from_locale(locale: Locale) -> Self {
+        match locale {
+            Locale::PtBr | Locale::Es => Self {
+                decimal_sep: ',',
+                thousands_sep: '.',
+                locale,
+            },
+            Locale::Fr => Self {
+                decimal_sep: ',',
+                thousands_sep: ' ',
+                locale,
+            },
+            Locale::En | Locale::ZhCn => Self {
+                decimal_sep: '.',
+                thousands_sep: ',',
+                locale,
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn bool_true(self) -> &'static str {
+        self.locale.strings().format.yes_label.as_str()
+    }
+
+    #[must_use]
+    pub fn bool_false(self) -> &'static str {
+        self.locale.strings().format.no_label.as_str()
+    }
 
     /// Detecta separadores a partir das variáveis de ambiente do sistema (`LC_NUMERIC`, `LC_ALL`, `LANG`).
     #[must_use]
@@ -67,17 +96,9 @@ impl NumberLocale {
         let raw = std::env::var("LC_NUMERIC")
             .or_else(|_| std::env::var("LC_ALL"))
             .or_else(|_| std::env::var("LANG"))
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if raw.starts_with("pt")
-            || raw.starts_with("es")
-            || raw.starts_with("fr")
-            || raw.starts_with("de")
-            || raw.starts_with("it")
-        {
-            Self::PT_BR
-        } else if raw.starts_with("en") {
-            Self::EN
+            .unwrap_or_default();
+        if let Some(loc) = Locale::from_tag(&raw) {
+            Self::from_locale(loc)
         } else {
             Self::PT_BR
         }
@@ -291,22 +312,24 @@ pub fn format_value_styled(
 }
 
 fn format_boolean(b: bool, bf: Option<BoolFormat>, locale: NumberLocale) -> FormattedValue {
-    let is_pt = locale.decimal_sep == ',';
+    let f = &locale.locale.strings().format;
     match bf.unwrap_or(BoolFormat::YesNo) {
         BoolFormat::YesNo => FormattedValue::plain(if b {
-            locale.bool_true.to_string()
+            locale.bool_true().to_string()
         } else {
-            locale.bool_false.to_string()
+            locale.bool_false().to_string()
         }),
-        BoolFormat::TrueFalse => FormattedValue::plain(if is_pt {
-            if b { "Verdadeiro" } else { "Falso" }.to_string()
-        } else if b {
-            "True".to_string()
+        BoolFormat::TrueFalse => FormattedValue::plain(if b {
+            f.true_label.clone()
         } else {
-            "False".to_string()
+            f.false_label.clone()
         }),
         BoolFormat::Checkbox => FormattedValue {
-            text: if b { "Sim" } else { "Não" }.to_string(),
+            text: if b {
+                locale.bool_true().to_string()
+            } else {
+                locale.bool_false().to_string()
+            },
             is_checkbox: Some(b),
             ..FormattedValue::default()
         },
@@ -382,7 +405,7 @@ pub fn format_date(date: NaiveDate, fmt: &DateFormat) -> String {
 
 #[must_use]
 pub fn format_date_with_locale(date: NaiveDate, fmt: &DateFormat, locale: NumberLocale) -> String {
-    let pt = locale.decimal_sep == ',';
+    let loc = locale.locale;
     match fmt {
         DateFormat::PtBr => date.format_pt_br(),
         DateFormat::PtBrShortYear => {
@@ -396,36 +419,29 @@ pub fn format_date_with_locale(date: NaiveDate, fmt: &DateFormat, locale: Number
         DateFormat::DayMonthNameYear => format!(
             "{:02}/{}/{:04}",
             date.day,
-            month_short(date.month, pt),
+            custom::month_short_for_locale(date.month, loc),
             date.year
         ),
-        DateFormat::LongPtBr => {
-            if pt {
-                format!(
-                    "{:02} de {} de {:04}",
-                    date.day,
-                    month_full(date.month, true),
-                    date.year
-                )
-            } else {
-                format!(
-                    "{} {:02}, {:04}",
-                    month_full(date.month, false),
-                    date.day,
-                    date.year
-                )
-            }
-        }
+        DateFormat::LongPtBr => fmt3(
+            &loc.strings().format.long_date_pattern,
+            format!("{:02}", date.day),
+            custom::month_full_for_locale(date.month, loc),
+            format!("{:04}", date.year),
+        ),
         DateFormat::WeekdayDayMonth => {
             format!(
                 "{}, {:02}/{:02}",
-                weekday_short(date, pt),
+                custom::weekday_short_for_locale(date, loc),
                 date.day,
                 date.month
             )
         }
         DateFormat::MonthShortYear => {
-            format!("{}/{:04}", month_short(date.month, pt), date.year)
+            format!(
+                "{}/{:04}",
+                custom::month_short_for_locale(date.month, loc),
+                date.year
+            )
         }
         DateFormat::YearOnly => format!("{:04}", date.year),
         DateFormat::Iso => date.format_iso(),

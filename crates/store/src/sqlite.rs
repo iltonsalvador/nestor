@@ -1116,7 +1116,7 @@ fn decode_value(kind: &str, text: &str, inv_target: Option<&str>) -> Result<Valu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{is_likely_synced_or_network_path, DocumentLock};
+    use crate::{detect_sync_or_network_path, DocumentLock};
     use nestor_core::synthetic::build_demo_document;
     use nestor_core::{CellAddress, ScalarKind};
     use nestor_view::{AggKind, SortDirection};
@@ -1224,15 +1224,9 @@ mod tests {
 
     #[test]
     fn detects_synced_folders_and_network_paths() {
-        assert!(
-            is_likely_synced_or_network_path(Path::new("/home/user/OneDrive/doc.eda")).is_some()
-        );
-        assert!(
-            is_likely_synced_or_network_path(Path::new("\\\\server\\share\\doc.eda")).is_some()
-        );
-        assert!(
-            is_likely_synced_or_network_path(Path::new("/home/user/Documentos/doc.eda")).is_none()
-        );
+        assert!(detect_sync_or_network_path(Path::new("/home/user/OneDrive/doc.eda")).is_some());
+        assert!(detect_sync_or_network_path(Path::new("\\\\server\\share\\doc.eda")).is_some());
+        assert!(detect_sync_or_network_path(Path::new("/home/user/Documentos/doc.eda")).is_none());
     }
 
     #[test]

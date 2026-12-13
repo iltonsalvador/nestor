@@ -395,6 +395,7 @@ mod tests {
                 title: "teste".into(),
                 root_type_name: "Pedidos".into(),
                 skip_scalar_arrays: true,
+                locale: None,
             },
         )
         .unwrap();

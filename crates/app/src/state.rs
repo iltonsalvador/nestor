@@ -28,7 +28,6 @@ use crate::formula_ui::{
 };
 use crate::prefs::{AppSessionState, UserPrefs, MAX_UI_ZOOM, MIN_UI_ZOOM};
 use crate::theme::{Palette, ThemeMode};
-use nestor_core::synthetic::{build_demo_document, build_demo_document_en};
 use nestor_core::{
     Alignment, BoolFormat, CellAddress, CellOverride, ColorRgba, ColumnGroup, ColumnGroupId,
     CustomFormatDef, CustomFormatId, DataOp, DateFormat, Document, FieldDef, FieldId, FieldKind,
@@ -49,7 +48,7 @@ use nestor_i18n::{fmt1, fmt2, Locale, Translations};
 use nestor_import_export::{
     build_import_blocks_from_eda_plan, build_paste_batch, decode_text_bytes_auto, export_csv_block,
     export_json, import_clipboard_table_new_document, import_delimited_with_options, import_json,
-    import_profile_json, inspect_csv, inspect_excel_sources, inspect_json_with_root_name,
+    import_profile_json, inspect_csv, inspect_excel_sources, inspect_json_with_locale,
     parse_tsv_matrix, selection_to_tsv_with_locale, CsvPreview, ImportExportError,
     JsonImportOptions, JsonPreview, MAX_IMPORT_BYTES,
 };
@@ -437,33 +436,17 @@ pub struct EditorApp {
 impl EditorApp {
     #[must_use]
     pub fn new_with_prefs(
-        start_with_demo: bool,
         locale: Locale,
         prefs: UserPrefs,
         session_state: AppSessionState,
         native_decorations_override: Option<bool>,
     ) -> Self {
         let t = locale.strings();
-        let mut view = ViewState::new();
-        let (document, title_msg, active_level_filter) = if start_with_demo {
-            let (d, ids) = match locale {
-                Locale::PtBr => build_demo_document(),
-                Locale::En | Locale::Es | Locale::Fr | Locale::ZhCn => build_demo_document_en(),
-            };
-            view.collapsed_blocks.insert(ids.ped_anexos);
-            view.aggregations.insert(ids.item_qtde, vec![AggKind::Sum]);
-            view.aggregations.insert(ids.item_unit, vec![AggKind::Sum]);
-            view.aggregations.insert(ids.lote_qtd, vec![AggKind::Sum]);
-            view.aggregations.insert(ids.pag_parc, vec![AggKind::Sum]);
-            view.aggregations.insert(ids.pag_val, vec![AggKind::Sum]);
-            (d, t.messages.demo_loaded.clone(), Some(3))
-        } else {
-            (
-                Document::new_empty_with_root(&t.app.untitled, &t.schema_defaults.root_type_name),
-                t.messages.empty_doc_ready.clone(),
-                None,
-            )
-        };
+        let view = ViewState::new();
+        let document =
+            Document::new_empty_with_root(&t.app.untitled, &t.schema_defaults.root_type_name);
+        let title_msg = t.messages.empty_doc_ready.clone();
+        let active_level_filter = None;
         let collapsed_block_width =
             nestor_layout::clamp_collapsed_block_width(prefs.collapsed_block_width);
         let view_cache = ViewCache::build(&document, &view);
@@ -591,11 +574,7 @@ impl EditorApp {
         if self.number_locale_follow_system {
             NumberLocale::from_system()
         } else {
-            if self.locale.uses_decimal_comma() {
-                NumberLocale::PT_BR
-            } else {
-                NumberLocale::EN
-            }
+            NumberLocale::from_locale(self.locale)
         }
     }
 
@@ -893,13 +872,14 @@ impl EditorApp {
                 let mut wiz = ExcelImportWizardState::new(path, sources, root_tid, selected_rec);
                 if let Some(prof) = self.document.import_profiles.first() {
                     if let Ok(cfg) = import_profile_json(&prof.config_json) {
-                        let fallback_col = self.t().schema_defaults.fallback_column_prefix.clone();
+                        let t = self.t();
                         crate::excel_ui::apply_profile_config_to_wizard(
                             &mut wiz,
                             &self.document,
                             &prof.name,
                             &cfg,
-                            &fallback_col,
+                            &t.schema_defaults.fallback_column_prefix,
+                            &t.excel,
                         );
                     }
                 } else {
@@ -957,9 +937,10 @@ impl EditorApp {
 
     /// Importa blocos (e registros filhos) de outro arquivo `.eda` sob o bloco raiz atual (`I97`).
     pub fn start_eda_blocks_import(&mut self) {
+        let filter_name = self.t().app.file_filter_name.clone();
         let Some(path) = self
             .new_file_dialog()
-            .add_filter("Nestor (.eda)", &[DOCUMENT_EXTENSION])
+            .add_filter(&filter_name, &[DOCUMENT_EXTENSION])
             .pick_file()
         else {
             return;
@@ -1010,8 +991,11 @@ impl EditorApp {
             }
             self.session_state.record_dialog_path(&path);
             self.save_session_state();
-            let is_en = self.locale == Locale::En;
-            self.excel_export = Some(ExcelExportWizardState::new(path, is_en, &self.document));
+            self.excel_export = Some(ExcelExportWizardState::new(
+                path,
+                self.locale,
+                &self.document,
+            ));
             self.error_banner = None;
         }
     }
@@ -1444,44 +1428,6 @@ impl EditorApp {
         self.rebuild_view_and_layout();
         self.select_first_cell();
         self.status_message = self.t().messages.new_doc_created.clone();
-        self.error_banner = None;
-    }
-
-    pub fn load_demo(&mut self) {
-        self.release_current_lock();
-        let (doc, ids) = match self.locale {
-            Locale::PtBr => build_demo_document(),
-            Locale::En | Locale::Es | Locale::Fr | Locale::ZhCn => build_demo_document_en(),
-        };
-        self.document = doc;
-        self.history.clear();
-        self.view = ViewState::new();
-        self.view.collapsed_blocks.insert(ids.ped_anexos);
-        self.view
-            .aggregations
-            .insert(ids.item_qtde, vec![nestor_view::AggKind::Sum]);
-        self.view
-            .aggregations
-            .insert(ids.item_unit, vec![nestor_view::AggKind::Sum]);
-        self.view
-            .aggregations
-            .insert(ids.lote_qtd, vec![nestor_view::AggKind::Sum]);
-        self.view
-            .aggregations
-            .insert(ids.pag_parc, vec![nestor_view::AggKind::Sum]);
-        self.view
-            .aggregations
-            .insert(ids.pag_val, vec![nestor_view::AggKind::Sum]);
-        self.current_path = None;
-        self.sync_warning = None;
-        self.edit_session = None;
-        self.view_dirty = false;
-        self.active_level_filter = Some(3);
-        self.scroll_x = 0.0;
-        self.scroll_y = 0.0;
-        self.rebuild_view_and_layout();
-        self.select_first_cell();
-        self.status_message = self.t().messages.demo_loaded_short.clone();
         self.error_banner = None;
     }
 
@@ -2362,7 +2308,7 @@ impl EditorApp {
                     self.error_banner = Some(fmt2(
                         &self.t().messages.paste_incompatible_shape,
                         format!("{m_rows}×{m_cols}"),
-                        format!("{total_cols} col."),
+                        fmt1(&self.t().messages.cols_short_count, total_cols),
                     ));
                     return;
                 }
@@ -2845,17 +2791,19 @@ impl EditorApp {
     pub fn open_json_import_path(&mut self, path: PathBuf) {
         let root_name = self.t().schema_defaults.root_type_name.clone();
         match std::fs::read(&path) {
-            Ok(bytes) => match inspect_json_with_root_name(&bytes, MAX_IMPORT_BYTES, &root_name) {
-                Ok(preview) => {
-                    self.dialog = Some(ActiveDialog::JsonImportPreview {
-                        path,
-                        bytes,
-                        preview,
-                        skip_scalar_arrays: false,
-                    });
+            Ok(bytes) => {
+                match inspect_json_with_locale(&bytes, MAX_IMPORT_BYTES, &root_name, self.locale) {
+                    Ok(preview) => {
+                        self.dialog = Some(ActiveDialog::JsonImportPreview {
+                            path,
+                            bytes,
+                            preview,
+                            skip_scalar_arrays: false,
+                        });
+                    }
+                    Err(e) => self.error_banner = Some(self.format_ie_error(&e)),
                 }
-                Err(e) => self.error_banner = Some(self.format_ie_error(&e)),
-            },
+            }
             Err(e) => self.error_banner = Some(e.to_string()),
         }
     }
@@ -2874,6 +2822,7 @@ impl EditorApp {
                 title,
                 root_type_name: t.schema_defaults.root_type_name.clone(),
                 skip_scalar_arrays,
+                locale: Some(self.locale),
             },
         ) {
             Ok((doc, report)) => {
@@ -4875,6 +4824,7 @@ impl EditorApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nestor_core::synthetic::build_demo_document;
 
     #[test]
     fn related_highlight_tracks_ancestors_and_descendants_without_siblings() {
@@ -4947,12 +4897,14 @@ mod tests {
     #[test]
     fn formula_edit_scope_kind_inference_duplicate_freeze_and_undo() {
         let mut app = EditorApp::new_with_prefs(
-            true,
             Locale::PtBr,
             UserPrefs::default(),
             AppSessionState::default(),
             None,
         );
+        let (demo_doc, _) = build_demo_document();
+        app.document = demo_doc;
+        app.rebuild_view_and_layout();
         let items_tid = app
             .document
             .schema
@@ -5080,13 +5032,8 @@ mod tests {
         prefs.quick_fill_color = ColorRgba::new(200, 210, 220, 255);
         prefs.quick_date_format = Some(DateFormat::Iso);
 
-        let mut app = EditorApp::new_with_prefs(
-            false,
-            Locale::PtBr,
-            prefs,
-            AppSessionState::default(),
-            Some(true),
-        );
+        let mut app =
+            EditorApp::new_with_prefs(Locale::PtBr, prefs, AppSessionState::default(), Some(true));
         assert!(app.native_decorations);
         assert!(app.native_decorations_cli_override);
         assert_eq!(app.last_text_color, ColorRgba::new(11, 22, 33, 255));

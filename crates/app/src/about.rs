@@ -76,6 +76,8 @@ pub fn draw_about_window(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette
                         ui.separator();
                         let text = if is_gpl {
                             FULL_LICENSE_TEXT
+                        } else if THIRD_PARTY_NOTICES.is_empty() {
+                            t.dialogs.about_third_party_fallback.as_str()
                         } else {
                             THIRD_PARTY_NOTICES
                         };
@@ -84,9 +86,7 @@ pub fn draw_about_window(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette
                             .show(ui, |ui| {
                                 ui.add(
                                     egui::Label::new(
-                                        egui::RichText::new(text)
-                                            .size(pal.fonts.small)
-                                            .monospace(),
+                                        egui::RichText::new(text).size(pal.fonts.small).monospace(),
                                     )
                                     .wrap(),
                                 );
@@ -192,10 +192,7 @@ pub fn draw_about_window(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette
                                     if resp.clicked() {
                                         ctx.open_url(egui::OpenUrl::new_tab(pkg_repo));
                                     }
-                                    if ui
-                                        .small_button(&t.dialogs.about_copy_link)
-                                        .clicked()
-                                    {
+                                    if ui.small_button(&t.dialogs.about_copy_link).clicked() {
                                         ctx.copy_text(pkg_repo.to_string());
                                         app.about_copied_flash = Some(std::time::Instant::now());
                                     }
@@ -229,8 +226,18 @@ pub fn draw_about_window(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette
                                                 ui.with_layout(
                                                     egui::Layout::right_to_left(Align::Center),
                                                     |ui| {
+                                                        let lic_str = match lic {
+                                                            CrateLicense::Spdx(s) => *s,
+                                                            CrateLicense::SeeRepo => {
+                                                                t.dialogs.about_see_repo.as_str()
+                                                            }
+                                                            CrateLicense::SeeCargoToml => t
+                                                                .dialogs
+                                                                .about_see_cargo_toml
+                                                                .as_str(),
+                                                        };
                                                         ui.label(
-                                                            egui::RichText::new(*lic)
+                                                            egui::RichText::new(lic_str)
                                                                 .size(pal.fonts.small)
                                                                 .color(pal.text_muted),
                                                         );
@@ -264,11 +271,8 @@ pub fn draw_about_window(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette
                                 .size(pal.fonts.small),
                             );
                             ui.label(
-                                egui::RichText::new(fmt1(
-                                    &t.dialogs.about_system_date,
-                                    BUILD_DATE,
-                                ))
-                                .size(pal.fonts.small),
+                                egui::RichText::new(fmt1(&t.dialogs.about_system_date, BUILD_DATE))
+                                    .size(pal.fonts.small),
                             );
                             ui.label(
                                 egui::RichText::new(fmt1(&t.dialogs.about_system_os, &os_info))
@@ -305,15 +309,19 @@ pub fn draw_about_window(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette
                         // Rodapé: Fechar primário verde à direita, Copiar informações e Licenças secundários (R95)
                         ui.horizontal(|ui| {
                             if secondary_button(ui, &t.dialogs.about_copy_info, pal).clicked() {
-                                let report = format!(
-                                    "Nestor v{pkg_version} ({GIT_COMMIT}, {BUILD_DATE})\nOS: {os_info}\nGPU: {}\n.eda format: v{FORMAT_VERSION}",
-                                    app.gpu_backend_info
-                                );
+                                let report = [
+                                    fmt1(&t.dialogs.about_system_version, pkg_version),
+                                    fmt1(&t.dialogs.about_system_commit, GIT_COMMIT),
+                                    fmt1(&t.dialogs.about_system_date, BUILD_DATE),
+                                    fmt1(&t.dialogs.about_system_os, &os_info),
+                                    fmt1(&t.dialogs.about_system_gpu, &app.gpu_backend_info),
+                                    fmt1(&t.dialogs.about_system_format, FORMAT_VERSION),
+                                ]
+                                .join("\n");
                                 ctx.copy_text(report);
                                 app.about_copied_flash = Some(std::time::Instant::now());
                             }
-                            if secondary_button(ui, &t.dialogs.about_third_party_btn, pal)
-                                .clicked()
+                            if secondary_button(ui, &t.dialogs.about_third_party_btn, pal).clicked()
                             {
                                 app.about_subview = AboutSubView::ThirdPartyNotices;
                             }

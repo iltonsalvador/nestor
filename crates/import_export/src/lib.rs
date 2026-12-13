@@ -59,22 +59,22 @@ pub use excel_import::{
     SourceLinkColumns,
 };
 pub use excel_merge::{
-    build_merge_column_configs, build_merge_import_plan, merge_diffs_to_csv, suggest_merge_keys,
-    MergeColumnConfig, MergeDiffItem, MergeDiffKind, MergeDuplicateDocPolicy,
-    MergeDuplicateSheetPolicy, MergeExistingPolicy, MergeKeyColumn, MergeMissingPolicy,
-    MergeNewPolicy, MergeOutcome, MergeSourceSpec,
+    build_merge_column_configs, build_merge_import_plan, merge_diffs_to_csv,
+    merge_diffs_to_csv_localized, suggest_merge_keys, MergeColumnConfig, MergeDiffItem,
+    MergeDiffKind, MergeDuplicateDocPolicy, MergeDuplicateSheetPolicy, MergeExistingPolicy,
+    MergeKeyColumn, MergeMissingPolicy, MergeNewPolicy, MergeOutcome, MergeSourceSpec,
 };
 pub use excel_validation::{
     build_export_reimport_profile, check_uniqueness_violations, export_profile_json,
     import_profile_json, is_likely_total_row, make_import_history_entry, preview_excel_sheet_dirty,
     read_xlsx_hidden_rows_and_cols, reconcile_profile_with_sheet, validation_errors_to_csv,
-    DirtyPreviewExtras, DirtySheetOptions, ImportErrorPolicy, ImportProfileConfig,
-    ImportValidationError, ProfileColumnConfig, ProfileReconcileReport, ProfileSourceConfig,
-    ValidationSeverity,
+    validation_errors_to_csv_localized, DirtyPreviewExtras, DirtySheetOptions, ImportErrorPolicy,
+    ImportProfileConfig, ImportValidationError, ProfileColumnConfig, ProfileReconcileReport,
+    ProfileSourceConfig, ValidationSeverity,
 };
 pub use json::{
-    export_json, import_json, inspect_json, inspect_json_with_root_name, ImportReport,
-    JsonImportOptions, JsonPreview, MAX_IMPORT_BYTES,
+    export_json, import_json, inspect_json, inspect_json_with_locale, inspect_json_with_root_name,
+    ImportReport, JsonImportOptions, JsonPreview, MAX_IMPORT_BYTES,
 };
 pub use tsv::{
     build_paste_batch, parse_tsv_matrix, selection_to_tsv, selection_to_tsv_with_locale, PastePlan,

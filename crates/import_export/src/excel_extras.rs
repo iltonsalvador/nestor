@@ -26,6 +26,7 @@ use nestor_core::{
     parse_raw_for_kind, DataOp, Document, FieldDef, FieldId, FieldKind, NaiveDate, Operation,
     RecordId, RecordSubtree, ScalarKind, Schema, SchemaOp, TypeDef, TypeId, Value,
 };
+use nestor_i18n::Locale;
 use quick_xml::events::Event;
 use quick_xml::Reader as XmlReader;
 use std::collections::HashMap;
@@ -126,16 +127,13 @@ pub fn import_delimited_with_options(
     let sep = delimiter.unwrap_or_else(|| detect_delimited_separator(&text));
     let mut grid = parse_delimited_rows(&text, sep);
     grid.retain(|r| r.iter().any(|c| !c.trim().is_empty()));
+    let ex = &Locale::from_is_en(!decimal_comma).strings().excel;
     if grid.is_empty() {
-        return Err(ImportExportError::InvalidCsv(
-            "Arquivo CSV/TSV vazio.".to_string(),
-        ));
+        return Err(ImportExportError::InvalidCsv(ex.err_csv_empty.clone()));
     }
     let width = grid.iter().map(Vec::len).max().unwrap_or(0);
     if width == 0 {
-        return Err(ImportExportError::InvalidCsv(
-            "Sem colunas detectadas.".into(),
-        ));
+        return Err(ImportExportError::InvalidCsv(ex.err_csv_no_cols.clone()));
     }
     let raw_headers: Vec<String> = (0..width)
         .map(|i| grid[0].get(i).cloned().unwrap_or_default())

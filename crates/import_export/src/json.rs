@@ -26,6 +26,7 @@ use nestor_core::{
     parse_raw_for_kind, Decimal, Document, FieldDef, FieldId, FieldKind, NaiveDate, RecordId,
     RecordSubtree, ScalarKind, Schema, TypeDef, TypeId, Value,
 };
+use nestor_i18n::{fmt2, fmt4, Locale};
 use nestor_view::ViewCache;
 use serde_json::{Map, Value as JsonVal};
 use std::collections::{BTreeSet, HashMap};
@@ -55,14 +56,17 @@ pub struct JsonImportOptions {
     pub root_type_name: String,
     /// Se `true`, arrays de escalares são ignorados na importação; caso contrário, preservados como texto JSON.
     pub skip_scalar_arrays: bool,
+    pub locale: Option<Locale>,
 }
 
 impl Default for JsonImportOptions {
     fn default() -> Self {
+        let d = &Locale::PtBr.strings().schema_defaults;
         Self {
-            title: "importado".to_string(),
-            root_type_name: "Registros".to_string(),
+            title: d.imported_title.clone(),
+            root_type_name: d.root_type_name.clone(),
             skip_scalar_arrays: false,
+            locale: None,
         }
     }
 }
@@ -75,7 +79,12 @@ pub struct ImportReport {
 
 /// Analisa JSON, infere tipos e reporta conflitos e arrays de escalares sem aplicar ao documento.
 pub fn inspect_json(bytes: &[u8], max_bytes: usize) -> Result<JsonPreview, ImportExportError> {
-    inspect_json_with_root_name(bytes, max_bytes, "Registros")
+    inspect_json_with_locale(
+        bytes,
+        max_bytes,
+        &Locale::PtBr.strings().schema_defaults.root_type_name,
+        Locale::PtBr,
+    )
 }
 
 /// Analisa JSON usando o nome de tipo raiz informado.
@@ -84,13 +93,26 @@ pub fn inspect_json_with_root_name(
     max_bytes: usize,
     root_type_name: &str,
 ) -> Result<JsonPreview, ImportExportError> {
+    inspect_json_with_locale(bytes, max_bytes, root_type_name, Locale::PtBr)
+}
+
+/// Analisa JSON usando o nome de tipo raiz e o idioma especificados.
+pub fn inspect_json_with_locale(
+    bytes: &[u8],
+    max_bytes: usize,
+    root_type_name: &str,
+    locale: Locale,
+) -> Result<JsonPreview, ImportExportError> {
     if bytes.len() > max_bytes {
         return Err(ImportExportError::SizeLimitExceeded { limit: max_bytes });
     }
     let root_val: JsonVal = serde_json::from_slice(bytes)?;
-    let root_objs = extract_root_objects(&root_val)?;
+    let root_objs = extract_root_objects(&root_val, locale)?;
 
-    let mut ctx = InferenceCtx::default();
+    let mut ctx = InferenceCtx {
+        locale,
+        ..InferenceCtx::default()
+    };
     inspect_objects(&root_objs, root_type_name, &mut ctx);
 
     let type_summaries = ctx
@@ -137,10 +159,14 @@ pub fn import_json(
     if bytes.len() > max_bytes {
         return Err(ImportExportError::SizeLimitExceeded { limit: max_bytes });
     }
+    let loc = opts.locale.unwrap_or(Locale::PtBr);
     let root_val: JsonVal = serde_json::from_slice(bytes)?;
-    let root_objs = extract_root_objects(&root_val)?;
+    let root_objs = extract_root_objects(&root_val, loc)?;
 
-    let mut ctx = InferenceCtx::default();
+    let mut ctx = InferenceCtx {
+        locale: loc,
+        ..InferenceCtx::default()
+    };
     inspect_objects(&root_objs, &opts.root_type_name, &mut ctx);
 
     // Constrói Schema em árvore estrita (cada caminho de coleção recebe seu próprio TypeDef).
@@ -194,7 +220,9 @@ pub fn import_json(
     let root_tid = type_defs
         .get(&opts.root_type_name)
         .map(|t| t.id)
-        .ok_or_else(|| ImportExportError::UnsupportedStructure("tipo raiz vazio".into()))?;
+        .ok_or_else(|| {
+            ImportExportError::UnsupportedStructure(loc.strings().excel.err_json_root_empty.clone())
+        })?;
     let types_map: HashMap<TypeId, TypeDef> = type_defs.into_values().map(|t| (t.id, t)).collect();
     let schema = Schema::from_types(root_tid, types_map);
 
@@ -339,8 +367,8 @@ struct InferredType {
     count: usize,
 }
 
-#[derive(Default)]
 struct InferenceCtx {
+    locale: Locale,
     types_order: Vec<String>,
     types: HashMap<String, InferredType>,
     conflicts: Vec<String>,
@@ -348,7 +376,24 @@ struct InferenceCtx {
     seen_warnings: BTreeSet<String>,
 }
 
-fn extract_root_objects(val: &JsonVal) -> Result<Vec<Map<String, JsonVal>>, ImportExportError> {
+impl Default for InferenceCtx {
+    fn default() -> Self {
+        Self {
+            locale: Locale::PtBr,
+            types_order: Vec::new(),
+            types: HashMap::new(),
+            conflicts: Vec::new(),
+            scalar_array_warnings: Vec::new(),
+            seen_warnings: BTreeSet::new(),
+        }
+    }
+}
+
+fn extract_root_objects(
+    val: &JsonVal,
+    locale: Locale,
+) -> Result<Vec<Map<String, JsonVal>>, ImportExportError> {
+    let ex = &locale.strings().excel;
     match val {
         JsonVal::Array(arr) => {
             let mut out = Vec::with_capacity(arr.len());
@@ -357,7 +402,7 @@ fn extract_root_objects(val: &JsonVal) -> Result<Vec<Map<String, JsonVal>>, Impo
                     JsonVal::Object(m) => out.push(m.clone()),
                     _ => {
                         return Err(ImportExportError::UnsupportedStructure(
-                            "array raiz deve conter objetos JSON".into(),
+                            ex.err_json_root_array_objects.clone(),
                         ));
                     }
                 }
@@ -366,12 +411,23 @@ fn extract_root_objects(val: &JsonVal) -> Result<Vec<Map<String, JsonVal>>, Impo
         }
         JsonVal::Object(m) => Ok(vec![m.clone()]),
         _ => Err(ImportExportError::UnsupportedStructure(
-            "JSON raiz deve ser um objeto ou array de objetos".into(),
+            ex.err_json_root_must_be_obj.clone(),
         )),
     }
 }
 
+fn kind_label(kind: ScalarKind, locale: Locale) -> &'static str {
+    let app = &locale.strings().app;
+    match kind {
+        ScalarKind::Text => app.kind_text.as_str(),
+        ScalarKind::Number => app.kind_number.as_str(),
+        ScalarKind::Date => app.kind_date.as_str(),
+        ScalarKind::Boolean => app.kind_boolean.as_str(),
+    }
+}
+
 fn inspect_objects(objs: &[Map<String, JsonVal>], type_key: &str, ctx: &mut InferenceCtx) {
+    let ex = &ctx.locale.strings().excel;
     if !ctx.types.contains_key(type_key) {
         ctx.types_order.push(type_key.to_string());
         ctx.types
@@ -411,10 +467,7 @@ fn inspect_objects(objs: &[Map<String, JsonVal>], type_key: &str, ctx: &mut Infe
                         nested_batches.push((child_type_key.clone(), child_objs));
                         InferredField::List(child_type_key)
                     } else {
-                        let warn = format!(
-                            "Campo '{k}' em '{}' contém array de valores simples; não foi convertido em coleção de registros.",
-                            display_type_name(type_key)
-                        );
+                        let warn = fmt2(&ex.warn_json_scalar_array, k, display_type_name(type_key));
                         if ctx.seen_warnings.insert(warn.clone()) {
                             ctx.scalar_array_warnings.push(warn);
                         }
@@ -428,11 +481,12 @@ fn inspect_objects(objs: &[Map<String, JsonVal>], type_key: &str, ctx: &mut Infe
                 match (prev.clone(), observed) {
                     (InferredField::Scalar(a), InferredField::Scalar(b)) if a != b => {
                         *prev = InferredField::Scalar(ScalarKind::Text);
-                        let msg = format!(
-                            "Conflito de tipo em '{} › {k}' ({} vs {}); ajustado para Texto.",
+                        let msg = fmt4(
+                            &ex.warn_json_type_conflict,
                             display_type_name(type_key),
-                            a.label(),
-                            b.label()
+                            k,
+                            kind_label(a, ctx.locale),
+                            kind_label(b, ctx.locale),
                         );
                         if ctx.seen_warnings.insert(msg.clone()) {
                             ctx.conflicts.push(msg);
@@ -441,9 +495,10 @@ fn inspect_objects(objs: &[Map<String, JsonVal>], type_key: &str, ctx: &mut Infe
                     (InferredField::List(_), InferredField::Scalar(_))
                     | (InferredField::Scalar(_), InferredField::List(_)) => {
                         *prev = InferredField::Scalar(ScalarKind::Text);
-                        let msg = format!(
-                            "Conflito estrutural em '{} › {k}'; ajustado para Texto.",
-                            display_type_name(type_key)
+                        let msg = fmt2(
+                            &ex.warn_json_struct_conflict,
+                            display_type_name(type_key),
+                            k,
                         );
                         if ctx.seen_warnings.insert(msg.clone()) {
                             ctx.conflicts.push(msg);
@@ -499,7 +554,7 @@ fn build_subtree_from_json(
         };
         match fkind {
             FieldKind::Scalar(sk) => {
-                let val = json_to_scalar(v, *sk, skip_scalar_arrays, default_year);
+                let val = json_to_scalar(v, *sk, skip_scalar_arrays, default_year, ctx.locale);
                 if !val.is_null() {
                     sub.scalar_values.insert(*fid, val);
                 }
@@ -556,13 +611,17 @@ fn json_to_scalar(
     sk: ScalarKind,
     skip_scalar_arrays: bool,
     default_year: i32,
+    locale: Locale,
 ) -> Value {
     match v {
         JsonVal::Null => Value::Null,
         JsonVal::Bool(b) => match sk {
             ScalarKind::Boolean => Value::Boolean(*b),
             ScalarKind::Number => Value::Number(Decimal::from_i64(if *b { 1 } else { 0 })),
-            _ => Value::Text(if *b { "Sim" } else { "Não" }.to_string()),
+            _ => {
+                let f = &locale.strings().format;
+                Value::Text(if *b { &f.yes_label } else { &f.no_label }.clone())
+            }
         },
         JsonVal::Number(n) => {
             let s = n.to_string();
