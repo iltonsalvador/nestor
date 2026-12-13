@@ -563,25 +563,7 @@ pub fn preview_excel_sheet_dirty(
             let choice = if has_leading_zero_str {
                 ExcelColumnTypeChoice::GeneralText
             } else {
-                // Reusa inferência simples com preservação de string com zero à esquerda (I91).
-                let mut all_int = true;
-                let mut any_val = false;
-                for &rr in &non_empty_rows {
-                    match range.get((rr, rel_c)) {
-                        Some(Data::Int(_)) => any_val = true,
-                        Some(Data::Float(f)) if f.fract() == 0.0 => any_val = true,
-                        Some(Data::Empty) | None => {}
-                        _ => {
-                            all_int = false;
-                            break;
-                        }
-                    }
-                }
-                if any_val && all_int {
-                    ExcelColumnTypeChoice::Integer
-                } else {
-                    ExcelColumnTypeChoice::GeneralText
-                }
+                crate::excel_import::infer_column_choice(&range, &non_empty_rows, rel_c)
             };
             ExcelColumnMapping {
                 source_index: rel_c - rel_c0,
@@ -1273,5 +1255,43 @@ mod tests {
         assert!(safe_zip_entry_path("xl/worksheets", "../../../secret").is_none());
         assert!(safe_zip_entry_path("xl", "C:\\Windows\\win.ini").is_none());
         assert!(safe_zip_entry_path("xl", "bad\0entry.xml").is_none());
+    }
+
+    #[test]
+    fn preview_dirty_sheet_uses_real_type_inference_for_decimals_dates_and_bools() {
+        use rust_xlsxwriter::Workbook;
+
+        let dir = std::env::temp_dir().join(format!("nestor_l03_val_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let xlsx_path = dir.join("dirty_types.xlsx");
+
+        let mut wb = Workbook::new();
+        let ws = wb.add_worksheet();
+        ws.write_string(0, 0, "Valor").unwrap();
+        ws.write_string(0, 1, "Ativo").unwrap();
+        ws.write_string(0, 2, "Data").unwrap();
+        ws.write_string(0, 3, "CEP").unwrap();
+        ws.write_number(1, 0, 12.5).unwrap();
+        ws.write_boolean(1, 1, true).unwrap();
+        ws.write_string(1, 2, "2026-05-10").unwrap();
+        ws.write_string(1, 3, "01020").unwrap();
+        wb.save(&xlsx_path).unwrap();
+
+        let dirty = DirtySheetOptions {
+            preserve_leading_zeros_text: true,
+            ..DirtySheetOptions::default()
+        };
+        let prev =
+            preview_excel_sheet_dirty(&xlsx_path, "Sheet1", true, None, "Col", &dirty).unwrap();
+        let sheet_prev = prev.preview.unwrap();
+        assert_eq!(sheet_prev.columns[0].choice, ExcelColumnTypeChoice::Decimal);
+        assert_eq!(sheet_prev.columns[1].choice, ExcelColumnTypeChoice::Boolean);
+        assert_eq!(sheet_prev.columns[2].choice, ExcelColumnTypeChoice::Date);
+        assert_eq!(
+            sheet_prev.columns[3].choice,
+            ExcelColumnTypeChoice::GeneralText
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

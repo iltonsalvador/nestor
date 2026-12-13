@@ -417,7 +417,7 @@ pub fn export_document_to_xlsx(
             }
 
             let selected_cols_for_type = opts.selected_fields.as_ref().and_then(|m| m.get(tid));
-            let export_fields: Vec<&FieldDef> = td
+            let mut export_fields: Vec<&FieldDef> = td
                 .scalar_fields()
                 .filter(|f| selected_cols_for_type.is_none_or(|set| set.contains(&f.id)))
                 .filter(|f| !hidden_cols.contains(&f.id))
@@ -460,7 +460,7 @@ pub fn export_document_to_xlsx(
             for f in &export_fields {
                 raw_headers.push(f.name.clone());
             }
-            let headers = deduplicate_headers(&raw_headers, fallback_col_prefix);
+            let mut headers = deduplicate_headers(&raw_headers, fallback_col_prefix);
 
             let mut rows_rids =
                 collect_block_records_in_order(doc, cache, *tid, opts.only_visible_records);
@@ -476,6 +476,8 @@ pub fn export_document_to_xlsx(
             }
             if opts.truncate_to_excel_limits && headers.len() > EXCEL_MAX_COLS {
                 warnings.push(fmt2(&ex.err_export_cols_exceeded, &td.name, EXCEL_MAX_COLS));
+                headers.truncate(EXCEL_MAX_COLS);
+                export_fields.truncate(EXCEL_MAX_COLS);
             }
 
             // E44: usa gravação em fluxo (`constant_memory`) em blocos grandes ou quando solicitado.
@@ -527,11 +529,13 @@ pub fn export_document_to_xlsx(
             }
 
             // Linha de cabeçalho (A1 em diante, negrito neutro, E04, E21).
+            let mut clean_headers = Vec::with_capacity(headers.len());
             for (ci, h) in headers.iter().enumerate() {
                 let (clean_h, ctrl_cnt) = sanitize_xml_text(h);
                 stats.sanitized_control_chars += ctrl_cnt;
-                ws.write_string_with_format(0, ci as u16, clean_h, &header_fmt)
+                ws.write_string_with_format(0, ci as u16, &clean_h, &header_fmt)
                     .map_err(|e| ImportExportError::Excel(e.to_string()))?;
+                clean_headers.push(clean_h);
             }
 
             // Linhas de dados agrupadas por pai (E11–E13, E19, E23, E30–E34, E48–E53).
@@ -608,7 +612,7 @@ pub fn export_document_to_xlsx(
                 } else {
                     rows_rids.len() as u32
                 };
-                let tcols: Vec<TableColumn> = headers
+                let tcols: Vec<TableColumn> = clean_headers
                     .iter()
                     .map(|h| TableColumn::new().set_header(h))
                     .collect();
@@ -1542,6 +1546,81 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn export_truncates_headers_above_excel_max_cols_and_sanitizes_table_headers() {
+        use nestor_core::{DataOp, Operation, RecordSubtree, Schema, UndoHistory};
+        use std::io::Read;
+        use std::sync::atomic::AtomicBool;
+
+        let mut schema = Schema::new_empty_with_root_name("Dados");
+        let root_tid = schema.root_type;
+        let mut fields = Vec::with_capacity(EXCEL_MAX_COLS + 5);
+        for idx in 0..(EXCEL_MAX_COLS + 5) {
+            let name = if idx == 0 {
+                "Col\x01Ctrl".to_string()
+            } else {
+                format!("C{idx}")
+            };
+            fields.push(FieldDef::scalar(name, ScalarKind::Text));
+        }
+        let first_fid = fields[0].id;
+        schema.type_def_mut(root_tid).unwrap().fields = fields;
+
+        let mut doc = Document::from_parts("Limites", schema);
+        let mut sub = RecordSubtree::new_empty(RecordId::new(), root_tid);
+        sub.scalar_values
+            .insert(first_fid, Value::Text("ok".into()));
+        let mut hist = UndoHistory::new();
+        hist.apply(
+            &mut doc,
+            Operation::Data(DataOp::InsertRecord {
+                record: sub,
+                index: 0,
+            }),
+            "insert",
+        )
+        .unwrap();
+
+        let dir = std::env::temp_dir().join(format!(
+            "nestor_l03_export_{}_{}",
+            std::process::id(),
+            RecordId::new()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_path = dir.join("wide.xlsx");
+        let view = ViewState::new();
+        let cancel = AtomicBool::new(false);
+
+        let stats = export_document_to_xlsx(
+            &doc,
+            &view,
+            None,
+            &out_path,
+            &ExcelExportOptions {
+                truncate_to_excel_limits: true,
+                ..ExcelExportOptions::default()
+            },
+            &|_, _| {},
+            &cancel,
+        )
+        .unwrap();
+        assert!(!stats.warnings.is_empty());
+
+        let file = std::fs::File::open(&out_path).unwrap();
+        let mut zip = zip::ZipArchive::new(file).unwrap();
+        let mut table_xml = String::new();
+        zip.by_name("xl/tables/table1.xml")
+            .unwrap()
+            .read_to_string(&mut table_xml)
+            .unwrap();
+        assert!(
+            !table_xml.contains('\x01') && table_xml.contains("ColCtrl"),
+            "table1.xml manteve controle em tableColumn: {table_xml}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

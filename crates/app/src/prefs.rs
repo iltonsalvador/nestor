@@ -255,7 +255,9 @@ impl UserSettings {
     }
 
     pub fn sanitize(&mut self) {
-        self.version = SETTINGS_VERSION;
+        if self.version == 0 {
+            self.version = SETTINGS_VERSION;
+        }
         self.ui_zoom = self.clamped_zoom();
         self.grid_font_size = self
             .grid_font_size
@@ -314,9 +316,17 @@ impl UserSettings {
     }
 
     pub fn save_to(&self, paths: &AppPaths) {
+        let settings_path = paths.settings_file();
+        if let Some(disk_ver) = disk_file_has_newer_version(&settings_path, SETTINGS_VERSION) {
+            tracing::warn!(
+                "Arquivo de configurações em {} possui versão mais recente ({disk_ver} > {}); preservando sem sobrescrever.",
+                settings_path.display(),
+                SETTINGS_VERSION
+            );
+            return;
+        }
         let mut copy = self.clone();
         copy.sanitize();
-        let settings_path = paths.settings_file();
         if let Err(err) = write_json_atomic(&settings_path, &copy) {
             tracing::warn!(
                 "Falha ao salvar configurações em {}: {err}",
@@ -393,7 +403,9 @@ impl Default for AppSessionState {
 
 impl AppSessionState {
     pub fn sanitize(&mut self) {
-        self.version = STATE_VERSION;
+        if self.version == 0 {
+            self.version = STATE_VERSION;
+        }
         self.window.sanitize();
         let mut deduped = Vec::with_capacity(self.recent_files.len().min(MAX_RECENT_FILES));
         for path in &self.recent_files {
@@ -433,9 +445,17 @@ impl AppSessionState {
     }
 
     pub fn save_to(&self, paths: &AppPaths) {
+        let state_path = paths.state_file();
+        if let Some(disk_ver) = disk_file_has_newer_version(&state_path, STATE_VERSION) {
+            tracing::warn!(
+                "Arquivo de estado em {} possui versão mais recente ({disk_ver} > {}); preservando sem sobrescrever.",
+                state_path.display(),
+                STATE_VERSION
+            );
+            return;
+        }
         let mut copy = self.clone();
         copy.sanitize();
-        let state_path = paths.state_file();
         if let Err(err) = write_json_atomic(&state_path, &copy) {
             tracing::warn!("Falha ao salvar estado em {}: {err}", state_path.display());
         }
@@ -522,6 +542,13 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()
     nestor_core::atomic_fs::write_bytes_atomic(path, json.as_bytes(), true)
 }
 
+fn disk_file_has_newer_version(path: &Path, current_version: u32) -> Option<u64> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let disk_ver = val.get("version")?.as_u64()?;
+    (disk_ver > u64::from(current_version)).then_some(disk_ver)
+}
+
 fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     let existed = dir.exists();
     std::fs::create_dir_all(dir)?;
@@ -590,6 +617,37 @@ mod tests {
         };
         too_big.sanitize();
         assert_eq!(too_big.collapsed_block_width, COLLAPSED_BLOCK_MAX_WIDTH);
+    }
+
+    #[test]
+    fn prefs_and_state_preserve_future_version_and_avoid_overwriting_newer_disk_file() {
+        let root = unique_test_dir("future_ver");
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            state_dir: root.join("state"),
+        };
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(&paths.state_dir).unwrap();
+
+        let future_settings = r#"{"version": 99, "theme_mode": "dark", "future_flag": true}"#;
+        let future_state = r#"{"version": 99, "maximized": true}"#;
+        std::fs::write(paths.settings_file(), future_settings).unwrap();
+        std::fs::write(paths.state_file(), future_state).unwrap();
+
+        let loaded_s = UserSettings::load_from(&paths);
+        assert_eq!(loaded_s.version, 99);
+        let loaded_st = AppSessionState::load_from(&paths);
+        assert_eq!(loaded_st.version, 99);
+
+        UserSettings::default().save_to(&paths);
+        AppSessionState::default().save_to(&paths);
+
+        let disk_s = std::fs::read_to_string(paths.settings_file()).unwrap();
+        let disk_st = std::fs::read_to_string(paths.state_file()).unwrap();
+        assert!(disk_s.contains("\"version\": 99"));
+        assert!(disk_st.contains("\"version\": 99"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

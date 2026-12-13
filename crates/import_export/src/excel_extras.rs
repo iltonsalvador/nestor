@@ -23,8 +23,8 @@ use crate::excel_import::{deduplicate_headers, ExcelImportReport};
 use crate::excel_validation::resolve_sheet_xml_path;
 use crate::ImportExportError;
 use nestor_core::{
-    parse_raw_for_kind, DataOp, Document, FieldDef, FieldId, FieldKind, NaiveDate, Operation,
-    RecordId, RecordSubtree, ScalarKind, Schema, SchemaOp, TypeDef, TypeId, Value,
+    parse_raw_for_kind, DataOp, Document, FieldDef, FieldId, NaiveDate, Operation, RecordId,
+    RecordSubtree, ScalarKind, Schema, SchemaOp, TypeDef, TypeId, Value,
 };
 use nestor_i18n::Locale;
 use quick_xml::events::Event;
@@ -231,6 +231,42 @@ pub fn import_clipboard_table_new_document(
 /// Quando `source_type_ids` inclui o tipo raiz de `source_doc`, seus registros entram no bloco raiz
 /// de `target_doc`; blocos filhos selecionados são anexados como subcoleções sob `target_doc.schema.root_type`.
 #[must_use]
+fn collect_source_records_with_root(
+    doc: &Document,
+    target_type: TypeId,
+) -> Vec<(RecordId, &nestor_core::Record)> {
+    fn walk<'a>(
+        doc: &'a Document,
+        root_id: RecordId,
+        rid: RecordId,
+        target_type: TypeId,
+        out: &mut Vec<(RecordId, &'a nestor_core::Record)>,
+    ) {
+        let Some(rec) = doc.record(rid) else {
+            return;
+        };
+        if rec.type_id == target_type {
+            out.push((root_id, rec));
+        }
+        if let Some(td) = doc.schema.type_def(rec.type_id) {
+            for f in &td.fields {
+                if f.list_item_type().is_some() {
+                    if let Some(children) = rec.child_lists.get(&f.id) {
+                        for &cid in children {
+                            walk(doc, root_id, cid, target_type, out);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for &root_id in &doc.root_records {
+        walk(doc, root_id, root_id, target_type, &mut out);
+    }
+    out
+}
+
 pub fn build_import_blocks_from_eda_plan(
     target_doc: &Document,
     source_doc: &Document,
@@ -240,6 +276,12 @@ pub fn build_import_blocks_from_eda_plan(
     let target_root = target_doc.schema.root_type;
     let selected_set: std::collections::HashSet<TypeId> =
         selected_type_ids.iter().copied().collect();
+    let mut target_root_field_count = target_doc
+        .schema
+        .type_def(target_root)
+        .map(|t| t.fields.len())
+        .unwrap_or(0);
+    let mut root_id_map: HashMap<RecordId, RecordId> = HashMap::new();
 
     for &src_tid in selected_type_ids {
         let Some(src_td) = source_doc.schema.type_def(src_tid) else {
@@ -249,7 +291,6 @@ pub fn build_import_blocks_from_eda_plan(
             // Copia campos ausentes para o bloco raiz existente + registros raiz selecionados.
             let mut field_map: HashMap<FieldId, FieldId> = HashMap::new();
             let target_td = target_doc.schema.type_def(target_root);
-            let mut insert_idx = target_td.map(|t| t.fields.len()).unwrap_or(0);
             for f in src_td.scalar_fields() {
                 if let Some(existing_f) = target_td.and_then(|td| {
                     td.scalar_fields()
@@ -266,9 +307,9 @@ pub fn build_import_blocks_from_eda_plan(
                     ops.push(Operation::Schema(SchemaOp::AddField {
                         type_id: target_root,
                         field: cloned,
-                        index: insert_idx,
+                        index: target_root_field_count,
                     }));
-                    insert_idx += 1;
+                    target_root_field_count += 1;
                 }
             }
 
@@ -276,6 +317,7 @@ pub fn build_import_blocks_from_eda_plan(
             for &rid in &source_doc.root_records {
                 if let Some(rec) = source_doc.record(rid) {
                     let new_rid = RecordId::new();
+                    root_id_map.insert(rid, new_rid);
                     let mut sub = RecordSubtree::new_empty(new_rid, target_root);
                     for (old_fid, val) in &rec.scalar_values {
                         if let Some(&new_fid) = field_map.get(old_fid) {
@@ -299,7 +341,7 @@ pub fn build_import_blocks_from_eda_plan(
             if parent_src_tid != source_doc.schema.root_type
                 && selected_set.contains(&parent_src_tid)
             {
-                // Já coberto recursivamente pelo pai selecionado ou anexado na raiz.
+                // Anexado sob a raiz do documento de destino mantendo ordem dos registros.
             }
         }
         let new_tid = TypeId::new();
@@ -308,27 +350,49 @@ pub fn build_import_blocks_from_eda_plan(
             name: src_td.name.clone(),
             fields: Vec::new(),
         };
+        let mut child_field_map: HashMap<FieldId, FieldId> = HashMap::new();
         for f in src_td.scalar_fields() {
             let mut cf = FieldDef::scalar(&f.name, f.scalar_kind().unwrap_or(ScalarKind::Text));
             cf.format = f.format.clone();
             cf.width = f.width;
             cf.list_options = f.list_options.clone();
+            child_field_map.insert(f.id, cf.id);
             new_td.fields.push(cf);
         }
         let coll_field = FieldDef::list(&src_td.name, new_tid);
         let coll_fid = coll_field.id;
-        let idx = target_doc
-            .schema
-            .type_def(target_root)
-            .map(|t| t.fields.len())
-            .unwrap_or(0);
         ops.push(Operation::Schema(SchemaOp::AddRecordType {
             parent_type_id: target_root,
             collection_field: coll_field,
             new_type: new_td,
-            field_index: idx,
+            field_index: target_root_field_count,
         }));
-        let _ = (coll_fid, FieldKind::Scalar(ScalarKind::Text));
+        target_root_field_count += 1;
+
+        let src_children = collect_source_records_with_root(source_doc, src_tid);
+        let mut per_parent_pos: HashMap<RecordId, usize> = HashMap::new();
+        let fallback_parent = target_doc.root_records.first().copied();
+        for (src_root_id, src_rec) in src_children {
+            let Some(parent_id) = root_id_map.get(&src_root_id).copied().or(fallback_parent) else {
+                continue;
+            };
+            let pos = per_parent_pos.entry(parent_id).or_insert(0);
+            let mut child_sub = RecordSubtree::new_empty(RecordId::new(), new_tid);
+            for (old_fid, val) in &src_rec.scalar_values {
+                if let Some(&new_fid) = child_field_map.get(old_fid) {
+                    if !val.is_null() {
+                        child_sub.scalar_values.insert(new_fid, val.clone());
+                    }
+                }
+            }
+            ops.push(Operation::Data(DataOp::InsertChildRecord {
+                parent_id,
+                collection_field: coll_fid,
+                record: child_sub,
+                index: *pos,
+            }));
+            *pos += 1;
+        }
     }
 
     ops
@@ -519,6 +583,29 @@ mod tests {
     use std::io::Write;
     use zip::write::SimpleFileOptions;
     use zip::ZipWriter;
+
+    #[test]
+    fn build_import_blocks_from_eda_plan_imports_child_records_too() {
+        use nestor_core::UndoHistory;
+
+        let (source_doc, src_ids) = build_demo_document();
+        let mut target_doc = Document::new_empty("Destino");
+
+        let ops = build_import_blocks_from_eda_plan(
+            &target_doc,
+            &source_doc,
+            &[src_ids.root_type, src_ids.item_type],
+        );
+        let mut hist = UndoHistory::new();
+        hist.apply(&mut target_doc, Operation::Batch(ops), "import-eda")
+            .unwrap();
+
+        assert_eq!(target_doc.root_records.len(), source_doc.root_records.len());
+        assert!(
+            target_doc.iter_records().count() > target_doc.root_records.len(),
+            "registros filhos selecionados também devem ser importados"
+        );
+    }
 
     #[test]
     fn csv_windows1252_decimal_comma_and_clipboard_work() {

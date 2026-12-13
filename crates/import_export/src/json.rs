@@ -29,7 +29,7 @@ use nestor_core::{
 use nestor_i18n::{fmt2, fmt4, Locale};
 use nestor_view::ViewCache;
 use serde_json::{Map, Value as JsonVal};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Limite padrão de 64 MiB para evitar alocações descontroladas na importação.
 pub const MAX_IMPORT_BYTES: usize = 64 * 1024 * 1024;
@@ -223,7 +223,23 @@ pub fn import_json(
         .ok_or_else(|| {
             ImportExportError::UnsupportedStructure(loc.strings().excel.err_json_root_empty.clone())
         })?;
-    let types_map: HashMap<TypeId, TypeDef> = type_defs.into_values().map(|t| (t.id, t)).collect();
+    let mut types_map: HashMap<TypeId, TypeDef> =
+        type_defs.into_values().map(|t| (t.id, t)).collect();
+    let mut reachable = HashSet::new();
+    let mut stack = vec![root_tid];
+    while let Some(tid) = stack.pop() {
+        if !reachable.insert(tid) {
+            continue;
+        }
+        if let Some(td) = types_map.get(&tid) {
+            for f in &td.fields {
+                if let Some(child_tid) = f.list_item_type() {
+                    stack.push(child_tid);
+                }
+            }
+        }
+    }
+    types_map.retain(|tid, _| reachable.contains(tid));
     let schema = Schema::from_types(root_tid, types_map);
 
     let mut doc = Document::from_parts(&opts.title, schema);
@@ -460,6 +476,11 @@ fn inspect_objects(objs: &[Map<String, JsonVal>], type_key: &str, ctx: &mut Infe
                 }
                 JsonVal::Array(arr) => {
                     if arr.is_empty() {
+                        if !ctx.types.contains_key(&child_type_key) {
+                            ctx.types_order.push(child_type_key.clone());
+                            ctx.types
+                                .insert(child_type_key.clone(), InferredType::default());
+                        }
                         InferredField::List(child_type_key)
                     } else if arr.iter().all(|x| matches!(x, JsonVal::Object(_))) {
                         let child_objs: Vec<Map<String, JsonVal>> =

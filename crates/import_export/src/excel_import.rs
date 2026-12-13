@@ -560,7 +560,11 @@ fn format_excel_datetime(dt: &ExcelDateTime) -> String {
     format_clean_float(dt.as_f64())
 }
 
-fn infer_column_choice(range: &Range<Data>, rows: &[usize], rel_c: usize) -> ExcelColumnTypeChoice {
+pub(crate) fn infer_column_choice(
+    range: &Range<Data>,
+    rows: &[usize],
+    rel_c: usize,
+) -> ExcelColumnTypeChoice {
     let mut saw_int = false;
     let mut saw_decimal = false;
     let mut saw_date = false;

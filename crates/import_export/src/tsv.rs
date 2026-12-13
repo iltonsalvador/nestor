@@ -576,4 +576,34 @@ mod tests {
         .unwrap();
         assert!(plan.operations.is_empty());
     }
+
+    #[test]
+    fn json_import_empty_nested_array_registers_valid_child_type() {
+        let sample = br#"[{"pedido": 10, "itens": []}]"#;
+        let (doc, _report) = import_json(
+            sample,
+            1024 * 1024,
+            &JsonImportOptions {
+                title: "teste".into(),
+                root_type_name: "Pedidos".into(),
+                skip_scalar_arrays: true,
+                locale: None,
+            },
+        )
+        .unwrap();
+
+        let root_td = doc.schema.type_def(doc.schema.root_type).unwrap();
+        let itens_field = root_td.fields.iter().find(|f| f.name == "itens");
+        assert!(
+            itens_field.is_some(),
+            "array aninhado vazio [] deve registrar coleção filha no schema"
+        );
+        if let Some(f) = itens_field {
+            if let nestor_core::FieldKind::List { item_type } = f.kind {
+                assert!(doc.schema.type_def(item_type).is_some());
+            } else {
+                panic!("campo itens deveria ser List");
+            }
+        }
+    }
 }
