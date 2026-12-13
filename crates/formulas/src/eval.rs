@@ -36,7 +36,7 @@ use nestor_core::{
 use nestor_format::{apply_custom_format, localized_to_canonical, NumberLocale};
 use nestor_i18n::Locale;
 use std::collections::{HashMap, HashSet};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 /// Abstração de visibilidade (desacopla `nestor-formulas` de `nestor-view`).
 ///
@@ -73,6 +73,10 @@ impl VisibilityScope for AllRecordsScope {
     }
 }
 
+type ParentScopeKey = Option<(RecordId, FieldId)>;
+type LookupIndexMap = HashMap<LookupKey, Vec<usize>>;
+type SiblingPosMap = HashMap<RecordId, usize>;
+
 #[derive(Clone, Debug)]
 struct EvalCacheState {
     dag: DependencyGraph,
@@ -82,8 +86,11 @@ struct EvalCacheState {
     override_exprs: HashMap<CellAddress, (TypeId, String, CompiledExpr)>,
     override_addrs: HashSet<CellAddress>,
     values: HashMap<CellAddress, EvalValue>,
-    records_by_type: HashMap<TypeId, Vec<RecordId>>,
-    lookup_indexes: HashMap<(TypeId, FieldId), HashMap<LookupKey, Vec<usize>>>,
+    records_by_type: HashMap<TypeId, Arc<Vec<RecordId>>>,
+    lookup_indexes: HashMap<(TypeId, FieldId), Arc<LookupIndexMap>>,
+    all_agg_cache: HashMap<(FuncId, TypeId, FieldId), EvalValue>,
+    sibling_positions: HashMap<ParentScopeKey, Arc<SiblingPosMap>>,
+    running_sum_cache: HashMap<(ParentScopeKey, FieldId), Arc<Vec<EvalValue>>>,
     volatile_date: NaiveDate,
     volatile_time_secs: u32,
 }
@@ -101,6 +108,9 @@ impl Default for EvalCacheState {
             values: HashMap::new(),
             records_by_type: HashMap::new(),
             lookup_indexes: HashMap::new(),
+            all_agg_cache: HashMap::new(),
+            sibling_positions: HashMap::new(),
+            running_sum_cache: HashMap::new(),
             volatile_date: d,
             volatile_time_secs: s,
         }
@@ -157,6 +167,9 @@ impl EvalCache {
         st.values.clear();
         st.records_by_type.clear();
         st.lookup_indexes.clear();
+        st.all_agg_cache.clear();
+        st.sibling_positions.clear();
+        st.running_sum_cache.clear();
         st.schema_built = true;
     }
 
@@ -175,6 +188,10 @@ impl EvalCache {
             st.values.retain(|addr, _| {
                 !volatile_cols.contains(&addr.field_id) && !trans.contains(&addr.field_id)
             });
+            st.all_agg_cache
+                .retain(|&(_, _, fid), _| !volatile_cols.contains(&fid) && !trans.contains(&fid));
+            st.running_sum_cache
+                .retain(|&(_, fid), _| !volatile_cols.contains(&fid) && !trans.contains(&fid));
         }
     }
 
@@ -212,6 +229,9 @@ impl EvalCache {
         if !inv.touched_collections.is_empty() {
             st.records_by_type.clear();
             st.lookup_indexes.clear();
+            st.sibling_positions.clear();
+            st.running_sum_cache.clear();
+            st.all_agg_cache.clear();
         } else {
             for &fid in &inv.touched_fields {
                 st.lookup_indexes.retain(|(_, kfid), _| *kfid != fid);
@@ -286,6 +306,13 @@ impl EvalCache {
 
         // Remove overrides alterados para recompilação preguiçosa e invalida cache de valores afetados.
         let affected_set: HashSet<FieldId> = all_affected_fields.iter().copied().collect();
+        if overrides_touched {
+            st.all_agg_cache.clear();
+            st.running_sum_cache.clear();
+        } else if !affected_set.is_empty() {
+            st.all_agg_cache
+                .retain(|&(_, _, fid), _| !affected_set.contains(&fid));
+        }
         for &rid in &inv.touched_records {
             for &fid in &inv.touched_fields {
                 st.override_exprs.remove(&CellAddress::new(rid, fid));
@@ -341,16 +368,60 @@ impl EvalCache {
                 .get(fid)
                 .is_some_and(|(tid, _, _)| !touched_types.contains(tid))
         });
+        let has_override_descendant = doc.schema.types.len() > 1
+            && st
+                .override_addrs
+                .iter()
+                .any(|a| affected_set.contains(&a.field_id));
+        let any_global_or_sibling_affected = affected_set
+            .iter()
+            .any(|fid| sibling_pos_fids.contains(fid));
 
-        st.values.retain(|addr, _| {
-            if !affected_set.contains(&addr.field_id) {
-                return true;
+        if inv.touched_collections.is_empty() && !affected_set.is_empty() {
+            if !any_global_or_sibling_affected && !has_descendant_dependent {
+                let touched_roots: HashSet<RecordId> = touched_ancestors
+                    .iter()
+                    .filter_map(|&rid| doc.root_ancestor(rid))
+                    .collect();
+                st.running_sum_cache.retain(|&(parent_opt, fid), _| {
+                    if !affected_set.contains(&fid) {
+                        return true;
+                    }
+                    match parent_opt {
+                        Some((pid, _)) => doc
+                            .root_ancestor(pid)
+                            .is_some_and(|r| !touched_roots.contains(&r)),
+                        None => false,
+                    }
+                });
+            } else {
+                st.running_sum_cache
+                    .retain(|&(_, fid), _| !affected_set.contains(&fid));
             }
-            if sibling_pos_fids.contains(&addr.field_id) || has_descendant_dependent {
-                return false;
+        }
+
+        if inv.touched_collections.is_empty()
+            && !any_global_or_sibling_affected
+            && !has_descendant_dependent
+            && !has_override_descendant
+            && touched_ancestors.len() <= 64
+        {
+            for &rid in &touched_ancestors {
+                for &fid in &affected_set {
+                    st.values.remove(&CellAddress::new(rid, fid));
+                }
             }
-            !touched_ancestors.contains(&addr.record_id)
-        });
+        } else {
+            st.values.retain(|addr, _| {
+                if !affected_set.contains(&addr.field_id) {
+                    return true;
+                }
+                if sibling_pos_fids.contains(&addr.field_id) || has_descendant_dependent {
+                    return false;
+                }
+                !touched_ancestors.contains(&addr.record_id)
+            });
+        }
 
         all_affected_fields
             .into_iter()
@@ -369,6 +440,52 @@ impl EvalCache {
             all.insert(fid);
         }
         st.values.retain(|addr, _| !all.contains(&addr.field_id));
+        st.running_sum_cache
+            .retain(|&(_, fid), _| !all.contains(&fid));
+        st.all_agg_cache
+            .retain(|&(_, _, fid), _| !all.contains(&fid));
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn has_cached_all_agg(&self) -> bool {
+        !self
+            .inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .all_agg_cache
+            .is_empty()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn has_cached_running_sum(&self) -> bool {
+        !self
+            .inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .running_sum_cache
+            .is_empty()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn cached_value_count(&self) -> usize {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values
+            .len()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn has_cached_value(&self, addr: &CellAddress) -> bool {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values
+            .contains_key(addr)
     }
 
     /// Avalia uma célula usando cache de leitura compartilhada primeiro.
@@ -404,6 +521,8 @@ impl EvalCache {
         if st.last_is_en != Some(is_en) {
             st.values.clear();
             st.lookup_indexes.clear();
+            st.all_agg_cache.clear();
+            st.running_sum_cache.clear();
             st.last_is_en = Some(is_en);
         }
         let mut stack = Vec::with_capacity(8);
@@ -510,7 +629,7 @@ fn eval_expr(
         } => {
             let rids = ensure_records_by_type(st, doc, *target_type);
             let mut out = Vec::with_capacity(rids.len());
-            for rid in rids {
+            for &rid in rids.iter() {
                 out.push(eval_cell_inner(
                     st,
                     doc,
@@ -724,16 +843,17 @@ fn ensure_records_by_type(
     st: &mut EvalCacheState,
     doc: &Document,
     target_type: TypeId,
-) -> Vec<RecordId> {
+) -> Arc<Vec<RecordId>> {
     if let Some(cached) = st.records_by_type.get(&target_type) {
-        return cached.clone();
+        return Arc::clone(cached);
     }
     let mut rids = Vec::new();
     for &root_id in &doc.root_records {
         collect_all_records_of_type_phys(doc, root_id, target_type, &mut rids);
     }
-    st.records_by_type.insert(target_type, rids.clone());
-    rids
+    let arc = Arc::new(rids);
+    st.records_by_type.insert(target_type, Arc::clone(&arc));
+    arc
 }
 
 fn collect_all_records_of_type_phys(
@@ -767,13 +887,13 @@ fn ensure_lookup_index(
     key_field: FieldId,
     is_en: bool,
     stack: &mut Vec<CellAddress>,
-) -> HashMap<LookupKey, Vec<usize>> {
+) -> Arc<LookupIndexMap> {
     if let Some(idx) = st.lookup_indexes.get(&(target_type, key_field)) {
-        return idx.clone();
+        return Arc::clone(idx);
     }
     let rids = ensure_records_by_type(st, doc, target_type);
     let mut index: HashMap<LookupKey, Vec<usize>> = HashMap::with_capacity(rids.len());
-    for (pos, rid) in rids.into_iter().enumerate() {
+    for (pos, &rid) in rids.iter().enumerate() {
         let val = eval_cell_inner(
             st,
             doc,
@@ -786,9 +906,10 @@ fn ensure_lookup_index(
             index.entry(key).or_default().push(pos);
         }
     }
+    let arc = Arc::new(index);
     st.lookup_indexes
-        .insert((target_type, key_field), index.clone());
-    index
+        .insert((target_type, key_field), Arc::clone(&arc));
+    arc
 }
 
 fn eval_binary(op: BinaryOp, left: EvalValue, right: EvalValue, is_en: bool) -> EvalValue {
@@ -1099,6 +1220,30 @@ fn eval_call(
                     | FuncId::CountNumVisible
                     | FuncId::DistinctVisible
             );
+            if !visible_only && args.len() == 1 {
+                if let Some((tid, fid)) = all_expr_ids(&args[0]) {
+                    if let Some(cached) = st.all_agg_cache.get(&(func, tid, fid)) {
+                        return cached.clone();
+                    }
+                    let rids = ensure_records_by_type(st, doc, tid);
+                    let mut items = Vec::with_capacity(rids.len());
+                    for &rid in rids.iter() {
+                        items.push(eval_cell_inner(
+                            st,
+                            doc,
+                            scope,
+                            CellAddress::new(rid, fid),
+                            is_en,
+                            stack,
+                        ));
+                    }
+                    let res = eval_agg(func, &items);
+                    if !matches!(res, EvalValue::Error(FormulaError::Cycle)) {
+                        st.all_agg_cache.insert((func, tid, fid), res.clone());
+                    }
+                    return res;
+                }
+            }
             let mut items = Vec::new();
             for a in args {
                 let v =
@@ -1117,7 +1262,6 @@ fn eval_call(
             eval_single_cond_agg(st, doc, scope, record_id, func, args, is_en, stack)
         }
         FuncId::CountIf => {
-            let list = eval_as_list(st, doc, scope, record_id, &args[0], is_en, stack);
             let crit = eval_expr(st, doc, scope, record_id, &args[1], is_en, stack);
             if let EvalValue::Error(e) = crit {
                 return EvalValue::Error(e);
@@ -1129,6 +1273,7 @@ fn eval_call(
                     return EvalValue::Number(Decimal::from_i64(cnt));
                 }
             }
+            let list = eval_as_list(st, doc, scope, record_id, &args[0], is_en, stack);
             let matcher = CriteriaMatcher::from_eval(&crit, is_en);
             let cnt = list.iter().filter(|v| matcher.matches(v)).count() as i64;
             EvalValue::Number(Decimal::from_i64(cnt))
@@ -1544,6 +1689,79 @@ fn eval_single_cond_agg(
     is_en: bool,
     stack: &mut Vec<CellAddress>,
 ) -> EvalValue {
+    // Fast path via lookup_indexes antes de materializar listas para `TUDO(...)` (`[D04]`).
+    if args.len() == 2 {
+        if let Some((tid, fid)) = all_expr_ids(&args[0]) {
+            let crit = eval_expr(st, doc, scope, record_id, &args[1], is_en, stack);
+            if let EvalValue::Error(e) = crit {
+                return EvalValue::Error(e);
+            }
+            if let Some(key) = exact_eq_key(&crit) {
+                let index = ensure_lookup_index(st, doc, scope, tid, fid, is_en, stack);
+                let rids = ensure_records_by_type(st, doc, tid);
+                let mut selected = Vec::new();
+                if let Some(pos_list) = index.get(&key) {
+                    selected.reserve(pos_list.len());
+                    for &pos in pos_list {
+                        if let Some(&rid) = rids.get(pos) {
+                            let v = eval_cell_inner(
+                                st,
+                                doc,
+                                scope,
+                                CellAddress::new(rid, fid),
+                                is_en,
+                                stack,
+                            );
+                            if let EvalValue::Error(e) = v {
+                                return EvalValue::Error(e);
+                            }
+                            selected.push(v);
+                        }
+                    }
+                }
+                return match func {
+                    FuncId::SumIf => eval_agg(FuncId::Sum, &selected),
+                    FuncId::AverageIf => eval_agg(FuncId::Average, &selected),
+                    _ => EvalValue::Error(FormulaError::Value),
+                };
+            }
+        }
+    } else if args.len() >= 3 {
+        if let (Some((s_tid, s_fid)), Some((c_tid, c_fid))) =
+            (all_expr_ids(&args[0]), all_expr_ids(&args[1]))
+        {
+            if s_tid == c_tid {
+                let crit = eval_expr(st, doc, scope, record_id, &args[2], is_en, stack);
+                if let EvalValue::Error(e) = crit {
+                    return EvalValue::Error(e);
+                }
+                if let Some(key) = exact_eq_key(&crit) {
+                    return eval_indexed_cond_agg(
+                        st, doc, scope, func, c_tid, c_fid, s_fid, &key, is_en, stack,
+                    );
+                }
+            }
+        } else if let (Some((c_tid, c_fid)), None, Some((s_tid, s_fid))) = (
+            all_expr_ids(&args[0]),
+            all_expr_ids(&args[1]),
+            all_expr_ids(&args[2]),
+        ) {
+            if c_tid == s_tid {
+                let crit = eval_expr(st, doc, scope, record_id, &args[1], is_en, stack);
+                if let EvalValue::Error(e) = crit {
+                    return EvalValue::Error(e);
+                }
+                if !matches!(crit, EvalValue::List(_)) {
+                    if let Some(key) = exact_eq_key(&crit) {
+                        return eval_indexed_cond_agg(
+                            st, doc, scope, func, c_tid, c_fid, s_fid, &key, is_en, stack,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     // Suporta 2 args: SOMASE(lista; critério)
     // e 3 args em ambas ordens: SOMASE(lista_soma; lista_critério; critério) ou SOMASE(lista_critério; critério; lista_soma).
     let (sum_list, crit_list, crit_val) = if args.len() == 2 {
@@ -1593,6 +1811,47 @@ fn eval_single_cond_agg(
         }
         if matcher.matches(&crit_list[i]) {
             selected.push(sum_list[i].clone());
+        }
+    }
+    match func {
+        FuncId::SumIf => eval_agg(FuncId::Sum, &selected),
+        FuncId::AverageIf => eval_agg(FuncId::Average, &selected),
+        _ => EvalValue::Error(FormulaError::Value),
+    }
+}
+
+fn eval_indexed_cond_agg(
+    st: &mut EvalCacheState,
+    doc: &Document,
+    scope: &dyn VisibilityScope,
+    func: FuncId,
+    target_type: TypeId,
+    crit_field: FieldId,
+    sum_field: FieldId,
+    key: &LookupKey,
+    is_en: bool,
+    stack: &mut Vec<CellAddress>,
+) -> EvalValue {
+    let index = ensure_lookup_index(st, doc, scope, target_type, crit_field, is_en, stack);
+    let rids = ensure_records_by_type(st, doc, target_type);
+    let mut selected = Vec::new();
+    if let Some(pos_list) = index.get(key) {
+        selected.reserve(pos_list.len());
+        for &pos in pos_list {
+            if let Some(&rid) = rids.get(pos) {
+                let v = eval_cell_inner(
+                    st,
+                    doc,
+                    scope,
+                    CellAddress::new(rid, sum_field),
+                    is_en,
+                    stack,
+                );
+                if let EvalValue::Error(e) = v {
+                    return EvalValue::Error(e);
+                }
+                selected.push(v);
+            }
         }
     }
     match func {
@@ -2186,6 +2445,27 @@ fn eval_stats_fn(
     }
 }
 
+fn ensure_sibling_positions(
+    st: &mut EvalCacheState,
+    doc: &Document,
+    parent_opt: ParentScopeKey,
+) -> Arc<SiblingPosMap> {
+    if let Some(cached) = st.sibling_positions.get(&parent_opt) {
+        return Arc::clone(cached);
+    }
+    let siblings: &[RecordId] = match parent_opt {
+        Some((pid, fid)) => doc.record(pid).map(|p| p.children(fid)).unwrap_or(&[]),
+        None => &doc.root_records,
+    };
+    let mut map = HashMap::with_capacity(siblings.len());
+    for (i, &rid) in siblings.iter().enumerate() {
+        map.insert(rid, i);
+    }
+    let arc = Arc::new(map);
+    st.sibling_positions.insert(parent_opt, Arc::clone(&arc));
+    arc
+}
+
 fn eval_positional_fn(
     st: &mut EvalCacheState,
     doc: &Document,
@@ -2196,24 +2476,45 @@ fn eval_positional_fn(
     is_en: bool,
     stack: &mut Vec<CellAddress>,
 ) -> EvalValue {
-    let Some((parent_opt, idx)) = doc.record_position_in_parent(record_id) else {
+    let Some(rec) = doc.record(record_id) else {
         return EvalValue::Error(FormulaError::Ref);
     };
-    let siblings: &[RecordId] = match parent_opt {
-        Some((pid, fid)) => doc.record(pid).map(|p| p.children(fid)).unwrap_or(&[]),
-        None => &doc.root_records,
+    let parent_opt = rec.parent;
+    let pos_map = ensure_sibling_positions(st, doc, parent_opt);
+    let Some(&idx) = pos_map.get(&record_id) else {
+        return EvalValue::Error(FormulaError::Ref);
     };
     match func {
         FuncId::RowNum => EvalValue::Number(Decimal::from_i64((idx + 1) as i64)),
-        FuncId::Siblings => EvalValue::Number(Decimal::from_i64(siblings.len() as i64)),
+        FuncId::Siblings => EvalValue::Number(Decimal::from_i64(pos_map.len() as i64)),
         FuncId::RunningSum => {
             let Some(CompiledExpr::Ref(FieldRef::SameRow(fid))) = args.first() else {
                 return EvalValue::Error(FormulaError::Value);
             };
             let target_fid = *fid;
-            let sib_ids: Vec<RecordId> = siblings[..=idx].to_vec();
+            if let Some(prefix) = st.running_sum_cache.get(&(parent_opt, target_fid)) {
+                return prefix
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or(EvalValue::Error(FormulaError::Ref));
+            }
+            let siblings: Vec<RecordId> = match parent_opt {
+                Some((pid, cfid)) => doc
+                    .record(pid)
+                    .map(|p| p.children(cfid))
+                    .unwrap_or(&[])
+                    .to_vec(),
+                None => doc.root_records.clone(),
+            };
+            let mut prefix = Vec::with_capacity(siblings.len());
             let mut sum = Decimal::ZERO;
-            for sid in sib_ids {
+            let mut sticky_err: Option<EvalValue> = None;
+            let mut had_circular = false;
+            for sid in siblings {
+                if let Some(err) = &sticky_err {
+                    prefix.push(err.clone());
+                    continue;
+                }
                 let v = eval_cell_inner(
                     st,
                     doc,
@@ -2223,18 +2524,42 @@ fn eval_positional_fn(
                     stack,
                 );
                 match v {
-                    EvalValue::Error(e) => return EvalValue::Error(e),
-                    EvalValue::Null => {}
-                    EvalValue::Number(d) => {
-                        let Ok(next) = sum.checked_add(d) else {
-                            return EvalValue::Error(FormulaError::Num);
-                        };
-                        sum = next;
+                    EvalValue::Error(e) => {
+                        if matches!(e, FormulaError::Cycle) {
+                            had_circular = true;
+                        }
+                        let err = EvalValue::Error(e);
+                        sticky_err = Some(err.clone());
+                        prefix.push(err);
                     }
-                    _ => return EvalValue::Error(FormulaError::Type),
+                    EvalValue::Null => prefix.push(EvalValue::Number(sum)),
+                    EvalValue::Number(d) => match sum.checked_add(d) {
+                        Ok(next) => {
+                            sum = next;
+                            prefix.push(EvalValue::Number(sum));
+                        }
+                        Err(_) => {
+                            let err = EvalValue::Error(FormulaError::Num);
+                            sticky_err = Some(err.clone());
+                            prefix.push(err);
+                        }
+                    },
+                    _ => {
+                        let err = EvalValue::Error(FormulaError::Type);
+                        sticky_err = Some(err.clone());
+                        prefix.push(err);
+                    }
                 }
             }
-            EvalValue::Number(sum)
+            let out = prefix
+                .get(idx)
+                .cloned()
+                .unwrap_or(EvalValue::Error(FormulaError::Ref));
+            if !had_circular {
+                st.running_sum_cache
+                    .insert((parent_opt, target_fid), Arc::new(prefix));
+            }
+            out
         }
         _ => EvalValue::Error(FormulaError::Value),
     }

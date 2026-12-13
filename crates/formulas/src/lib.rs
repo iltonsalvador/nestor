@@ -1166,4 +1166,176 @@ mod tests {
             EvalValue::Text("12.5".to_string())
         );
     }
+
+    #[test]
+    fn eval_cache_lookup_agg_running_sum_and_targeted_invalidation_d04() {
+        use nestor_core::{DataOp, Operation, UndoHistory};
+
+        let mut doc = Document::new_empty("PerfD04");
+        let root_tid = doc.schema.root_type;
+
+        let cat_f = FieldDef::scalar("Categoria", ScalarKind::Text);
+        let cat_fid = cat_f.id;
+        let val_f = FieldDef::scalar("Valor", ScalarKind::Number);
+        let val_fid = val_f.id;
+        let cnt_f = FieldDef::scalar("QtdCat", ScalarKind::Number);
+        let cnt_fid = cnt_f.id;
+        let sumif_f = FieldDef::scalar("SomaCat", ScalarKind::Number);
+        let sumif_fid = sumif_f.id;
+        let avgif_f = FieldDef::scalar("MediaCatExcel", ScalarKind::Number);
+        let avgif_fid = avgif_f.id;
+        let allsum_f = FieldDef::scalar("TotalGeral", ScalarKind::Number);
+        let allsum_fid = allsum_f.id;
+        let rownum_f = FieldDef::scalar("NumReg", ScalarKind::Number);
+        let rownum_fid = rownum_f.id;
+        let sibs_f = FieldDef::scalar("Irmaos", ScalarKind::Number);
+        let sibs_fid = sibs_f.id;
+        let runsum_f = FieldDef::scalar("Acumulado", ScalarKind::Number);
+        let runsum_fid = runsum_f.id;
+        let dbl_f = FieldDef::scalar("Dobro", ScalarKind::Number);
+        let dbl_fid = dbl_f.id;
+
+        {
+            let td = doc.schema.type_def_mut(root_tid).unwrap();
+            td.fields.push(cat_f);
+            td.fields.push(val_f);
+            td.fields.push(cnt_f);
+            td.fields.push(sumif_f);
+            td.fields.push(avgif_f);
+            td.fields.push(allsum_f);
+            td.fields.push(rownum_f);
+            td.fields.push(sibs_f);
+            td.fields.push(runsum_f);
+            td.fields.push(dbl_f);
+        }
+
+        let root_name = doc.schema.type_def(root_tid).unwrap().name.clone();
+        let dag0 = DependencyGraph::from_schema(&doc.schema);
+        let f_cnt = format!("=CONT.SE(TUDO({root_name}[Categoria]); [Categoria])");
+        let f_sumif =
+            format!("=SOMASE(TUDO({root_name}[Valor]); TUDO({root_name}[Categoria]); [Categoria])");
+        let f_avgif = format!(
+            "=MÉDIASE(TUDO({root_name}[Categoria]); [Categoria]; TUDO({root_name}[Valor]))"
+        );
+        let f_allsum = format!("=SOMA(TUDO({root_name}[Valor]))");
+        let formulas: Vec<(FieldId, &str)> = vec![
+            (cnt_fid, &f_cnt),
+            (sumif_fid, &f_sumif),
+            (avgif_fid, &f_avgif),
+            (allsum_fid, &f_allsum),
+            (rownum_fid, "=NUM.REG()"),
+            (sibs_fid, "=QTD.IRMÃOS()"),
+            (runsum_fid, "=ACUMULADO([Valor])"),
+            (dbl_fid, "=[Valor] * 2"),
+        ];
+        for (fid, src) in formulas {
+            let comp = compile_user_formula(
+                src,
+                root_tid,
+                Some(fid),
+                &doc.schema,
+                &dag0,
+                FormulaLocale::PtBr,
+            )
+            .unwrap();
+            doc.schema
+                .type_def_mut(root_tid)
+                .unwrap()
+                .field_mut(fid)
+                .unwrap()
+                .formula = Some(comp.canonical);
+        }
+
+        let n = 1_500usize;
+        for i in 0..n {
+            let mut sub = RecordSubtree::new_empty(RecordId::new(), root_tid);
+            let cat = if i % 3 == 0 { "A" } else { "B" };
+            sub.scalar_values
+                .insert(cat_fid, Value::Text(cat.to_string()));
+            sub.scalar_values.insert(
+                val_fid,
+                Value::Number(Decimal::from_i64((i % 10 + 1) as i64)),
+            );
+            doc.insert_subtree_at(None, i, sub);
+        }
+
+        let mut hist = UndoHistory::new();
+        let cache = EvalCache::new(&doc);
+        let scope = AllRecordsScope;
+
+        let r0 = doc.root_records[0]; // cat A (500 records)
+        let r_mid = doc.root_records[749];
+        let r_last = doc.root_records[n - 1];
+
+        // Evaluate all rows on Acumulado, Dobro, NumReg, Irmaos, SumIf, CountIf, AverageIf, AllSum
+        for &rid in &doc.root_records {
+            let _ = cache.eval_cell(&doc, &scope, CellAddress::new(rid, dbl_fid), false);
+            let _ = cache.eval_cell(&doc, &scope, CellAddress::new(rid, runsum_fid), false);
+        }
+        assert_eq!(
+            cache.eval_cell(&doc, &scope, CellAddress::new(r0, cnt_fid), false),
+            EvalValue::Number(Decimal::from_i64(500))
+        );
+        // 1500/10 = 150 cycles of (1..=10) = 150 * 55 = 8250
+        assert_eq!(
+            cache.eval_cell(&doc, &scope, CellAddress::new(r_last, allsum_fid), false),
+            EvalValue::Number(Decimal::from_i64(8250))
+        );
+        assert_eq!(
+            cache.eval_cell(&doc, &scope, CellAddress::new(r_last, runsum_fid), false),
+            EvalValue::Number(Decimal::from_i64(8250))
+        );
+        assert_eq!(
+            cache.eval_cell(&doc, &scope, CellAddress::new(r_mid, rownum_fid), false),
+            EvalValue::Number(Decimal::from_i64(750))
+        );
+        assert_eq!(
+            cache.eval_cell(&doc, &scope, CellAddress::new(r_mid, sibs_fid), false),
+            EvalValue::Number(Decimal::from_i64(1500))
+        );
+
+        let r0_sum_before = cache.eval_cell(&doc, &scope, CellAddress::new(r0, sumif_fid), false);
+        let r0_avg_before = cache.eval_cell(&doc, &scope, CellAddress::new(r0, avgif_fid), false);
+        let EvalValue::Number(s0) = r0_sum_before else {
+            panic!("esperado número em SOMASE: {r0_sum_before:?}");
+        };
+        let EvalValue::Number(a0) = r0_avg_before else {
+            panic!("esperado número em MÉDIASE: {r0_avg_before:?}");
+        };
+        assert_eq!(s0.div_rounded(Decimal::from_i64(500), 12).unwrap(), a0);
+
+        // Cache stats: all_agg_cache / running_sum_cache / sibling_positions ativos
+        assert!(cache.has_cached_all_agg());
+        assert!(cache.has_cached_running_sum());
+
+        // Edição pontual em r0 invalida r0, AllSum e RunningSum, preservando Dobro dos outros 1499 registros
+        let dbl_r_last_addr = CellAddress::new(r_last, dbl_fid);
+        let dbl_before = cache.cached_value_count();
+        let inv = hist
+            .apply(
+                &mut doc,
+                Operation::Data(DataOp::SetCellValue {
+                    address: CellAddress::new(r0, val_fid),
+                    value: Value::Number(Decimal::from_i64(101)), // era 1 (+100)
+                }),
+                "Add 100",
+            )
+            .unwrap();
+        cache.invalidate_on_change(&doc, &inv);
+
+        assert!(cache.has_cached_value(&dbl_r_last_addr));
+        assert!(dbl_before >= n);
+        assert_eq!(
+            cache.eval_cell(&doc, &scope, CellAddress::new(r_last, allsum_fid), false),
+            EvalValue::Number(Decimal::from_i64(8350))
+        );
+        assert_eq!(
+            cache.eval_cell(&doc, &scope, CellAddress::new(r_last, runsum_fid), false),
+            EvalValue::Number(Decimal::from_i64(8350))
+        );
+        assert_eq!(
+            cache.eval_cell(&doc, &scope, CellAddress::new(r0, sumif_fid), false),
+            EvalValue::Number(s0.checked_add(Decimal::from_i64(100)).unwrap())
+        );
+    }
 }
