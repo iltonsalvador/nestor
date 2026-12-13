@@ -884,6 +884,7 @@ pub struct ErrorStrings {
     pub ie_io: String,
     pub op_record_not_found: String,
     pub op_schema: String,
+    pub op_unique_violation: String,
     pub op_invalid: String,
 }
 

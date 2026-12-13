@@ -579,6 +579,7 @@
     "ie_io": "erreur d'E/S : {0}",
     "op_record_not_found": "enregistrement '{0}' introuvable",
     "op_schema": "erreur de schéma : {0}",
+    "op_unique_violation": "valeur en double '{0}' dans la colonne unique '{1}'",
     "op_invalid": "opération invalide : {0}"
   },
   "schema_defaults": {

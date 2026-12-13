@@ -579,6 +579,7 @@
     "ie_io": "I/O error: {0}",
     "op_record_not_found": "record '{0}' not found",
     "op_schema": "schema error: {0}",
+    "op_unique_violation": "duplicate value '{0}' in unique column '{1}'",
     "op_invalid": "invalid operation: {0}"
   },
   "schema_defaults": {

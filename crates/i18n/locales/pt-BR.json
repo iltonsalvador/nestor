@@ -579,6 +579,7 @@
     "ie_io": "erro de entrada/saída: {0}",
     "op_record_not_found": "registro '{0}' não encontrado",
     "op_schema": "erro de schema: {0}",
+    "op_unique_violation": "valor duplicado '{0}' na coluna exclusiva '{1}'",
     "op_invalid": "operação inválida: {0}"
   },
   "schema_defaults": {

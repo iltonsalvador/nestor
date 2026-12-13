@@ -1251,6 +1251,20 @@ impl EditorApp {
         match err {
             OperationError::RecordNotFound(rid) => fmt1(&e.op_record_not_found, rid),
             OperationError::Schema(se) => fmt1(&e.op_schema, self.format_schema_error(se)),
+            OperationError::UniqueViolation {
+                type_id,
+                field_id,
+                value,
+            } => {
+                let col_name = self
+                    .document
+                    .schema
+                    .type_def(*type_id)
+                    .and_then(|td| td.field(*field_id))
+                    .map(|f| f.name.as_str())
+                    .unwrap_or("?");
+                fmt2(&e.op_unique_violation, value, col_name)
+            }
             OperationError::Invalid(s) => fmt1(&e.op_invalid, s),
         }
     }

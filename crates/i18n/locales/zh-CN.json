@@ -579,6 +579,7 @@
     "ie_io": "I/O 错误：{0}",
     "op_record_not_found": "未找到记录 '{0}'",
     "op_schema": "架构错误：{0}",
+    "op_unique_violation": "唯一列 '{1}' 中存在重复值 '{0}'",
     "op_invalid": "无效操作：{0}"
   },
   "schema_defaults": {

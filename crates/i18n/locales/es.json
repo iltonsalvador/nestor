@@ -579,6 +579,7 @@
     "ie_io": "error de E/S: {0}",
     "op_record_not_found": "registro '{0}' no encontrado",
     "op_schema": "error de esquema: {0}",
+    "op_unique_violation": "valor duplicado '{0}' en la columna única '{1}'",
     "op_invalid": "operación no válida: {0}"
   },
   "schema_defaults": {

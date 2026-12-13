@@ -31,7 +31,7 @@ use crate::schema::{
     UniquePolicy, UniqueScope,
 };
 use crate::value::{CellOverride, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -40,6 +40,12 @@ pub enum OperationError {
     RecordNotFound(RecordId),
     #[error("erro de schema: {0}")]
     Schema(#[from] SchemaError),
+    #[error("valor duplicado '{value}' na coluna exclusiva")]
+    UniqueViolation {
+        type_id: TypeId,
+        field_id: FieldId,
+        value: String,
+    },
     #[error("operação inválida: {0}")]
     Invalid(String),
 }
@@ -283,12 +289,20 @@ fn apply_forward(
     doc: &mut Document,
     op: &Operation,
 ) -> Result<(InverseAction, ChangeInvalidation), OperationError> {
+    apply_forward_inner(doc, op, false)
+}
+
+fn apply_forward_inner(
+    doc: &mut Document,
+    op: &Operation,
+    defer_uniqueness: bool,
+) -> Result<(InverseAction, ChangeInvalidation), OperationError> {
     match op {
         Operation::Batch(ops) => {
             let mut invs = Vec::with_capacity(ops.len());
             let mut total_invalidation = ChangeInvalidation::default();
             for sub in ops {
-                match apply_forward(doc, sub) {
+                match apply_forward_inner(doc, sub, true) {
                     Ok((inv, ci)) => {
                         invs.push(inv);
                         total_invalidation.merge(ci);
@@ -302,17 +316,181 @@ fn apply_forward(
                     }
                 }
             }
+            if !defer_uniqueness {
+                if let Err(e) = validate_all_enforced_uniqueness(doc) {
+                    for applied in invs.into_iter().rev() {
+                        let _ = apply_inverse(doc, &applied);
+                    }
+                    return Err(e);
+                }
+            }
             Ok((InverseAction::Batch(invs), total_invalidation))
         }
-        Operation::Data(data_op) => apply_data_forward(doc, data_op),
+        Operation::Data(data_op) => apply_data_forward(doc, data_op, defer_uniqueness),
         Operation::Schema(schema_op) => apply_schema_forward(doc, schema_op),
         Operation::Format(fmt_op) => apply_format_forward(doc, fmt_op),
     }
 }
 
+fn normalize_unique_key(val: &Value) -> Option<String> {
+    if val.is_null() {
+        return None;
+    }
+    let k = val.to_raw_string().trim().to_lowercase();
+    if k.is_empty() {
+        None
+    } else {
+        Some(k)
+    }
+}
+
+fn effective_unique_value<'a>(
+    doc: &'a Document,
+    rec: &'a crate::record::Record,
+    field_id: FieldId,
+) -> Option<&'a Value> {
+    match doc.cell_overrides.get(&CellAddress::new(rec.id, field_id)) {
+        Some(CellOverride::Literal(v)) => Some(v),
+        Some(CellOverride::Formula(_)) => None,
+        None => Some(rec.get_scalar(field_id)),
+    }
+}
+
+fn check_single_value_unique(
+    doc: &Document,
+    type_id: TypeId,
+    field_id: FieldId,
+    parent_pid: Option<RecordId>,
+    excluding_id: Option<RecordId>,
+    candidate: &Value,
+) -> Result<(), OperationError> {
+    let Some(td) = doc.schema.type_def(type_id) else {
+        return Ok(());
+    };
+    let Some(field) = td.field(field_id) else {
+        return Ok(());
+    };
+    if field.unique_policy != UniquePolicy::Enforce {
+        return Ok(());
+    }
+    let Some(cand_key) = normalize_unique_key(candidate) else {
+        return Ok(());
+    };
+    for rec in doc.iter_records().filter(|r| r.type_id == type_id) {
+        if Some(rec.id) == excluding_id {
+            continue;
+        }
+        if field.unique_scope == UniqueScope::WithinParent
+            && rec.parent.map(|(p, _)| p) != parent_pid
+        {
+            continue;
+        }
+        if let Some(val) = effective_unique_value(doc, rec, field_id) {
+            if normalize_unique_key(val).as_deref() == Some(cand_key.as_str()) {
+                return Err(OperationError::UniqueViolation {
+                    type_id,
+                    field_id,
+                    value: candidate.to_raw_string(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_subtree_uniqueness(
+    doc: &Document,
+    subtree: &RecordSubtree,
+    parent_pid: Option<RecordId>,
+    intra_seen: &mut HashMap<(FieldId, Option<RecordId>), HashSet<String>>,
+) -> Result<(), OperationError> {
+    if let Some(td) = doc.schema.type_def(subtree.type_id) {
+        for field in td.scalar_fields() {
+            if field.unique_policy != UniquePolicy::Enforce {
+                continue;
+            }
+            if let Some(val) = subtree.scalar_values.get(&field.id) {
+                if let Some(cand_key) = normalize_unique_key(val) {
+                    check_single_value_unique(
+                        doc,
+                        subtree.type_id,
+                        field.id,
+                        parent_pid,
+                        Some(subtree.id),
+                        val,
+                    )?;
+                    let scope_parent = match field.unique_scope {
+                        UniqueScope::Block => None,
+                        UniqueScope::WithinParent => parent_pid,
+                    };
+                    if !intra_seen
+                        .entry((field.id, scope_parent))
+                        .or_default()
+                        .insert(cand_key)
+                    {
+                        return Err(OperationError::UniqueViolation {
+                            type_id: subtree.type_id,
+                            field_id: field.id,
+                            value: val.to_raw_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    for children in subtree.children.values() {
+        for child in children {
+            check_subtree_uniqueness(doc, child, Some(subtree.id), intra_seen)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_all_enforced_uniqueness(doc: &Document) -> Result<(), OperationError> {
+    let mut enforced_fields: HashMap<TypeId, Vec<(FieldId, UniqueScope)>> = HashMap::new();
+    for (tid, td) in &doc.schema.types {
+        let fields: Vec<(FieldId, UniqueScope)> = td
+            .scalar_fields()
+            .filter(|f| f.unique_policy == UniquePolicy::Enforce)
+            .map(|f| (f.id, f.unique_scope))
+            .collect();
+        if !fields.is_empty() {
+            enforced_fields.insert(*tid, fields);
+        }
+    }
+    if enforced_fields.is_empty() {
+        return Ok(());
+    }
+    let mut seen: HashMap<(FieldId, Option<RecordId>), HashSet<String>> = HashMap::new();
+    for rec in doc.iter_records() {
+        let Some(fields) = enforced_fields.get(&rec.type_id) else {
+            continue;
+        };
+        for &(fid, scope) in fields {
+            if let Some(val) = effective_unique_value(doc, rec, fid) {
+                if let Some(key) = normalize_unique_key(val) {
+                    let parent_opt = match scope {
+                        UniqueScope::Block => None,
+                        UniqueScope::WithinParent => rec.parent.map(|(p, _)| p),
+                    };
+                    if !seen.entry((fid, parent_opt)).or_default().insert(key) {
+                        return Err(OperationError::UniqueViolation {
+                            type_id: rec.type_id,
+                            field_id: fid,
+                            value: val.to_raw_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn apply_data_forward(
     doc: &mut Document,
     op: &DataOp,
+    defer_uniqueness: bool,
 ) -> Result<(InverseAction, ChangeInvalidation), OperationError> {
     match op {
         DataOp::InsertRecord { record, index } => {
@@ -320,6 +498,10 @@ fn apply_data_forward(
                 return Err(OperationError::Schema(SchemaError::TypeNotFound(
                     record.type_id,
                 )));
+            }
+            if !defer_uniqueness {
+                let mut intra_seen = HashMap::new();
+                check_subtree_uniqueness(doc, record, None, &mut intra_seen)?;
             }
             let id = record.id;
             doc.insert_subtree_at(None, *index, record.clone());
@@ -339,6 +521,10 @@ fn apply_data_forward(
         } => {
             if doc.record(*parent_id).is_none() {
                 return Err(OperationError::RecordNotFound(*parent_id));
+            }
+            if !defer_uniqueness {
+                let mut intra_seen = HashMap::new();
+                check_subtree_uniqueness(doc, record, Some(*parent_id), &mut intra_seen)?;
             }
             let id = record.id;
             doc.insert_subtree_at(
@@ -412,10 +598,39 @@ fn apply_data_forward(
             new_parent,
             new_index,
         } => {
-            let old_parent = doc
-                .record(*record_id)
-                .ok_or(OperationError::RecordNotFound(*record_id))?
-                .parent;
+            let (rec_type, old_parent) = {
+                let rec = doc
+                    .record(*record_id)
+                    .ok_or(OperationError::RecordNotFound(*record_id))?;
+                (rec.type_id, rec.parent)
+            };
+            let new_parent_pid = new_parent.map(|(p, _)| p);
+            if !defer_uniqueness && old_parent.map(|(p, _)| p) != new_parent_pid {
+                if let Some(td) = doc.schema.type_def(rec_type) {
+                    let enforced_within: Vec<FieldId> = td
+                        .scalar_fields()
+                        .filter(|f| {
+                            f.unique_policy == UniquePolicy::Enforce
+                                && f.unique_scope == UniqueScope::WithinParent
+                        })
+                        .map(|f| f.id)
+                        .collect();
+                    if let Some(rec) = doc.record(*record_id) {
+                        for fid in enforced_within {
+                            if let Some(val) = effective_unique_value(doc, rec, fid) {
+                                check_single_value_unique(
+                                    doc,
+                                    rec_type,
+                                    fid,
+                                    new_parent_pid,
+                                    Some(*record_id),
+                                    val,
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
             let old_index = detach_record(doc, *record_id, old_parent);
             attach_record(doc, *record_id, *new_parent, *new_index);
             Ok((
@@ -431,6 +646,22 @@ fn apply_data_forward(
             ))
         }
         DataOp::SetCellValue { address, value } => {
+            let (rec_type, parent_pid) = {
+                let rec = doc
+                    .record(address.record_id)
+                    .ok_or(OperationError::RecordNotFound(address.record_id))?;
+                (rec.type_id, rec.parent.map(|(p, _)| p))
+            };
+            if !defer_uniqueness && !doc.cell_overrides.contains_key(address) {
+                check_single_value_unique(
+                    doc,
+                    rec_type,
+                    address.field_id,
+                    parent_pid,
+                    Some(address.record_id),
+                    value,
+                )?;
+            }
             let rec = doc
                 .record_mut(address.record_id)
                 .ok_or(OperationError::RecordNotFound(address.record_id))?;
@@ -495,8 +726,23 @@ fn apply_data_forward(
             address,
             override_val,
         } => {
-            if doc.record(address.record_id).is_none() {
-                return Err(OperationError::RecordNotFound(address.record_id));
+            let (rec_type, parent_pid) = {
+                let rec = doc
+                    .record(address.record_id)
+                    .ok_or(OperationError::RecordNotFound(address.record_id))?;
+                (rec.type_id, rec.parent.map(|(p, _)| p))
+            };
+            if !defer_uniqueness {
+                if let CellOverride::Literal(v) = override_val {
+                    check_single_value_unique(
+                        doc,
+                        rec_type,
+                        address.field_id,
+                        parent_pid,
+                        Some(address.record_id),
+                        v,
+                    )?;
+                }
             }
             let old_override = doc.cell_overrides.insert(*address, override_val.clone());
             Ok((

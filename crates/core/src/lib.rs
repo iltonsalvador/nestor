@@ -357,4 +357,220 @@ mod tests {
         assert_eq!(f_redo.unique_policy, UniquePolicy::Enforce);
         assert_eq!(f_redo.unique_scope, UniqueScope::WithinParent);
     }
+
+    #[test]
+    fn unique_enforce_rejects_duplicates_in_direct_insert_move_override_and_batch_i01() {
+        let (mut doc, ids) = build_demo_document();
+        let mut hist = UndoHistory::new();
+
+        // 1. Escopo Block na raiz: Pedidos -> Codigo único
+        hist.apply(
+            &mut doc,
+            Operation::Schema(SchemaOp::SetFieldUniqueness {
+                type_id: ids.root_type,
+                field_id: ids.ped_num,
+                unique_policy: UniquePolicy::Enforce,
+                unique_scope: UniqueScope::Block,
+            }),
+            "Unicidade Numero",
+        )
+        .unwrap();
+
+        let p0 = doc.root_records[0];
+        let p1 = doc.root_records[1];
+        let code0 = doc.record(p0).unwrap().get_scalar(ids.ped_num).clone();
+        let code1 = doc.record(p1).unwrap().get_scalar(ids.ped_num).clone();
+        assert_ne!(code0, code1);
+
+        // SetCellValue duplicado -> erro e valor antigo preservado
+        let res = hist.apply(
+            &mut doc,
+            Operation::Data(DataOp::SetCellValue {
+                address: CellAddress::new(p1, ids.ped_num),
+                value: code0.clone(),
+            }),
+            "Dup direct",
+        );
+        assert!(
+            matches!(res, Err(OperationError::UniqueViolation { .. })),
+            "SetCellValue duplicado deve retornar UniqueViolation"
+        );
+        assert_eq!(doc.record(p1).unwrap().get_scalar(ids.ped_num), &code1);
+
+        // SetCellOverride Literal duplicado -> erro
+        let res_ovr = hist.apply(
+            &mut doc,
+            Operation::Data(DataOp::SetCellOverride {
+                address: CellAddress::new(p1, ids.ped_num),
+                override_val: CellOverride::Literal(code0.clone()),
+            }),
+            "Dup override",
+        );
+        assert!(
+            matches!(res_ovr, Err(OperationError::UniqueViolation { .. })),
+            "SetCellOverride duplicado deve retornar UniqueViolation"
+        );
+
+        // InsertRecord duplicado -> erro e contagem preservada
+        let before_roots = doc.root_records.len();
+        let mut dup_sub = RecordSubtree::new_empty(RecordId::new(), ids.root_type);
+        dup_sub.scalar_values.insert(ids.ped_num, code0.clone());
+        let res_ins = hist.apply(
+            &mut doc,
+            Operation::Data(DataOp::InsertRecord {
+                record: dup_sub,
+                index: before_roots,
+            }),
+            "Dup insert",
+        );
+        assert!(res_ins.is_err(), "InsertRecord duplicado deve falhar");
+        assert_eq!(doc.root_records.len(), before_roots);
+
+        // Múltiplos Null são permitidos mesmo com Enforce
+        hist.apply(
+            &mut doc,
+            Operation::Data(DataOp::SetCellValue {
+                address: CellAddress::new(p0, ids.ped_num),
+                value: Value::Null,
+            }),
+            "Null 0",
+        )
+        .unwrap();
+        hist.apply(
+            &mut doc,
+            Operation::Data(DataOp::SetCellValue {
+                address: CellAddress::new(p1, ids.ped_num),
+                value: Value::Null,
+            }),
+            "Null 1",
+        )
+        .unwrap();
+        hist.undo(&mut doc).unwrap();
+        hist.undo(&mut doc).unwrap();
+
+        // Batch com swap válido (p0: code0->code1, p1: code1->code0) é permitido
+        hist.apply(
+            &mut doc,
+            Operation::Batch(vec![
+                Operation::Data(DataOp::SetCellValue {
+                    address: CellAddress::new(p0, ids.ped_num),
+                    value: code1.clone(),
+                }),
+                Operation::Data(DataOp::SetCellValue {
+                    address: CellAddress::new(p1, ids.ped_num),
+                    value: code0.clone(),
+                }),
+            ]),
+            "Swap batch",
+        )
+        .unwrap();
+        assert_eq!(doc.record(p0).unwrap().get_scalar(ids.ped_num), &code1);
+        assert_eq!(doc.record(p1).unwrap().get_scalar(ids.ped_num), &code0);
+
+        // Batch que termina com duplicata falha e faz rollback completo
+        let res_bad_batch = hist.apply(
+            &mut doc,
+            Operation::Batch(vec![
+                Operation::Data(DataOp::SetCellValue {
+                    address: CellAddress::new(p0, ids.ped_num),
+                    value: Value::Text("TEMP-UNICO".into()),
+                }),
+                Operation::Data(DataOp::SetCellValue {
+                    address: CellAddress::new(p1, ids.ped_num),
+                    value: Value::Text("TEMP-UNICO".into()),
+                }),
+            ]),
+            "Dup batch",
+        );
+        assert!(
+            matches!(res_bad_batch, Err(OperationError::UniqueViolation { .. })),
+            "Batch duplicado deve retornar UniqueViolation"
+        );
+        assert_eq!(doc.record(p0).unwrap().get_scalar(ids.ped_num), &code1);
+        assert_eq!(doc.record(p1).unwrap().get_scalar(ids.ped_num), &code0);
+
+        // 2. Escopo WithinParent em Itens -> Produto
+        let mut prod_item_a = RecordSubtree::new_empty(RecordId::new(), ids.item_type);
+        let item_a_id = prod_item_a.id;
+        prod_item_a
+            .scalar_values
+            .insert(ids.item_prod, Value::Text("SKU-UNICO".into()));
+        hist.apply(
+            &mut doc,
+            Operation::Data(DataOp::InsertChildRecord {
+                parent_id: p0,
+                collection_field: ids.ped_itens,
+                record: prod_item_a,
+                index: 0,
+            }),
+            "Item A em p0",
+        )
+        .unwrap();
+
+        let mut prod_item_b = RecordSubtree::new_empty(RecordId::new(), ids.item_type);
+        let item_b_id = prod_item_b.id;
+        prod_item_b
+            .scalar_values
+            .insert(ids.item_prod, Value::Text("SKU-UNICO".into()));
+        hist.apply(
+            &mut doc,
+            Operation::Data(DataOp::InsertChildRecord {
+                parent_id: p1,
+                collection_field: ids.ped_itens,
+                record: prod_item_b,
+                index: 0,
+            }),
+            "Item B em p1",
+        )
+        .unwrap();
+
+        hist.apply(
+            &mut doc,
+            Operation::Schema(SchemaOp::SetFieldUniqueness {
+                type_id: ids.item_type,
+                field_id: ids.item_prod,
+                unique_policy: UniquePolicy::Enforce,
+                unique_scope: UniqueScope::WithinParent,
+            }),
+            "Unicidade WithinParent",
+        )
+        .unwrap();
+
+        // Mesmo produto no mesmo pai -> InsertChildRecord rejeitado
+        let mut prod_item_c = RecordSubtree::new_empty(RecordId::new(), ids.item_type);
+        prod_item_c
+            .scalar_values
+            .insert(ids.item_prod, Value::Text("sku-unico".into()));
+        let res_child_ins = hist.apply(
+            &mut doc,
+            Operation::Data(DataOp::InsertChildRecord {
+                parent_id: p0,
+                collection_field: ids.ped_itens,
+                record: prod_item_c,
+                index: 0,
+            }),
+            "Dup child insert",
+        );
+        assert!(res_child_ins.is_err());
+
+        // MoveRecord de item_b (p1 -> p0) criaria duplicata sob p0 -> rejeitado
+        let res_move = hist.apply(
+            &mut doc,
+            Operation::Data(DataOp::MoveRecord {
+                record_id: item_b_id,
+                new_parent: Some((p0, ids.ped_itens)),
+                new_index: 0,
+            }),
+            "Dup move",
+        );
+        assert!(res_move.is_err());
+        assert_eq!(
+            doc.record(item_b_id).unwrap().parent,
+            Some((p1, ids.ped_itens))
+        );
+        assert_eq!(
+            doc.record(item_a_id).unwrap().parent,
+            Some((p0, ids.ped_itens))
+        );
+    }
 }
