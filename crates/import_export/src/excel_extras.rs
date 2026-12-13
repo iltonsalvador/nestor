@@ -410,12 +410,15 @@ pub fn extract_xlsx_comments_and_hyperlinks(path: &Path, sheet_name: &str) -> Sh
                             }
                         }
                         if rtype.contains("comments") {
-                            let clean = target.trim_start_matches("../");
-                            comment_files.push(if clean.starts_with("xl/") {
-                                clean.to_string()
-                            } else {
-                                format!("xl/{clean}")
-                            });
+                            let sheet_dir = sheet_xml
+                                .rsplit_once('/')
+                                .map(|(d, _)| d)
+                                .unwrap_or("xl/worksheets");
+                            if let Some(safe) =
+                                crate::excel_validation::safe_zip_entry_path(sheet_dir, &target)
+                            {
+                                comment_files.push(safe);
+                            }
                         } else if !id.is_empty() && !target.is_empty() {
                             rel_targets.insert(id, target);
                         }

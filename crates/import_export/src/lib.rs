@@ -30,8 +30,8 @@ pub mod json;
 pub mod tsv;
 
 pub use csv::{
-    export_csv_block, import_csv_new_document, import_csv_new_document_with_col_prefix,
-    inspect_csv, CsvExportResult, CsvPreview,
+    export_csv_block, export_csv_block_with_options, import_csv_new_document,
+    import_csv_new_document_with_col_prefix, inspect_csv, CsvExportResult, CsvPreview,
 };
 pub use excel_export::{
     export_document_to_xlsx, preflight_excel_export, sanitize_xml_text, significant_digit_count,

@@ -196,11 +196,25 @@ pub fn import_csv_new_document_with_col_prefix(
 }
 
 /// Exporta um único bloco/coleção escolhido como CSV plano, listando as relações omitidas.
+///
+/// Mantém a neutralização de fórmulas desligada por padrão (`[L02]`); utilize
+/// `export_csv_block_with_options` para habilitá-la explicitamente.
 pub fn export_csv_block(
     doc: &Document,
     cache: Option<&ViewCache>,
     target_type: TypeId,
     delimiter: char,
+) -> Result<CsvExportResult, ImportExportError> {
+    export_csv_block_with_options(doc, cache, target_type, delimiter, false)
+}
+
+/// Exporta um único bloco/coleção como CSV plano com opção explícita de neutralização de fórmulas.
+pub fn export_csv_block_with_options(
+    doc: &Document,
+    cache: Option<&ViewCache>,
+    target_type: TypeId,
+    delimiter: char,
+    neutralize_formulas: bool,
 ) -> Result<CsvExportResult, ImportExportError> {
     let td = doc
         .schema
@@ -219,7 +233,9 @@ pub fn export_csv_block(
     let mut lines = Vec::new();
     let header_line: Vec<String> = scalar_fields
         .iter()
-        .map(|f| escape_csv_cell(&f.name, delimiter))
+        .map(|f| {
+            crate::excel_validation::csv_cell_with_options(&f.name, delimiter, neutralize_formulas)
+        })
         .collect();
     lines.push(header_line.join(&delimiter.to_string()));
 
@@ -265,7 +281,11 @@ pub fn export_csv_block(
                     .to_core_value(),
             };
             let txt = format_value(&val, &resolved);
-            cells.push(escape_csv_cell(&txt, delimiter));
+            cells.push(crate::excel_validation::csv_cell_with_options(
+                &txt,
+                delimiter,
+                neutralize_formulas,
+            ));
         }
         lines.push(cells.join(&delimiter.to_string()));
     }
@@ -330,14 +350,6 @@ fn detect_delimiter(text: &str) -> char {
         ';'
     } else {
         ','
-    }
-}
-
-fn escape_csv_cell(s: &str, delim: char) -> String {
-    if s.contains(delim) || s.contains('"') || s.contains('\n') || s.contains('\r') {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s.to_string()
     }
 }
 

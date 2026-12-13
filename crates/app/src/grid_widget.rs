@@ -3399,8 +3399,8 @@ fn handle_body_pointer(
                             } else if was_active {
                                 let eval_v = app.view_cache.eval_cell_as_value(&app.document, addr);
                                 if let Value::Text(s) = eval_v {
-                                    if s.starts_with("http://") || s.starts_with("https://") {
-                                        ui.ctx().open_url(egui::OpenUrl::new_tab(s));
+                                    if nestor_format::is_safe_hyperlink_url(&s) {
+                                        ui.ctx().open_url(egui::OpenUrl::new_tab(s.trim()));
                                     }
                                 }
                             }

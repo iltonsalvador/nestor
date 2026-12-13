@@ -285,7 +285,7 @@ pub fn format_value_styled(
     match value {
         Value::Null => FormattedValue::plain(String::new()),
         Value::Text(s) => {
-            if s.starts_with("http://") || s.starts_with("https://") {
+            if is_safe_hyperlink_url(s) {
                 FormattedValue {
                     text: s.clone(),
                     is_link: true,
@@ -399,12 +399,36 @@ fn format_special(value: &Value, spec: SpecialFormat) -> FormattedValue {
             };
             FormattedValue::plain(txt)
         }
-        SpecialFormat::Url => FormattedValue {
-            text: raw,
-            is_link: true,
-            ..FormattedValue::default()
-        },
+        SpecialFormat::Url => {
+            let safe = is_safe_hyperlink_url(&raw);
+            FormattedValue {
+                text: raw,
+                is_link: safe,
+                ..FormattedValue::default()
+            }
+        }
     }
+}
+
+/// Valida estritamente URLs clicáveis permitindo apenas `http://`, `https://` e `mailto:`
+/// sem caracteres de controle (`[L02]`).
+#[must_use]
+pub fn is_safe_hyperlink_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+    {
+        return !rest.is_empty() && !rest.starts_with('/');
+    }
+    if let Some(rest) = lower.strip_prefix("mailto:") {
+        return !rest.is_empty() && !rest.starts_with('/');
+    }
+    false
 }
 
 #[must_use]
@@ -919,5 +943,34 @@ mod tests {
             NumberLocale::from_locale(Locale::Fr)
         );
         assert_eq!(NumberLocale::from_system(), NumberLocale::from_system());
+    }
+
+    #[test]
+    fn safe_hyperlink_url_allows_only_http_https_mailto_without_controls_l02() {
+        assert!(is_safe_hyperlink_url("https://example.com/a?x=1"));
+        assert!(is_safe_hyperlink_url("HTTP://example.com"));
+        assert!(is_safe_hyperlink_url("mailto:suporte@example.org"));
+
+        assert!(!is_safe_hyperlink_url("javascript:alert(1)"));
+        assert!(!is_safe_hyperlink_url("file:///etc/passwd"));
+        assert!(!is_safe_hyperlink_url("https://evil.com\nX-Injected: 1"));
+        assert!(!is_safe_hyperlink_url("http://"));
+
+        let url_col = Format {
+            special_format: Some(SpecialFormat::Url),
+            ..Format::default()
+        };
+        let bad = format_value_styled(
+            &Value::Text("javascript:alert(1)".into()),
+            &resolve_format(None, Some(&url_col), ScalarKind::Text),
+            NumberLocale::PT_BR,
+        );
+        assert!(!bad.is_link);
+        let mail = format_value_styled(
+            &Value::Text("mailto:a@b.com".into()),
+            &resolve_format(None, Some(&url_col), ScalarKind::Text),
+            NumberLocale::PT_BR,
+        );
+        assert!(mail.is_link);
     }
 }

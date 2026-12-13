@@ -97,10 +97,61 @@ pub fn validation_errors_to_csv(errors: &[ImportValidationError], delimiter: cha
 }
 
 pub(crate) fn csv_cell(s: &str, delimiter: char) -> String {
-    if s.contains(delimiter) || s.contains('"') || s.contains('\n') || s.contains('\r') {
-        format!("\"{}\"", s.replace('"', "\"\""))
+    csv_cell_with_options(s, delimiter, true)
+}
+
+pub(crate) fn csv_cell_with_options(s: &str, delimiter: char, neutralize_formulas: bool) -> String {
+    let neutralized;
+    let effective = if neutralize_formulas
+        && s.chars()
+            .next()
+            .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r'))
+    {
+        neutralized = format!("'{s}");
+        neutralized.as_str()
     } else {
-        s.to_string()
+        s
+    };
+    if effective.contains(delimiter)
+        || effective.contains('"')
+        || effective.contains('\n')
+        || effective.contains('\r')
+    {
+        format!("\"{}\"", effective.replace('"', "\"\""))
+    } else {
+        effective.to_string()
+    }
+}
+
+/// Normaliza e valida um caminho relativo dentro do pacote ZIP, bloqueando `..` escapando da raiz,
+/// bytes nulos ou prefixos de drive (`[L02]`).
+pub(crate) fn safe_zip_entry_path(base_dir: &str, target: &str) -> Option<String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    if normalized.contains(':') {
+        return None;
+    }
+    let mut stack: Vec<&str> = if normalized.starts_with('/') {
+        Vec::new()
+    } else {
+        base_dir.split('/').filter(|s| !s.is_empty()).collect()
+    };
+    for seg in normalized.trim_start_matches('/').split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop()?;
+            }
+            other => stack.push(other),
+        }
+    }
+    if stack.is_empty() {
+        None
+    } else {
+        Some(stack.join("/"))
     }
 }
 
@@ -306,12 +357,7 @@ pub(crate) fn resolve_sheet_xml_path(
                 }
                 if id.as_deref() == Some(&rid) {
                     if let Some(t) = target {
-                        let clean = t.trim_start_matches('/');
-                        return Some(if clean.starts_with("xl/") {
-                            clean.to_string()
-                        } else {
-                            format!("xl/{clean}")
-                        });
+                        return safe_zip_entry_path("xl", &t);
                     }
                 }
             }
@@ -1162,5 +1208,70 @@ mod tests {
             dt < std::time::Duration::from_secs(1),
             "giant mergeCell took {dt:?}"
         );
+    }
+
+    #[test]
+    fn csv_hardening_and_zip_path_traversal_guard_l02() {
+        use crate::csv::{export_csv_block, export_csv_block_with_options};
+        use crate::excel_merge::{merge_diffs_to_csv_localized, MergeDiffItem, MergeDiffKind};
+        use nestor_core::synthetic::build_demo_document;
+
+        // 1. Relatórios de validação e diff neutralizam fórmulas por padrão
+        let errs = vec![ImportValidationError {
+            source: "=cmd|'/C calc'!A0".into(),
+            row_1based: 2,
+            col_name: "+Col".into(),
+            raw_value: "@SUM(1,2)".into(),
+            reason: "-err".into(),
+            severity: ValidationSeverity::Error,
+        }];
+        let err_csv = validation_errors_to_csv_localized(&errs, ';', Locale::PtBr);
+        assert!(err_csv.contains("'=cmd|'/C calc'!A0"));
+        assert!(err_csv.contains("'+Col"));
+        assert!(err_csv.contains("'@SUM(1,2)"));
+        assert!(err_csv.contains("'-err"));
+
+        let diffs = vec![MergeDiffItem {
+            block_name: "Pedido".into(),
+            row_1based: 3,
+            record_id: None,
+            col_name: "Obs".into(),
+            kind: MergeDiffKind::Update,
+            old_value: "-old".into(),
+            new_value: "=HYPERLINK(\"x\")".into(),
+        }];
+        let diff_csv = merge_diffs_to_csv_localized(&diffs, ';', Locale::PtBr);
+        assert!(diff_csv.contains("'-old"));
+        assert!(diff_csv.contains("\"'=HYPERLINK(\"\"x\"\")\""));
+
+        // 2. Exportação CSV de dados mantém neutralização desligada por padrão, mas opcional
+        let (mut doc, ids) = build_demo_document();
+        let r0 = doc.root_records[0];
+        doc.record_mut(r0)
+            .unwrap()
+            .set_scalar(ids.ped_cliente, Value::Text("=1+1".into()));
+        let default_csv = export_csv_block(&doc, None, ids.root_type, ';').unwrap();
+        assert!(default_csv.csv_text.contains(";=1+1;"));
+        let hardened_csv =
+            export_csv_block_with_options(&doc, None, ids.root_type, ';', true).unwrap();
+        assert!(hardened_csv.csv_text.contains(";'=1+1;"));
+
+        // 3. Guarda canônica contra path traversal em entradas ZIP
+        assert_eq!(
+            safe_zip_entry_path("xl", "worksheets/sheet1.xml").as_deref(),
+            Some("xl/worksheets/sheet1.xml")
+        );
+        assert_eq!(
+            safe_zip_entry_path("xl/worksheets", "../comments1.xml").as_deref(),
+            Some("xl/comments1.xml")
+        );
+        assert_eq!(
+            safe_zip_entry_path("xl", "/xl/worksheets/sheet2.xml").as_deref(),
+            Some("xl/worksheets/sheet2.xml")
+        );
+        assert!(safe_zip_entry_path("xl", "../../etc/passwd").is_none());
+        assert!(safe_zip_entry_path("xl/worksheets", "../../../secret").is_none());
+        assert!(safe_zip_entry_path("xl", "C:\\Windows\\win.ini").is_none());
+        assert!(safe_zip_entry_path("xl", "bad\0entry.xml").is_none());
     }
 }
