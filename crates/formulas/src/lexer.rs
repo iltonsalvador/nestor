@@ -323,8 +323,8 @@ pub fn tokenize(input: &str, locale: FormulaLocale) -> Result<Vec<Token>, Syntax
                 };
                 let tag_up = tag.to_ascii_uppercase();
                 i += tag.len_utf8();
-                while i < input.len() && input[i..].chars().next().unwrap().is_whitespace() {
-                    i += 1;
+                while let Some(c) = input[i..].chars().next().filter(|c| c.is_whitespace()) {
+                    i += c.len_utf8();
                 }
                 if !input[i..].starts_with('(') {
                     return Err(SyntaxError {
@@ -482,4 +482,22 @@ fn is_ident_start(c: char) -> bool {
 
 fn is_ident_cont(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '.'
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_token_handles_multibyte_whitespace_without_panic() {
+        let uuid = "00000000-0000-0000-0000-000000000000";
+        for input in [
+            format!("=@F\u{00A0}({uuid})"),
+            format!("=@C\u{00A0}({uuid})"),
+            format!("=@B\u{00A0}({uuid}, {uuid})"),
+        ] {
+            let res = tokenize(&input, FormulaLocale::PtBr);
+            assert!(res.is_ok(), "unexpected error for {input}: {res:?}");
+        }
+    }
 }

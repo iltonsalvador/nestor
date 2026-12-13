@@ -2882,7 +2882,7 @@ fn color_swatch_btn(
 
 fn parse_hex_color(raw: &str) -> Option<ColorRgba> {
     let hex = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
-    if hex.len() != 6 {
+    if hex.len() != 6 || !hex.is_ascii() {
         return None;
     }
     let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -3227,5 +3227,21 @@ fn draw_active_dialog(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
         if !open {
             app.show_import_history = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_hex_color_rejects_multibyte_utf8_without_panic() {
+        assert_eq!(parse_hex_color("€€"), None);
+        assert_eq!(parse_hex_color("中文"), None);
+        assert_eq!(parse_hex_color("#€€"), None);
+        assert_eq!(
+            parse_hex_color("#112233"),
+            Some(ColorRgba::new(0x11, 0x22, 0x33, 255))
+        );
     }
 }
