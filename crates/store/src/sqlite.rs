@@ -61,12 +61,7 @@ impl SqliteStore {
         doc: &Document,
         view: &ViewState,
     ) -> Result<(), StoreError> {
-        let mut tmp_os = path.as_os_str().to_os_string();
-        tmp_os.push(".tmp");
-        let tmp_path = PathBuf::from(tmp_os);
-        if tmp_path.exists() {
-            let _ = fs::remove_file(&tmp_path);
-        }
+        let tmp_path = nestor_core::atomic_fs::reserve_unique_temp_path(path, false)?;
 
         let write_result = (|| -> Result<(), StoreError> {
             let mut conn = Connection::open(&tmp_path)?;
@@ -283,17 +278,12 @@ impl SqliteStore {
             return Err(err);
         }
 
-        // No Windows `fs::rename` falha se o destino já existir; remove antes do rename.
-        #[cfg(target_os = "windows")]
-        {
-            if path.exists() {
-                let _ = fs::remove_file(path);
-            }
-            fs::rename(&tmp_path, path)?;
+        if let Ok(f) = fs::File::open(&tmp_path) {
+            let _ = f.sync_all();
         }
-        #[cfg(not(target_os = "windows"))]
-        {
-            fs::rename(&tmp_path, path)?;
+        if let Err(err) = nestor_core::atomic_fs::replace_file_atomic(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
         }
         Ok(())
     }

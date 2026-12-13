@@ -499,7 +499,7 @@ where
                 let mut bak_name = name.to_os_string();
                 bak_name.push(".corrupt.bak");
                 let bak_path = path.with_file_name(bak_name);
-                let _ = std::fs::rename(path, &bak_path);
+                let _ = nestor_core::atomic_fs::replace_file_atomic(path, &bak_path);
             }
             Some(T::default())
         }
@@ -519,29 +519,7 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
     json.push('\n');
 
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("data.json");
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
-
-    {
-        use std::io::Write;
-        let mut f = std::fs::File::create(&tmp_path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
-        }
-        f.write_all(json.as_bytes())?;
-        f.sync_all()?;
-    }
-
-    if let Err(err) = replace_file_atomic(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    Ok(())
+    nestor_core::atomic_fs::write_bytes_atomic(path, json.as_bytes(), true)
 }
 
 fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
@@ -555,20 +533,6 @@ fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(not(unix))]
     let _ = existed;
     Ok(())
-}
-
-fn replace_file_atomic(tmp_path: &Path, dest_path: &Path) -> std::io::Result<()> {
-    match std::fs::rename(tmp_path, dest_path) {
-        Ok(()) => Ok(()),
-        Err(err) => {
-            #[cfg(target_os = "windows")]
-            if dest_path.exists() {
-                let _ = std::fs::remove_file(dest_path);
-                return std::fs::rename(tmp_path, dest_path);
-            }
-            Err(err)
-        }
-    }
 }
 
 #[cfg(test)]
@@ -755,6 +719,15 @@ mod tests {
         assert!(!paths.settings_file().exists());
         assert!(paths.config_dir.join("settings.json.corrupt.bak").exists());
 
+        // Segunda corrupção substitui o `.corrupt.bak` já existente sem falhar
+        std::fs::write(paths.settings_file(), "{ broken twice !!!").unwrap();
+        let loaded2 = UserSettings::load_from(&paths);
+        assert_eq!(loaded2, UserSettings::default());
+        assert_eq!(
+            std::fs::read_to_string(paths.config_dir.join("settings.json.corrupt.bak")).unwrap(),
+            "{ broken twice !!!"
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -793,6 +766,34 @@ mod tests {
         assert_eq!(loaded.recent_files.len(), MAX_RECENT_FILES);
         assert_eq!(loaded.last_dialog_dir, Some(root.clone()));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_write_json_atomic_does_not_collide_or_corrupt() {
+        let root = unique_test_dir("concurrent");
+        std::fs::create_dir_all(&root).unwrap();
+        let target = root.join("settings.json");
+
+        let handles: Vec<_> = (0..6)
+            .map(|t| {
+                let target_c = target.clone();
+                std::thread::spawn(move || {
+                    for iter in 0..25 {
+                        let cfg = UserSettings {
+                            ui_zoom: 1.0 + ((t * 25 + iter) as f32) * 0.001,
+                            ..Default::default()
+                        };
+                        write_json_atomic(&target_c, &cfg).expect("concurrent atomic write ok");
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let raw = std::fs::read_to_string(&target).unwrap();
+        let _: UserSettings = serde_json::from_str(&raw).expect("valid final json");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

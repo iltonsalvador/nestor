@@ -36,7 +36,7 @@ use rust_xlsxwriter::{
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Estratégia de chave sintética quando o bloco pai não possui coluna única válida (E32–E34).
@@ -280,10 +280,7 @@ pub fn export_document_to_xlsx(
         return Err(ImportExportError::Cancelled);
     }
 
-    let tmp_path = temp_xlsx_path(dest_path);
-    if tmp_path.exists() {
-        let _ = fs::remove_file(&tmp_path);
-    }
+    let tmp_path = nestor_core::atomic_fs::reserve_unique_temp_path(dest_path, false)?;
 
     let write_res = (|| -> Result<ExcelExportResult, ImportExportError> {
         let ordered_types: Vec<(TypeId, Option<FieldId>)> = doc
@@ -688,13 +685,13 @@ pub fn export_document_to_xlsx(
 
     match write_res {
         Ok(res) => {
-            #[cfg(target_os = "windows")]
-            {
-                if dest_path.exists() {
-                    let _ = fs::remove_file(dest_path);
-                }
+            if let Ok(f) = fs::File::open(&tmp_path) {
+                let _ = f.sync_all();
             }
-            fs::rename(&tmp_path, dest_path)?;
+            if let Err(err) = nestor_core::atomic_fs::replace_file_atomic(&tmp_path, dest_path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err.into());
+            }
             Ok(res)
         }
         Err(e) => {
@@ -702,12 +699,6 @@ pub fn export_document_to_xlsx(
             Err(e)
         }
     }
-}
-
-fn temp_xlsx_path(dest: &Path) -> PathBuf {
-    let mut os = dest.as_os_str().to_os_string();
-    os.push(".tmp");
-    PathBuf::from(os)
 }
 
 fn eval_core_value(

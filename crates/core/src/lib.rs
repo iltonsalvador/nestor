@@ -21,6 +21,7 @@
 //! documento indexado em arena (`SlotMap`) e histórico transacional de undo/redo,
 //! sem depender de interface gráfica nem de SQLite (`docs/03-modelo-e-arquitetura.md`).
 
+pub mod atomic_fs;
 pub mod date;
 pub mod decimal;
 pub mod document;
