@@ -49,7 +49,6 @@ pub fn draw_title_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
 
         if title_icon_btn(
             &mut left_ui,
-            "tb_save",
             Icon::Save,
             egui::vec2(26.0, btn_h),
             &t.title_bar.save_tooltip,
@@ -63,7 +62,6 @@ pub fn draw_title_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
         }
         if title_icon_btn(
             &mut left_ui,
-            "tb_undo",
             Icon::Undo,
             egui::vec2(26.0, btn_h),
             &t.title_bar.undo_tooltip,
@@ -77,7 +75,6 @@ pub fn draw_title_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
         }
         if title_icon_btn(
             &mut left_ui,
-            "tb_redo",
             Icon::Redo,
             egui::vec2(26.0, btn_h),
             &t.title_bar.redo_tooltip,
@@ -102,7 +99,6 @@ pub fn draw_title_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
             let is_maximized = right_ui.input(|i| i.viewport().maximized.unwrap_or(false));
             if title_icon_btn(
                 &mut right_ui,
-                "tb_close",
                 Icon::Close,
                 egui::vec2(30.0, btn_h),
                 &t.title_bar.close_tooltip,
@@ -128,7 +124,6 @@ pub fn draw_title_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
             };
             if title_icon_btn(
                 &mut right_ui,
-                "tb_max",
                 max_icon,
                 egui::vec2(28.0, btn_h),
                 max_tip,
@@ -144,7 +139,6 @@ pub fn draw_title_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
             }
             if title_icon_btn(
                 &mut right_ui,
-                "tb_min",
                 Icon::Minimize,
                 egui::vec2(28.0, btn_h),
                 &t.title_bar.min_tooltip,
@@ -163,7 +157,6 @@ pub fn draw_title_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
 
         if title_pill_btn(
             &mut right_ui,
-            "tb_theme",
             Icon::Theme,
             &t.title_bar.theme_btn,
             btn_h,
@@ -172,8 +165,10 @@ pub fn draw_title_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                 &t.title_bar.theme_tooltip,
                 app.theme_mode.localized_label(t),
             ),
-            normal_fill,
-            hover_fill,
+            FillPair {
+                normal: normal_fill,
+                hover: hover_fill,
+            },
         )
         .clicked()
         {
@@ -192,14 +187,15 @@ pub fn draw_title_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
         };
         let lang_resp = title_pill_btn(
             &mut right_ui,
-            "tb_lang",
             Icon::Globe,
             app.locale.short_badge(),
             btn_h,
             pal,
             &fmt1(&t.title_bar.lang_tooltip, app.locale.native_name()),
-            lang_normal,
-            hover_fill,
+            FillPair {
+                normal: lang_normal,
+                hover: hover_fill,
+            },
         );
         if lang_resp.clicked() {
             app.open_ribbon_popover(RibbonPopoverKind::Language, lang_resp.rect.left_bottom());
@@ -211,7 +207,6 @@ pub fn draw_title_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
         };
         if title_icon_btn(
             &mut right_ui,
-            "tb_about",
             Icon::QuestionMark,
             egui::vec2(btn_h, btn_h),
             &t.title_bar.about_tooltip,
@@ -258,10 +253,38 @@ pub fn draw_title_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
     });
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Copy, Clone)]
+struct FillPair {
+    normal: egui::Color32,
+    hover: egui::Color32,
+}
+
+#[derive(Copy, Clone)]
+struct TallBtnStyle {
+    has_dropdown: bool,
+    accent: GroupAccent,
+    active: bool,
+    enabled: bool,
+}
+
+#[derive(Copy, Clone)]
+struct SmallBtnStyle {
+    icon: Option<Icon>,
+    has_dropdown: bool,
+    accent: Option<GroupAccent>,
+    active: bool,
+    min_width: f32,
+}
+
+#[derive(Copy, Clone)]
+struct TextToggleStyle {
+    bold: bool,
+    italic: bool,
+    active: bool,
+}
+
 fn title_icon_btn(
     ui: &mut egui::Ui,
-    id_salt: &str,
     icon: Icon,
     size: egui::Vec2,
     tip: &str,
@@ -294,22 +317,22 @@ fn title_icon_btn(
     let icon_size = (rect.height() * 0.56).clamp(11.0, 14.5);
     let icon_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(icon_size, icon_size));
     draw_icon(ui.painter(), icon_rect, icon, fg);
-    let _ = id_salt;
     resp.on_hover_text(tip)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn title_pill_btn(
     ui: &mut egui::Ui,
-    id_salt: &str,
     icon: Icon,
     label: &str,
     height: f32,
     pal: &Palette,
     tip: &str,
-    normal_fill: egui::Color32,
-    hover_fill: egui::Color32,
+    fills: FillPair,
 ) -> egui::Response {
+    let FillPair {
+        normal: normal_fill,
+        hover: hover_fill,
+    } = fills;
     let galley = ui.fonts(|f| {
         f.layout_no_wrap(
             label.to_string(),
@@ -340,7 +363,6 @@ fn title_pill_btn(
         galley,
         egui::Color32::WHITE,
     );
-    let _ = id_salt;
     resp.on_hover_text(tip)
 }
 
@@ -366,11 +388,13 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                         Icon::FileNew,
                         &t.ribbon.new,
                         &t.ribbon.new_tip,
-                        false,
-                        pal.group_file,
                         pal,
-                        false,
-                        true,
+                        TallBtnStyle {
+                            has_dropdown: false,
+                            accent: pal.group_file,
+                            active: false,
+                            enabled: true,
+                        },
                     )
                     .clicked()
                     {
@@ -381,11 +405,13 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                         Icon::FolderOpen,
                         &t.ribbon.open,
                         &t.ribbon.open_tip,
-                        false,
-                        pal.group_file,
                         pal,
-                        false,
-                        true,
+                        TallBtnStyle {
+                            has_dropdown: false,
+                            accent: pal.group_file,
+                            active: false,
+                            enabled: true,
+                        },
                     )
                     .clicked()
                     {
@@ -401,11 +427,13 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                         Icon::Save,
                         save_lbl,
                         &t.ribbon.save_tip,
-                        false,
-                        pal.group_file,
                         pal,
-                        true,
-                        true,
+                        TallBtnStyle {
+                            has_dropdown: false,
+                            accent: pal.group_file,
+                            active: true,
+                            enabled: true,
+                        },
                     )
                     .clicked()
                     {
@@ -420,11 +448,13 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                         Icon::ImportExport,
                         &t.ribbon.imp_exp,
                         &t.ribbon.imp_exp_tip,
-                        true,
-                        pal.group_file,
                         pal,
-                        imp_open,
-                        true,
+                        TallBtnStyle {
+                            has_dropdown: true,
+                            accent: pal.group_file,
+                            active: imp_open,
+                            enabled: true,
+                        },
                     );
                     if imp_resp.clicked() {
                         app.open_ribbon_popover(
@@ -446,11 +476,13 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                         Icon::Copy,
                         &t.ribbon.copy,
                         &t.ribbon.copy_tip,
-                        false,
-                        pal.group_clipboard,
                         pal,
-                        false,
-                        true,
+                        TallBtnStyle {
+                            has_dropdown: false,
+                            accent: pal.group_clipboard,
+                            active: false,
+                            enabled: true,
+                        },
                     )
                     .clicked()
                     {
@@ -461,11 +493,13 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                         Icon::Paste,
                         &t.ribbon.paste,
                         &t.ribbon.paste_tip,
-                        false,
-                        pal.group_clipboard,
                         pal,
-                        false,
-                        true,
+                        TallBtnStyle {
+                            has_dropdown: false,
+                            accent: pal.group_clipboard,
+                            active: false,
+                            enabled: true,
+                        },
                     )
                     .clicked()
                     {
@@ -489,12 +523,14 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                             if ribbon_text_toggle_btn(
                                 ui,
                                 &t.ribbon.bold_symbol,
-                                true,
-                                false,
                                 &t.ribbon.bold_tip,
                                 pal.group_file,
                                 pal,
-                                is_bold,
+                                TextToggleStyle {
+                                    bold: true,
+                                    italic: false,
+                                    active: is_bold,
+                                },
                             )
                             .clicked()
                             {
@@ -503,12 +539,14 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                             if ribbon_text_toggle_btn(
                                 ui,
                                 &t.ribbon.italic_symbol,
-                                false,
-                                true,
                                 &t.ribbon.italic_tip,
                                 pal.group_file,
                                 pal,
-                                is_italic,
+                                TextToggleStyle {
+                                    bold: false,
+                                    italic: true,
+                                    active: is_italic,
+                                },
                             )
                             .clicked()
                             {
@@ -610,15 +648,16 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
 
                         if ribbon_small_btn(
                             ui,
-                            Some(Icon::ClearFormat),
                             &t.ribbon.clear_format,
                             &t.ribbon.clear_format_tip,
-                            false,
-                            None,
                             pal,
-                            false,
-                            true,
-                            132.0,
+                            SmallBtnStyle {
+                                icon: Some(Icon::ClearFormat),
+                                has_dropdown: false,
+                                accent: None,
+                                active: false,
+                                min_width: 132.0,
+                            },
                         )
                         .clicked()
                         {
@@ -681,15 +720,16 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                         let wrap = resolved.as_ref().is_some_and(|r| r.wrap);
                         if ribbon_small_btn(
                             ui,
-                            Some(Icon::WrapText),
                             &t.ribbon.wrap_text,
                             &t.ribbon.wrap_text_tip,
-                            false,
-                            Some(pal.group_format),
                             pal,
-                            wrap,
-                            true,
-                            84.0,
+                            SmallBtnStyle {
+                                icon: Some(Icon::WrapText),
+                                has_dropdown: false,
+                                accent: Some(pal.group_format),
+                                active: wrap,
+                                min_width: 84.0,
+                            },
                         )
                         .clicked()
                         {
@@ -749,15 +789,16 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                             .is_some_and(|p| p.kind == RibbonPopoverKind::NumberFormat);
                         let fmt_btn = ribbon_small_btn(
                             ui,
-                            None,
                             &fmt_label,
                             &t.ribbon.fmt_tip,
-                            true,
-                            Some(pal.group_format),
                             pal,
-                            num_open,
-                            true,
-                            138.0,
+                            SmallBtnStyle {
+                                icon: None,
+                                has_dropdown: true,
+                                accent: Some(pal.group_format),
+                                active: num_open,
+                                min_width: 138.0,
+                            },
                         );
                         if fmt_btn.clicked() {
                             app.open_ribbon_popover(
@@ -769,15 +810,16 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                             ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
                             if ribbon_small_btn(
                                 ui,
-                                None,
                                 &t.ribbon.currency_symbol,
                                 &t.ribbon.num_currency,
-                                false,
-                                Some(pal.group_format),
                                 pal,
-                                is_currency,
-                                true,
-                                28.0,
+                                SmallBtnStyle {
+                                    icon: None,
+                                    has_dropdown: false,
+                                    accent: Some(pal.group_format),
+                                    active: is_currency,
+                                    min_width: 28.0,
+                                },
                             )
                             .clicked()
                             {
@@ -803,15 +845,16 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                             }
                             if ribbon_small_btn(
                                 ui,
-                                None,
                                 &t.ribbon.thousands_btn,
                                 &t.ribbon.thousands_tip,
-                                false,
-                                Some(pal.group_format),
                                 pal,
-                                is_thousands,
-                                true,
-                                32.0,
+                                SmallBtnStyle {
+                                    icon: None,
+                                    has_dropdown: false,
+                                    accent: Some(pal.group_format),
+                                    active: is_thousands,
+                                    min_width: 32.0,
+                                },
                             )
                             .clicked()
                             {
@@ -860,15 +903,16 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                         ui.spacing_mut().item_spacing = egui::vec2(3.0, 0.0);
                         if ribbon_small_btn(
                             ui,
-                            Some(Icon::CollapseAll),
                             &t.ribbon.collapse_all,
                             &t.ribbon.collapse_all_tip,
-                            false,
-                            Some(pal.group_structure),
                             pal,
-                            false,
-                            true,
-                            90.0,
+                            SmallBtnStyle {
+                                icon: Some(Icon::CollapseAll),
+                                has_dropdown: false,
+                                accent: Some(pal.group_structure),
+                                active: false,
+                                min_width: 90.0,
+                            },
                         )
                         .clicked()
                         {
@@ -878,15 +922,16 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                         }
                         if ribbon_small_btn(
                             ui,
-                            Some(Icon::ExpandAll),
                             &t.ribbon.expand_all,
                             &t.ribbon.expand_all_tip,
-                            false,
-                            Some(pal.group_structure),
                             pal,
-                            false,
-                            true,
-                            90.0,
+                            SmallBtnStyle {
+                                icon: Some(Icon::ExpandAll),
+                                has_dropdown: false,
+                                accent: Some(pal.group_structure),
+                                active: false,
+                                min_width: 90.0,
+                            },
                         )
                         .clicked()
                         {
@@ -906,15 +951,16 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                             let active = app.active_level_filter == Some(lvl);
                             if ribbon_small_btn(
                                 ui,
-                                None,
                                 &format!("{lvl}"),
                                 &fmt1(&t.ribbon.level_up_to, lvl),
-                                false,
-                                Some(pal.group_structure),
                                 pal,
-                                active,
-                                true,
-                                24.0,
+                                SmallBtnStyle {
+                                    icon: None,
+                                    has_dropdown: false,
+                                    accent: Some(pal.group_structure),
+                                    active,
+                                    min_width: 24.0,
+                                },
                             )
                             .clicked()
                             {
@@ -984,11 +1030,13 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                         Icon::Sigma,
                         &t.ribbon.totals,
                         &t.ribbon.totals_tip,
-                        true,
-                        pal.group_data,
                         pal,
-                        any_agg,
-                        true,
+                        TallBtnStyle {
+                            has_dropdown: true,
+                            accent: pal.group_data,
+                            active: any_agg,
+                            enabled: true,
+                        },
                     );
                     if totals_resp.clicked() {
                         app.open_ribbon_popover(
@@ -1003,11 +1051,13 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                         Icon::FilterClear,
                         &t.ribbon.clear_filters,
                         &t.ribbon.clear_filters_tip,
-                        false,
-                        pal.group_data,
                         pal,
-                        has_filters,
-                        has_filters,
+                        TallBtnStyle {
+                            has_dropdown: false,
+                            accent: pal.group_data,
+                            active: has_filters,
+                            enabled: has_filters,
+                        },
                     )
                     .clicked()
                     {
@@ -1024,11 +1074,13 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                         Icon::MoreDots,
                         "",
                         &t.ribbon.more_options_tip,
-                        false,
-                        pal.group_data,
                         pal,
-                        more_open,
-                        true,
+                        TallBtnStyle {
+                            has_dropdown: false,
+                            accent: pal.group_data,
+                            active: more_open,
+                            enabled: true,
+                        },
                     );
                     if more_resp.clicked() {
                         app.open_ribbon_popover(
@@ -1188,18 +1240,20 @@ fn group_sep(ui: &mut egui::Ui, pal: &Palette) {
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 fn ribbon_tall_btn(
     ui: &mut egui::Ui,
     icon: Icon,
     label: &str,
     tip: &str,
-    has_dropdown: bool,
-    accent: GroupAccent,
     pal: &Palette,
-    active: bool,
-    enabled: bool,
+    style: TallBtnStyle,
 ) -> egui::Response {
+    let TallBtnStyle {
+        has_dropdown,
+        accent,
+        active,
+        enabled,
+    } = style;
     let has_label = !label.is_empty();
     let label_font = pal.fonts.small_font();
     let galley = if has_label {
@@ -1262,19 +1316,21 @@ fn ribbon_tall_btn(
     resp.on_hover_text(tip)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn ribbon_small_btn(
     ui: &mut egui::Ui,
-    icon_opt: Option<Icon>,
     label: &str,
     tip: &str,
-    has_dropdown: bool,
-    accent_opt: Option<GroupAccent>,
     pal: &Palette,
-    active: bool,
-    enabled: bool,
-    min_width: f32,
+    style: SmallBtnStyle,
 ) -> egui::Response {
+    let SmallBtnStyle {
+        icon: icon_opt,
+        has_dropdown,
+        accent: accent_opt,
+        active,
+        min_width,
+    } = style;
+    let enabled = true;
     let accent = accent_opt.unwrap_or(pal.group_file);
     let galley =
         ui.fonts(|f| f.layout_no_wrap(label.to_string(), pal.fonts.small_font(), pal.text_primary));
@@ -1379,17 +1435,19 @@ fn ribbon_icon_btn(
     resp.on_hover_text(tip)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn ribbon_text_toggle_btn(
     ui: &mut egui::Ui,
     symbol: &str,
-    bold: bool,
-    italic: bool,
     tip: &str,
     accent: GroupAccent,
     pal: &Palette,
-    active: bool,
+    style: TextToggleStyle,
 ) -> egui::Response {
+    let TextToggleStyle {
+        bold,
+        italic,
+        active,
+    } = style;
     let size = egui::vec2(25.0, (pal.fonts.small + 11.0).max(22.0));
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let (fill, border, _, text_col) = resolve_btn_colors(&resp, accent, pal, active, true);

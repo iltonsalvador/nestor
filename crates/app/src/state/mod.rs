@@ -1,0 +1,1686 @@
+// Copyright (C) 2026 Ilton Salvador
+//
+// This file is part of nestor.
+//
+// nestor is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// nestor is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with nestor.  If not, see <https://www.gnu.org/licenses/>.
+
+//! Estado principal da aplicação e coordenação entre core, view, layout, store e IO.
+//!
+//! Orquestra `Document`, `UndoHistory`, `ViewState`, `ViewCache`, `LayoutEngine`,
+//! sessão de edição/fórmula e preferências locais sem acoplar o domínio ao `egui`.
+
+use crate::excel_ui::{ExcelExportWizardState, ExcelImportWizardState};
+use crate::fonts::UiFonts;
+use crate::formula_ui::{
+    clamp_byte_to_char_boundary, FormulaEditSession, FormulaHelpState, FormulaTarget,
+    FxBrowserState, PendingFormulaRemoval,
+};
+use crate::prefs::{AppSessionState, UserPrefs, MAX_UI_ZOOM, MIN_UI_ZOOM};
+use crate::theme::{Palette, ThemeMode};
+use nestor_core::{
+    Alignment, BoolFormat, CellAddress, CellOverride, ColorRgba, ColumnGroup, ColumnGroupId,
+    CustomFormatDef, CustomFormatId, DataOp, DateFormat, Document, FieldDef, FieldId, FieldKind,
+    Format, FormatOp, ListOption, NaiveDate, NumberFormat, Operation, OperationError, RecordId,
+    RecordSubtree, ScalarKind, SchemaError, SchemaOp, SpecialFormat, TypeDef, TypeId, UndoHistory,
+    Value,
+};
+use nestor_format::{
+    format_value_with_locale, parse_user_input, parse_user_input_with_format, resolve_format,
+    NumberLocale,
+};
+use nestor_formulas::{
+    canonical_to_display, compile_user_formula, completion_context, extract_formula_references,
+    format_click_reference, infer_formula_kind_and_format, minimal_unique_block_display,
+    remap_formula_field_id, DependencyGraph, FormulaLocale, FuncId, FuncMeta,
+};
+use nestor_i18n::{fmt1, fmt2, Locale, Translations};
+use nestor_import_export::{
+    build_import_blocks_from_eda_plan, build_paste_batch, decode_text_bytes_auto, export_csv_block,
+    export_json, import_clipboard_table_new_document, import_delimited_with_options, import_json,
+    import_profile_json, inspect_csv, inspect_excel_sources, inspect_json_with_locale,
+    parse_tsv_matrix, selection_to_tsv_with_locale, CsvPreview, ImportExportError,
+    JsonImportOptions, JsonPreview, MAX_IMPORT_BYTES,
+};
+use nestor_layout::{
+    move_visual, AnchorMemory, CellBounds, GridTarget, LayoutEngine, LeafKind, MoveDirection,
+    MAX_ROW_HEIGHT, MIN_ROW_HEIGHT, ROW_HEIGHT,
+};
+use nestor_store::{
+    detect_sync_or_network_path, DocumentLock, SqliteStore, Store, StoreError, SyncWarningKind,
+    DOCUMENT_EXTENSION,
+};
+use nestor_view::{AggKind, CellRange, FilterOp, Selection, ViewCache, ViewState};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+mod io_bridge;
+mod navigation;
+mod ops;
+
+/// Conjunto de destaque de parentesco hierárquico em memória.
+///
+/// Pré-computa `seed_ancestors` para identificar ancestrais e descendentes em `O(1)`
+/// por linha visível durante a pintura sem destacar irmãos colaterais.
+#[derive(Clone, Debug, Default)]
+pub struct RelatedHighlight {
+    seeds: HashSet<RecordId>,
+    seed_ancestors: HashSet<RecordId>,
+}
+
+impl RelatedHighlight {
+    #[must_use]
+    pub fn from_seeds(doc: &Document, seeds: impl IntoIterator<Item = RecordId>) -> Self {
+        let seeds: HashSet<RecordId> = seeds.into_iter().collect();
+        let mut seed_ancestors = HashSet::new();
+        for &sid in &seeds {
+            let mut cur = doc.record(sid).and_then(|r| r.parent.map(|(p, _)| p));
+            let mut guard = 0usize;
+            while let Some(pid) = cur {
+                if !seed_ancestors.insert(pid) {
+                    break;
+                }
+                cur = doc.record(pid).and_then(|r| r.parent.map(|(p, _)| p));
+                guard += 1;
+                if guard > 64 {
+                    break;
+                }
+            }
+        }
+        Self {
+            seeds,
+            seed_ancestors,
+        }
+    }
+
+    #[must_use]
+    pub fn contains(&self, doc: &Document, record_id: RecordId) -> bool {
+        if self.seeds.is_empty() {
+            return false;
+        }
+        if self.seeds.contains(&record_id) || self.seed_ancestors.contains(&record_id) {
+            return true;
+        }
+        let mut cur = doc.record(record_id).and_then(|r| r.parent.map(|(p, _)| p));
+        let mut guard = 0usize;
+        while let Some(pid) = cur {
+            if self.seeds.contains(&pid) {
+                return true;
+            }
+            cur = doc.record(pid).and_then(|r| r.parent.map(|(p, _)| p));
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+        }
+        false
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum EditMode {
+    Typing,
+    Editing,
+}
+
+#[derive(Clone, Debug)]
+pub struct EditSession {
+    pub address: CellAddress,
+    pub mode: EditMode,
+    pub buffer: String,
+    pub error_message: Option<String>,
+    pub request_initial_focus: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct FilterPopoverState {
+    pub field_id: FieldId,
+    pub anchor_pos: egui::Pos2,
+    pub search_text: String,
+    pub distinct_items: Vec<(String, usize)>,
+    pub empty_count: usize,
+    pub selected_distinct: HashSet<String>,
+    pub include_empty: bool,
+    pub all_selected: bool,
+    pub show_empty_parents: bool,
+    pub cond_op_idx: usize,
+    pub cond_operand: String,
+    pub cond_expanded: bool,
+    pub just_opened: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct AggPopoverState {
+    pub field_id: FieldId,
+    pub anchor_pos: egui::Pos2,
+    pub just_opened: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum ContextTarget {
+    Cell {
+        address: CellAddress,
+    },
+    RecordBar {
+        record_id: RecordId,
+        type_id: TypeId,
+    },
+    HeaderColumn {
+        type_id: TypeId,
+        field_id: FieldId,
+    },
+    HeaderBlock {
+        type_id: TypeId,
+        collection_field: Option<FieldId>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct RowResizeState {
+    pub record_id: RecordId,
+    pub start_mouse_y: f32,
+    pub start_height: i64,
+    pub current_height: i64,
+    pub guide_x_start: f32,
+    pub guide_x_end: f32,
+    pub is_root: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct BlockResizeState {
+    pub type_id: TypeId,
+    pub start_mouse_x: f32,
+    pub initial_widths: Vec<(FieldId, f32)>,
+    pub initial_total_w: f32,
+    pub guide_x: f32,
+}
+
+pub type RecordDragAnchor = (Option<(RecordId, FieldId)>, TypeId, RecordId);
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RibbonPopoverKind {
+    ImportExport,
+    TextColor,
+    FillColor,
+    NumberFormat,
+    ExtraLevels,
+    Totals,
+    More,
+    Language,
+}
+
+#[derive(Clone, Debug)]
+pub struct RibbonPopoverState {
+    pub kind: RibbonPopoverKind,
+    pub anchor_pos: egui::Pos2,
+    pub just_opened: bool,
+    pub custom_hex: String,
+    pub show_custom: bool,
+    pub active_submenu: Option<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ContextMenuState {
+    pub target: ContextTarget,
+    pub pos: egui::Pos2,
+    pub just_opened: bool,
+    pub nav: crate::menu::MenuNavState,
+}
+
+#[derive(Clone, Debug)]
+pub enum ActiveDialog {
+    JsonImportPreview {
+        path: PathBuf,
+        bytes: Vec<u8>,
+        preview: JsonPreview,
+        skip_scalar_arrays: bool,
+    },
+    CsvImportPreview {
+        path: PathBuf,
+        bytes: Vec<u8>,
+        preview: CsvPreview,
+        delimiter: char,
+    },
+    CsvExportPick {
+        selected_type: TypeId,
+        delimiter: char,
+        only_visible: bool,
+    },
+    PasteConfirmExtra {
+        start_cell: CellAddress,
+        matrix: Vec<Vec<String>>,
+        extra_rows: usize,
+    },
+    RecoveryPrompt {
+        path: PathBuf,
+    },
+    StaleLockPrompt {
+        path: PathBuf,
+        detail: String,
+        pid: u32,
+    },
+    SetRowHeight {
+        record_id: RecordId,
+        height_text: String,
+    },
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+pub enum AboutSubView {
+    #[default]
+    Main,
+    LicenseText,
+    ThirdPartyNotices,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FocusedHeaderTarget {
+    Column(TypeId, FieldId),
+    Block(TypeId),
+}
+
+#[derive(Clone, Debug)]
+pub enum InlineHeaderKind {
+    Column {
+        type_id: TypeId,
+        field_id: FieldId,
+        is_new: bool,
+        insert_index: usize,
+    },
+    Block {
+        type_id: TypeId,
+        is_new: bool,
+        first_col_id: Option<FieldId>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct HeaderRenameSession {
+    pub kind: InlineHeaderKind,
+    pub buffer: String,
+    pub error_msg: Option<String>,
+    pub request_focus: bool,
+    pub select_all: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct UndoToast {
+    pub message: String,
+    pub created_at: std::time::Instant,
+}
+
+#[derive(Clone, Debug)]
+pub struct ColumnConfigPopoverState {
+    pub type_id: TypeId,
+    pub field_id: FieldId,
+    pub anchor_pos: egui::Pos2,
+    pub new_option_text: String,
+    pub just_opened: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct CustomFormatPopoverState {
+    pub code_buffer: String,
+    pub save_name_buffer: String,
+    pub error_msg: Option<String>,
+    pub anchor_pos: egui::Pos2,
+    pub just_opened: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct BlockDragState {
+    pub parent_type: TypeId,
+    pub collection_field: FieldId,
+    pub title: String,
+    pub start_x: f32,
+    pub current_x: f32,
+    pub active: bool,
+}
+
+struct BackgroundSaveResult {
+    path: PathBuf,
+    revision: u64,
+    history_pos: (usize, usize),
+    result: Result<Option<StoreError>, StoreError>,
+}
+
+struct BackgroundSaveHandle {
+    rx: std::sync::mpsc::Receiver<BackgroundSaveResult>,
+    join: std::thread::JoinHandle<()>,
+}
+
+struct BackgroundRecoveryHandle {
+    rx: std::sync::mpsc::Receiver<Result<(), StoreError>>,
+    join: std::thread::JoinHandle<()>,
+}
+
+pub struct EditorApp {
+    pub document: Document,
+    pub history: UndoHistory,
+    pub view: ViewState,
+    pub view_cache: ViewCache,
+    pub layout: LayoutEngine,
+    pub anchor_memory: AnchorMemory,
+    pub active_target: Option<GridTarget>,
+
+    pub current_path: Option<PathBuf>,
+    pub doc_lock: Option<DocumentLock>,
+    pub sync_warning: Option<SyncWarningKind>,
+
+    pub locale: Locale,
+    pub theme_mode: ThemeMode,
+    pub prefs: UserPrefs,
+    pub session_state: AppSessionState,
+    pub env_fonts: UiFonts,
+    pub fonts: UiFonts,
+    pub show_ribbon_hints: bool,
+    pub ui_zoom: f32,
+    pub grid_font_size: Option<f32>,
+    pub grid_monospace: bool,
+    pub collapsed_block_width: f32,
+    pub native_decorations: bool,
+    pub native_decorations_cli_override: bool,
+    pub number_locale_follow_system: bool,
+    pub view_dirty: bool,
+    pub scroll_x: f32,
+    pub scroll_y: f64,
+    pub last_viewport_w: f32,
+    pub last_viewport_h: f32,
+
+    pub edit_session: Option<EditSession>,
+    pub formula_edit: Option<FormulaEditSession>,
+    pub pending_formula_removal: Option<PendingFormulaRemoval>,
+    pub fx_browser: Option<FxBrowserState>,
+    pub formula_help: Option<FormulaHelpState>,
+    pub edit_literal_override: bool,
+    pub last_error_jump_idx: usize,
+    pub cached_formula_errors: Vec<CellAddress>,
+    pub formula_errors_dirty: bool,
+    pub address_bar_buffer: String,
+    pub address_bar_dirty: bool,
+    pub header_rename: Option<HeaderRenameSession>,
+    pub focused_header: Option<FocusedHeaderTarget>,
+
+    pub filter_popover: Option<FilterPopoverState>,
+    pub agg_popover: Option<AggPopoverState>,
+    pub context_menu: Option<ContextMenuState>,
+    pub ribbon_popover: Option<RibbonPopoverState>,
+    pub col_config_popover: Option<ColumnConfigPopoverState>,
+    pub custom_format_popover: Option<CustomFormatPopoverState>,
+    pub cell_list_dropdown: Option<(CellAddress, egui::Rect)>,
+    pub dialog: Option<ActiveDialog>,
+    pub excel_import: Option<ExcelImportWizardState>,
+    pub excel_export: Option<ExcelExportWizardState>,
+
+    pub show_about: bool,
+    pub about_just_opened: bool,
+    pub about_subview: AboutSubView,
+    pub about_copied_flash: Option<std::time::Instant>,
+    pub about_logo_texture: Option<egui::TextureHandle>,
+    pub gpu_backend_info: String,
+    pub show_dev_gallery: bool,
+
+    pub undo_toast: Option<UndoToast>,
+    pub status_message: String,
+    pub error_banner: Option<String>,
+    pub quick_summary: Option<String>,
+    pub drag_select_anchor: Option<CellAddress>,
+    pub drag_select_record_anchor: Option<RecordDragAnchor>,
+    pub resizing_col: Option<(FieldId, f32, f32)>,
+    pub resizing_row: Option<RowResizeState>,
+    pub resizing_block: Option<BlockResizeState>,
+    pub resizing_collapsed_width: Option<(f32, f32, f32)>,
+    pub dragging_col: Option<(TypeId, FieldId, f32)>,
+    pub dragging_block: Option<BlockDragState>,
+    pub col_header_rects: HashMap<FieldId, egui::Rect>,
+    pub suppress_grid_click_until_release: bool,
+    pub last_text_color: ColorRgba,
+    pub last_fill_color: ColorRgba,
+    pub last_date_format: DateFormat,
+    pub active_level_filter: Option<usize>,
+    pub last_window_title: String,
+
+    pub clipboard: Option<arboard::Clipboard>,
+    pub store: SqliteStore,
+    pub last_recovery_ops: usize,
+    pub(crate) doc_revision: u64,
+    background_save: Option<BackgroundSaveHandle>,
+    background_recovery: Option<BackgroundRecoveryHandle>,
+    pub merge_highlight_cells: HashSet<CellAddress>,
+    pub merge_highlight_records: HashSet<RecordId>,
+    /// Caminho da última planilha importada apenas nesta sessão (I98: nunca gravado em disco).
+    pub last_excel_import_path: Option<PathBuf>,
+    pub show_import_history: bool,
+    pub import_history_filter: String,
+}
+
+impl Drop for EditorApp {
+    fn drop(&mut self) {
+        self.flush_background_tasks();
+    }
+}
+
+impl EditorApp {
+    #[must_use]
+    pub fn new_with_prefs(
+        locale: Locale,
+        prefs: UserPrefs,
+        session_state: AppSessionState,
+        native_decorations_override: Option<bool>,
+    ) -> Self {
+        let t = locale.strings();
+        let view = ViewState::new();
+        let document =
+            Document::new_empty_with_root(&t.app.untitled, &t.schema_defaults.root_type_name);
+        let title_msg = t.messages.empty_doc_ready.clone();
+        let active_level_filter = None;
+        let collapsed_block_width =
+            nestor_layout::clamp_collapsed_block_width(prefs.collapsed_block_width);
+        let view_cache = ViewCache::build(&document, &view);
+        let layout = LayoutEngine::build_with_collapsed_width(
+            &document,
+            &view,
+            &view_cache,
+            collapsed_block_width,
+        );
+        let clipboard = arboard::Clipboard::new().ok();
+        let env_fonts = UiFonts::detect_from_environment();
+        let fonts = UiFonts::with_user_override(env_fonts, prefs.grid_font_size);
+        let theme_mode = prefs.parsed_theme_mode();
+        let show_ribbon_hints = prefs.show_ribbon_hints;
+        let ui_zoom = prefs.clamped_zoom();
+        let grid_font_size = prefs.grid_font_size;
+        let grid_monospace = prefs.grid_monospace;
+        let native_decorations_cli_override = native_decorations_override.is_some();
+        let native_decorations = native_decorations_override.unwrap_or(prefs.native_decorations);
+        let number_locale_follow_system = prefs.number_locale_follow_system;
+        let last_text_color = prefs.quick_text_color;
+        let last_fill_color = prefs.quick_fill_color;
+        let last_date_format = prefs.quick_date_format.clone().unwrap_or(match locale {
+            Locale::PtBr | Locale::Es | Locale::Fr => DateFormat::PtBr,
+            Locale::En | Locale::ZhCn => DateFormat::Iso,
+        });
+
+        let mut app = Self {
+            document,
+            history: UndoHistory::new(),
+            view,
+            view_cache,
+            layout,
+            anchor_memory: AnchorMemory::default(),
+            active_target: None,
+            current_path: None,
+            doc_lock: None,
+            sync_warning: None,
+            locale,
+            theme_mode,
+            prefs,
+            session_state,
+            env_fonts,
+            fonts,
+            show_ribbon_hints,
+            ui_zoom,
+            grid_font_size,
+            grid_monospace,
+            collapsed_block_width,
+            native_decorations,
+            native_decorations_cli_override,
+            number_locale_follow_system,
+            view_dirty: false,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            last_viewport_w: 1100.0,
+            last_viewport_h: 520.0,
+            edit_session: None,
+            formula_edit: None,
+            pending_formula_removal: None,
+            fx_browser: None,
+            formula_help: None,
+            edit_literal_override: false,
+            last_error_jump_idx: 0,
+            cached_formula_errors: Vec::new(),
+            formula_errors_dirty: true,
+            address_bar_buffer: String::new(),
+            address_bar_dirty: false,
+            header_rename: None,
+            focused_header: None,
+            filter_popover: None,
+            agg_popover: None,
+            context_menu: None,
+            ribbon_popover: None,
+            col_config_popover: None,
+            custom_format_popover: None,
+            cell_list_dropdown: None,
+            dialog: None,
+            excel_import: None,
+            excel_export: None,
+            show_about: false,
+            about_just_opened: false,
+            about_subview: AboutSubView::Main,
+            about_copied_flash: None,
+            about_logo_texture: None,
+            gpu_backend_info: "wgpu".to_string(),
+            show_dev_gallery: false,
+            undo_toast: None,
+            status_message: title_msg,
+            error_banner: None,
+            quick_summary: None,
+            drag_select_anchor: None,
+            drag_select_record_anchor: None,
+            resizing_col: None,
+            resizing_row: None,
+            resizing_block: None,
+            resizing_collapsed_width: None,
+            dragging_col: None,
+            dragging_block: None,
+            col_header_rects: HashMap::new(),
+            suppress_grid_click_until_release: false,
+            last_text_color,
+            last_fill_color,
+            last_date_format,
+            active_level_filter,
+            last_window_title: String::new(),
+            clipboard,
+            store: SqliteStore::new(),
+            last_recovery_ops: 0,
+            doc_revision: 0,
+            background_save: None,
+            background_recovery: None,
+            merge_highlight_cells: HashSet::new(),
+            merge_highlight_records: HashSet::new(),
+            last_excel_import_path: None,
+            show_import_history: false,
+            import_history_filter: String::new(),
+        };
+        app.select_first_cell();
+        app
+    }
+
+    #[must_use]
+    pub fn t(&self) -> &'static Translations {
+        self.locale.strings()
+    }
+
+    #[must_use]
+    pub fn number_locale(&self) -> NumberLocale {
+        if self.number_locale_follow_system {
+            NumberLocale::from_system()
+        } else {
+            NumberLocale::from_locale(self.locale)
+        }
+    }
+
+    #[must_use]
+    pub fn parse_for_field(&self, field_id: FieldId, raw: &str, year: i32) -> Value {
+        let (kind, fmt) = self
+            .document
+            .schema
+            .find_field(field_id)
+            .map(|(_, f)| {
+                (
+                    f.scalar_kind().unwrap_or(ScalarKind::Text),
+                    f.format.clone(),
+                )
+            })
+            .unwrap_or((ScalarKind::Text, Format::default()));
+        parse_user_input_with_format(raw, kind, Some(&fmt), year)
+    }
+
+    #[must_use]
+    pub fn scalar_kind_label(&self, kind: ScalarKind) -> &str {
+        let t = self.t();
+        match kind {
+            ScalarKind::Text => &t.app.kind_text,
+            ScalarKind::Number => &t.app.kind_number,
+            ScalarKind::Date => &t.app.kind_date,
+            ScalarKind::Boolean => &t.app.kind_boolean,
+        }
+    }
+
+    #[must_use]
+    pub fn agg_kind_label(&self, kind: AggKind) -> &str {
+        let t = self.t();
+        match kind {
+            AggKind::Count => &t.aggregations.count,
+            AggKind::Sum => &t.aggregations.sum,
+            AggKind::Avg => &t.aggregations.avg,
+            AggKind::Min => &t.aggregations.min,
+            AggKind::Max => &t.aggregations.max,
+            AggKind::Distinct => &t.aggregations.distinct,
+        }
+    }
+
+    #[must_use]
+    pub fn agg_kind_short_label(&self, kind: AggKind) -> &str {
+        let t = self.t();
+        match kind {
+            AggKind::Count => &t.aggregations.short_count,
+            AggKind::Sum => &t.aggregations.short_sum,
+            AggKind::Avg => &t.aggregations.short_avg,
+            AggKind::Min => &t.aggregations.short_min,
+            AggKind::Max => &t.aggregations.short_max,
+            AggKind::Distinct => &t.aggregations.short_distinct,
+        }
+    }
+
+    #[must_use]
+    pub fn filter_op_label(&self, op: FilterOp) -> &str {
+        let t = self.t();
+        match op {
+            FilterOp::Eq => &t.filter.op_eq,
+            FilterOp::Ne => &t.filter.op_ne,
+            FilterOp::Gt => &t.filter.op_gt,
+            FilterOp::Ge => &t.filter.op_ge,
+            FilterOp::Lt => &t.filter.op_lt,
+            FilterOp::Le => &t.filter.op_le,
+            FilterOp::Contains => &t.filter.op_contains,
+            FilterOp::IsEmpty => &t.filter.op_is_empty,
+            FilterOp::NotEmpty => &t.filter.op_not_empty,
+        }
+    }
+
+    pub fn set_locale(&mut self, locale: Locale) {
+        if self.locale == locale {
+            return;
+        }
+        let prev_t = self.locale.strings();
+        let next_t = locale.strings();
+        if self.current_path.is_none()
+            && self.document.root_records.is_empty()
+            && self.document.title == prev_t.app.untitled
+        {
+            self.document.title = next_t.app.untitled.clone();
+            if let Some(root_td) = self
+                .document
+                .schema
+                .type_def_mut(self.document.schema.root_type)
+            {
+                if root_td.name == prev_t.schema_defaults.root_type_name {
+                    root_td.name = next_t.schema_defaults.root_type_name.clone();
+                }
+            }
+            self.rebuild_view_and_layout();
+        }
+        self.locale = locale;
+        self.formula_errors_dirty = true;
+        self.update_quick_summary();
+        self.save_prefs();
+        self.status_message = fmt1(&next_t.messages.language_changed, locale.native_name());
+    }
+
+    pub fn save_prefs(&mut self) {
+        self.prefs.set_theme_mode(self.theme_mode);
+        self.prefs.set_locale(self.locale);
+        self.prefs.show_ribbon_hints = self.show_ribbon_hints;
+        self.prefs.ui_zoom = self.ui_zoom;
+        self.prefs.grid_font_size = self.grid_font_size;
+        self.prefs.grid_monospace = self.grid_monospace;
+        self.prefs.collapsed_block_width = self.collapsed_block_width;
+        if !self.native_decorations_cli_override {
+            self.prefs.native_decorations = self.native_decorations;
+        }
+        self.prefs.number_locale_follow_system = self.number_locale_follow_system;
+        self.prefs.quick_text_color = self.last_text_color;
+        self.prefs.quick_fill_color = self.last_fill_color;
+        self.prefs.save();
+    }
+
+    pub fn save_session_state(&self) {
+        self.session_state.save();
+    }
+
+    pub fn set_native_decorations(&mut self, ctx: &egui::Context, enabled: bool) {
+        self.native_decorations_cli_override = false;
+        self.native_decorations = enabled;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(enabled));
+        self.save_prefs();
+    }
+
+    pub fn set_quick_text_color(&mut self, col: ColorRgba) {
+        self.last_text_color = col;
+        self.save_prefs();
+    }
+
+    pub fn set_quick_fill_color(&mut self, col: ColorRgba) {
+        self.last_fill_color = col;
+        self.save_prefs();
+    }
+
+    pub fn clear_recent_files(&mut self) {
+        self.session_state.clear_recent_files();
+        self.save_session_state();
+    }
+
+    pub(crate) fn new_file_dialog(&self) -> rfd::FileDialog {
+        let mut dlg = rfd::FileDialog::new();
+        if let Some(dir) = self.session_state.effective_dialog_dir().or_else(|| {
+            self.current_path
+                .as_ref()
+                .and_then(|p| p.parent())
+                .filter(|d| d.is_dir())
+                .map(std::path::Path::to_path_buf)
+        }) {
+            dlg = dlg.set_directory(dir);
+        }
+        dlg
+    }
+
+    pub fn set_ui_zoom(&mut self, ctx: &egui::Context, zoom: f32) {
+        let clamped = ((zoom.clamp(MIN_UI_ZOOM, MAX_UI_ZOOM) * 20.0).round()) / 20.0;
+        if (self.ui_zoom - clamped).abs() > 0.001 {
+            self.ui_zoom = clamped;
+            ctx.set_zoom_factor(clamped);
+            self.save_prefs();
+        }
+    }
+
+    pub fn set_grid_font_override(&mut self, ctx: &egui::Context, size: Option<f32>, mono: bool) {
+        self.grid_font_size =
+            size.map(|s| s.clamp(crate::fonts::MIN_FONT_PT, crate::fonts::MAX_FONT_PT));
+        self.grid_monospace = mono;
+        self.fonts = UiFonts::with_user_override(self.env_fonts, self.grid_font_size);
+        self.fonts.apply_to_context(ctx);
+        self.save_prefs();
+    }
+
+    pub fn set_collapsed_block_width(&mut self, width: f32, persist: bool) {
+        let clamped = nestor_layout::clamp_collapsed_block_width(width).round();
+        if (self.collapsed_block_width - clamped).abs() >= 0.5 {
+            self.collapsed_block_width = clamped;
+            self.layout
+                .set_collapsed_block_width(&self.document, &self.view, clamped);
+        }
+        if persist {
+            self.save_prefs();
+        }
+    }
+
+    #[must_use]
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.history.is_dirty() || self.view_dirty
+    }
+
+    pub fn set_column_width(&mut self, field_id: FieldId, width: f32) {
+        let w = width.clamp(52.0, 600.0);
+        self.view.column_widths.insert(field_id, w);
+        if self
+            .document
+            .schema
+            .set_field_width(field_id, Some(w.round() as u32))
+        {
+            self.view_dirty = true;
+            self.doc_revision = self.doc_revision.wrapping_add(1);
+        }
+        self.layout.rebuild_columns_only(&self.document, &self.view);
+    }
+
+    #[must_use]
+    pub fn format_store_error(&self, err: &StoreError) -> String {
+        let e = &self.t().errors;
+        match err {
+            StoreError::LockedByAnotherInstance { detail } => fmt1(&e.store_locked, detail),
+            StoreError::UnsupportedFutureVersion(v) => fmt1(&e.store_future_version, v),
+            StoreError::InvalidFileFormat => e.store_invalid_format.clone(),
+            StoreError::CorruptedDocument(msg) => fmt1(&e.store_corrupted, msg),
+            StoreError::Io(io) => fmt1(&e.store_io, io),
+            StoreError::Sqlite(sq) => fmt1(&e.store_sqlite, sq),
+            StoreError::Serde(se) => fmt1(&e.store_serde, se),
+        }
+    }
+
+    #[must_use]
+    pub fn format_ie_error(&self, err: &ImportExportError) -> String {
+        let e = &self.t().errors;
+        match err {
+            ImportExportError::SizeLimitExceeded { limit } => fmt1(&e.ie_size_limit, limit),
+            ImportExportError::Json(je) => fmt1(&e.ie_json, je),
+            ImportExportError::UnsupportedStructure(s) => fmt1(&e.ie_unsupported, s),
+            ImportExportError::InvalidCsv(s) => fmt1(&e.ie_csv, s),
+            ImportExportError::TypeNotFound => e.ie_type_not_found.clone(),
+            ImportExportError::UnsupportedXlsFormat => e.ie_xls_unsupported.clone(),
+            ImportExportError::PasswordProtected => e.ie_password_protected.clone(),
+            ImportExportError::Cancelled => e.ie_cancelled.clone(),
+            ImportExportError::Excel(s) => fmt1(&e.ie_excel, s),
+            ImportExportError::Io(ioe) => fmt1(&e.ie_io, ioe),
+        }
+    }
+
+    pub fn start_excel_import(&mut self) {
+        let filter_name = self.t().excel.filter_name.clone();
+        if let Some(path) = self
+            .new_file_dialog()
+            .add_filter(&filter_name, &["xlsx", "xlsm", "xls", "ods"])
+            .pick_file()
+        {
+            self.session_state.record_dialog_path(&path);
+            self.save_session_state();
+            self.open_excel_import_path(path);
+        }
+    }
+
+    pub fn open_excel_import_path(&mut self, path: PathBuf) {
+        match inspect_excel_sources(&path) {
+            Ok(sources) => {
+                self.last_excel_import_path = Some(path.clone());
+                let selected_rec = self.active_record_id_for_excel();
+                let root_tid = self.document.schema.root_type;
+                self.excel_import = Some(ExcelImportWizardState::new(
+                    path,
+                    sources,
+                    root_tid,
+                    selected_rec,
+                ));
+                self.error_banner = None;
+            }
+            Err(e) => {
+                self.error_banner = Some(self.format_ie_error(&e));
+            }
+        }
+    }
+
+    /// Reabre o assistente usando o último arquivo importado em memória e aplica o perfil salvo (`I98`).
+    pub fn quick_reimport_last_excel(&mut self) {
+        let path = match self.last_excel_import_path.clone().filter(|p| p.exists()) {
+            Some(p) => p,
+            None => {
+                let filter_name = self.t().excel.filter_name.clone();
+                match self
+                    .new_file_dialog()
+                    .add_filter(&filter_name, &["xlsx", "xlsm", "xls", "ods"])
+                    .pick_file()
+                {
+                    Some(p) => {
+                        self.session_state.record_dialog_path(&p);
+                        self.save_session_state();
+                        p
+                    }
+                    None => return,
+                }
+            }
+        };
+        match inspect_excel_sources(&path) {
+            Ok(sources) => {
+                self.last_excel_import_path = Some(path.clone());
+                let selected_rec = self.active_record_id_for_excel();
+                let root_tid = self.document.schema.root_type;
+                let mut wiz = ExcelImportWizardState::new(path, sources, root_tid, selected_rec);
+                if let Some(prof) = self.document.import_profiles.first() {
+                    if let Ok(cfg) = import_profile_json(&prof.config_json) {
+                        let t = self.t();
+                        crate::excel_ui::apply_profile_config_to_wizard(
+                            &mut wiz,
+                            &self.document,
+                            &prof.name,
+                            &cfg,
+                            &t.schema_defaults.fallback_column_prefix,
+                            &t.excel,
+                        );
+                    }
+                } else {
+                    self.status_message = self.t().excel.quick_reimport_no_profile.clone();
+                }
+                self.excel_import = Some(wiz);
+                self.error_banner = None;
+            }
+            Err(e) => {
+                self.error_banner = Some(self.format_ie_error(&e));
+            }
+        }
+    }
+
+    /// Importa diretamente tabela copiada da área de transferência (TSV/CSV) como novo documento (`I95`).
+    pub fn start_clipboard_import(&mut self) {
+        let raw = self
+            .clipboard
+            .as_mut()
+            .and_then(|c| c.get_text().ok())
+            .unwrap_or_default();
+        if raw.trim().is_empty() {
+            self.error_banner = Some(self.t().excel.clipboard_empty.clone());
+            return;
+        }
+        let t = self.t();
+        let decimal_comma = self.locale.uses_decimal_comma();
+        match import_clipboard_table_new_document(
+            &raw,
+            &t.schema_defaults.imported_title,
+            &t.schema_defaults.root_type_name,
+            decimal_comma,
+            &t.schema_defaults.fallback_column_prefix,
+        ) {
+            Ok(rep) => {
+                let msg = fmt2(
+                    &self.t().excel.imp_summary,
+                    rep.rows_imported,
+                    rep.cols_imported,
+                );
+                self.release_current_lock();
+                self.document = rep.document;
+                self.history.clear();
+                self.view = ViewState::new();
+                self.current_path = None;
+                self.sync_warning = None;
+                self.rebuild_view_and_layout();
+                self.select_first_cell();
+                self.status_message = msg;
+                self.error_banner = None;
+            }
+            Err(e) => self.error_banner = Some(self.format_ie_error(&e)),
+        }
+    }
+
+    /// Importa blocos (e registros filhos) de outro arquivo `.eda` sob o bloco raiz atual (`I97`).
+    pub fn start_eda_blocks_import(&mut self) {
+        let filter_name = self.t().app.file_filter_name.clone();
+        let Some(path) = self
+            .new_file_dialog()
+            .add_filter(&filter_name, &[DOCUMENT_EXTENSION])
+            .pick_file()
+        else {
+            return;
+        };
+        self.session_state.record_dialog_path(&path);
+        self.save_session_state();
+        match self.store.load(&path) {
+            Ok((source_doc, _)) => {
+                let type_ids: Vec<TypeId> = source_doc
+                    .schema
+                    .preorder_types()
+                    .into_iter()
+                    .map(|(tid, _)| tid)
+                    .collect();
+                let ops = build_import_blocks_from_eda_plan(&self.document, &source_doc, &type_ids);
+                if ops.is_empty() {
+                    self.status_message = fmt1(&self.t().excel.eda_blocks_none, path.display());
+                    return;
+                }
+                let block_count = ops
+                    .iter()
+                    .filter(|op| matches!(op, Operation::Schema(SchemaOp::AddRecordType { .. })))
+                    .count();
+                let lbl = self.t().excel.imp_eda_blocks.clone();
+                self.apply_op(Operation::Batch(ops), &lbl);
+                self.status_message = fmt2(
+                    &self.t().excel.eda_blocks_imported,
+                    block_count,
+                    path.display(),
+                );
+                self.error_banner = None;
+            }
+            Err(e) => self.error_banner = Some(self.format_store_error(&e)),
+        }
+    }
+
+    pub fn start_excel_export(&mut self) {
+        let filter_name = self.t().excel.filter_name.clone();
+        let suggested = format!("{}.xlsx", self.document.title);
+        if let Some(mut path) = self
+            .new_file_dialog()
+            .set_file_name(suggested)
+            .add_filter(&filter_name, &["xlsx"])
+            .save_file()
+        {
+            if path.extension().is_none() {
+                path.set_extension("xlsx");
+            }
+            self.session_state.record_dialog_path(&path);
+            self.save_session_state();
+            self.excel_export = Some(ExcelExportWizardState::new(
+                path,
+                self.locale,
+                &self.document,
+            ));
+            self.error_banner = None;
+        }
+    }
+
+    pub(crate) fn active_record_id_for_excel(&self) -> Option<RecordId> {
+        match &self.active_target {
+            Some(GridTarget::Cell(addr)) => Some(addr.record_id),
+            Some(GridTarget::AddChildSlot { parent_id, .. })
+            | Some(GridTarget::CollapsedBadge { parent_id, .. }) => Some(*parent_id),
+            None => match &self.view.selection {
+                Some(Selection::Records(rids)) => rids.first().copied(),
+                _ => self
+                    .view
+                    .selection
+                    .as_ref()
+                    .and_then(|s| s.primary_cell())
+                    .map(|a| a.record_id),
+            },
+        }
+    }
+
+    pub fn clear_merge_highlights(&mut self) {
+        self.merge_highlight_cells.clear();
+        self.merge_highlight_records.clear();
+    }
+
+    #[must_use]
+    pub fn backup_folder_path(&self) -> PathBuf {
+        if let Some(dir) = &self.prefs.backup_dir {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+        if let Some(doc_path) = &self.current_path {
+            if let Some(parent) = doc_path.parent() {
+                return parent.join("nestor-backups");
+            }
+        }
+        crate::prefs::AppPaths::detect()
+            .map(|p| p.state_dir.join("backups"))
+            .unwrap_or_else(std::env::temp_dir)
+    }
+
+    pub fn create_auto_backup(&self, mandatory: bool) -> Result<Option<PathBuf>, StoreError> {
+        if !mandatory && !self.prefs.auto_backup_on_import {
+            return Ok(None);
+        }
+        let dir = self.backup_folder_path();
+        std::fs::create_dir_all(&dir)?;
+        let stem = self
+            .current_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.document.title);
+        let safe_stem: String = stem
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let bak_path = dir.join(format!("{safe_stem}.backup-{millis}.eda"));
+        self.store.save(&bak_path, &self.document, &self.view)?;
+        Ok(Some(bak_path))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nestor_core::synthetic::build_demo_document;
+
+    #[test]
+    fn related_highlight_tracks_ancestors_and_descendants_without_siblings() {
+        let (doc, ids) = build_demo_document();
+        let p501 = doc.root_records[0];
+        let p502 = doc.root_records[1];
+
+        let p501_items = doc.record(p501).unwrap().children(ids.ped_itens);
+        let teclado = p501_items[0];
+        let mouse = p501_items[1];
+        let teclado_lotes = doc.record(teclado).unwrap().children(ids.item_lotes);
+        let l101 = teclado_lotes[0];
+        let l102 = teclado_lotes[1];
+        let mouse_lote = doc.record(mouse).unwrap().children(ids.item_lotes)[0];
+        let pix_pag = doc.record(p501).unwrap().children(ids.ped_pags)[0];
+        let p502_item = doc.record(p502).unwrap().children(ids.ped_itens)[0];
+
+        // Mid-level item selected ("Teclado Mecânico"): self, parent 501, child lots L-101 & L-102.
+        let hl_mid = RelatedHighlight::from_seeds(&doc, [teclado]);
+        assert!(!hl_mid.seeds.is_empty());
+        assert!(hl_mid.contains(&doc, teclado));
+        assert!(hl_mid.contains(&doc, p501));
+        assert!(hl_mid.contains(&doc, l101));
+        assert!(hl_mid.contains(&doc, l102));
+        assert!(!hl_mid.contains(&doc, mouse));
+        assert!(!hl_mid.contains(&doc, mouse_lote));
+        assert!(!hl_mid.contains(&doc, pix_pag));
+        assert!(!hl_mid.contains(&doc, p502));
+        assert!(!hl_mid.contains(&doc, p502_item));
+
+        // Leaf lot selected: self, parent item, grandparent order; excludes sibling lot & sibling item.
+        let hl_leaf = RelatedHighlight::from_seeds(&doc, [l101]);
+        assert!(hl_leaf.contains(&doc, l101));
+        assert!(hl_leaf.contains(&doc, teclado));
+        assert!(hl_leaf.contains(&doc, p501));
+        assert!(!hl_leaf.contains(&doc, l102));
+        assert!(!hl_leaf.contains(&doc, mouse));
+        assert!(!hl_leaf.contains(&doc, pix_pag));
+        assert!(!hl_leaf.contains(&doc, p502));
+
+        // Root order selected: self and all descendants; excludes other orders.
+        let hl_root = RelatedHighlight::from_seeds(&doc, [p501]);
+        assert!(hl_root.contains(&doc, p501));
+        assert!(hl_root.contains(&doc, teclado));
+        assert!(hl_root.contains(&doc, mouse));
+        assert!(hl_root.contains(&doc, l101));
+        assert!(hl_root.contains(&doc, mouse_lote));
+        assert!(hl_root.contains(&doc, pix_pag));
+        assert!(!hl_root.contains(&doc, p502));
+        assert!(!hl_root.contains(&doc, p502_item));
+
+        // Multi-cell selection across records/bands: union of related lineages.
+        let hl_multi = RelatedHighlight::from_seeds(&doc, [l101, p502_item]);
+        assert!(hl_multi.contains(&doc, l101));
+        assert!(hl_multi.contains(&doc, teclado));
+        assert!(hl_multi.contains(&doc, p501));
+        assert!(hl_multi.contains(&doc, p502));
+        assert!(hl_multi.contains(&doc, p502_item));
+        assert!(!hl_multi.contains(&doc, mouse));
+        assert!(!hl_multi.contains(&doc, l102));
+
+        // Empty seeds (cleared selection): highlights nothing.
+        let hl_empty = RelatedHighlight::from_seeds(&doc, std::iter::empty());
+        assert!(hl_empty.seeds.is_empty());
+        assert!(!hl_empty.contains(&doc, p501));
+        assert!(!hl_empty.contains(&doc, teclado));
+        assert!(!hl_empty.contains(&doc, l101));
+    }
+
+    #[test]
+    fn formula_edit_scope_kind_inference_duplicate_freeze_and_undo() {
+        let mut app = EditorApp::new_with_prefs(
+            Locale::PtBr,
+            UserPrefs::default(),
+            AppSessionState::default(),
+            None,
+        );
+        let (demo_doc, _) = build_demo_document();
+        app.document = demo_doc;
+        app.rebuild_view_and_layout();
+        let items_tid = app
+            .document
+            .schema
+            .types
+            .iter()
+            .find_map(|(tid, td)| (td.name == "Itens").then_some(*tid))
+            .expect("demo schema has Itens");
+        let qtde_fid = app
+            .document
+            .schema
+            .type_def(items_tid)
+            .unwrap()
+            .fields
+            .iter()
+            .find(|f| f.name == "Qtde")
+            .expect("Qtde field")
+            .id;
+        let first_item_rid = app
+            .document
+            .iter_records()
+            .find(|r| r.type_id == items_tid)
+            .expect("item record")
+            .id;
+
+        // Populated non-calculated column defaults to "Só esta célula" (F20).
+        app.start_formula_edit(
+            FormulaTarget::Cell {
+                address: CellAddress::new(first_item_rid, qtde_fid),
+                type_id: items_tid,
+            },
+            None,
+        );
+        assert!(!app.formula_edit.as_ref().unwrap().apply_whole_column);
+        app.cancel_formula_edit();
+
+        // Add empty Text column and start formula edit on cell -> defaults to whole column (F20).
+        let calc_field = FieldDef::scalar("SubtotalCalc", ScalarKind::Text);
+        let calc_fid = calc_field.id;
+        let idx = app
+            .document
+            .schema
+            .type_def(items_tid)
+            .unwrap()
+            .fields
+            .len();
+        app.apply_op(
+            Operation::Schema(SchemaOp::AddField {
+                type_id: items_tid,
+                field: calc_field,
+                index: idx,
+            }),
+            "Add test calc column",
+        );
+
+        app.start_formula_edit(
+            FormulaTarget::Cell {
+                address: CellAddress::new(first_item_rid, calc_fid),
+                type_id: items_tid,
+            },
+            None,
+        );
+        assert!(app.formula_edit.as_ref().unwrap().apply_whole_column);
+        if let Some(s) = app.formula_edit.as_mut() {
+            s.buffer = "=[Qtde] * [Unitário]".to_string();
+        }
+        assert!(app.commit_formula_edit());
+
+        let updated_field = app.document.schema.find_field(calc_fid).unwrap().1;
+        assert!(updated_field.is_calculated());
+        assert_eq!(updated_field.scalar_kind(), Some(ScalarKind::Number));
+        assert!(matches!(
+            updated_field.format.number_format,
+            Some(NumberFormat::Currency { .. })
+        ));
+
+        let computed = app
+            .view_cache
+            .eval_cell_as_value(&app.document, CellAddress::new(first_item_rid, calc_fid));
+        assert!(matches!(computed, Value::Number(_)));
+
+        // Duplicate calculated column keeps formula.
+        app.duplicate_column(items_tid, calc_fid);
+        let dup_fid = match app.focused_header {
+            Some(FocusedHeaderTarget::Column(_, fid)) => fid,
+            other => panic!("expected focused duplicated column, got {other:?}"),
+        };
+        assert!(app
+            .document
+            .schema
+            .find_field(dup_fid)
+            .unwrap()
+            .1
+            .is_calculated());
+
+        // Freeze calculated values on original column, then undo back to calculated.
+        app.remove_column_formula(items_tid, calc_fid, true);
+        assert!(!app
+            .document
+            .schema
+            .find_field(calc_fid)
+            .unwrap()
+            .1
+            .is_calculated());
+        assert_eq!(
+            app.document
+                .cell_value(CellAddress::new(first_item_rid, calc_fid)),
+            &computed
+        );
+
+        app.undo();
+        assert!(app
+            .document
+            .schema
+            .find_field(calc_fid)
+            .unwrap()
+            .1
+            .is_calculated());
+    }
+
+    #[test]
+    fn cli_native_decorations_override_does_not_overwrite_saved_pref() {
+        let mut prefs = UserPrefs::default();
+        assert!(!prefs.native_decorations);
+        prefs.quick_text_color = ColorRgba::new(11, 22, 33, 255);
+        prefs.quick_fill_color = ColorRgba::new(200, 210, 220, 255);
+        prefs.quick_date_format = Some(DateFormat::Iso);
+
+        let mut app =
+            EditorApp::new_with_prefs(Locale::PtBr, prefs, AppSessionState::default(), Some(true));
+        assert!(app.native_decorations);
+        assert!(app.native_decorations_cli_override);
+        assert_eq!(app.last_text_color, ColorRgba::new(11, 22, 33, 255));
+        assert_eq!(app.last_fill_color, ColorRgba::new(200, 210, 220, 255));
+        assert_eq!(app.last_date_format, DateFormat::Iso);
+
+        // Changing unrelated setting preserves saved prefs.native_decorations == false.
+        app.ui_zoom = 1.1;
+        app.prefs.set_theme_mode(ThemeMode::Dark);
+        app.save_prefs();
+        assert!(!app.prefs.native_decorations);
+    }
+
+    #[test]
+    fn mandatory_backup_returns_error_when_backup_dir_unwritable() {
+        let dir = std::env::temp_dir().join(format!("nestor_c07_bak_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_as_dir = dir.join("not_a_dir");
+        std::fs::write(&file_as_dir, b"blocking").unwrap();
+
+        let prefs = UserPrefs {
+            backup_dir: Some(file_as_dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let app = EditorApp::new_with_prefs(Locale::PtBr, prefs, AppSessionState::default(), None);
+        let err = app
+            .create_auto_backup(true)
+            .expect_err("mandatory backup failure must return Err, not None");
+        assert!(!app.format_store_error(&err).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wizard_and_history_block_grid_shortcuts_via_has_open_overlay_i08() {
+        let mut app = EditorApp::new_with_prefs(
+            Locale::PtBr,
+            UserPrefs::default(),
+            AppSessionState::default(),
+            None,
+        );
+        let (demo_doc, ids) = build_demo_document();
+        app.document = demo_doc;
+        app.rebuild_view_and_layout();
+        app.select_first_cell();
+        let initial_target = app.active_target.clone();
+        let r0 = app.document.root_records[0];
+        let before_val = app
+            .document
+            .record(r0)
+            .unwrap()
+            .get_scalar(ids.ped_cliente)
+            .clone();
+        assert!(!before_val.is_null());
+
+        // Simula uma edição anterior na pilha de undo
+        app.apply_op(
+            Operation::Data(DataOp::SetCellValue {
+                address: CellAddress::new(r0, ids.ped_cliente),
+                value: Value::Text("EditadoAntes".into()),
+            }),
+            "Edit",
+        );
+        assert!(app.history.can_undo());
+
+        // Abre o assistente de importação Excel -> has_open_overlay precisa ser true
+        app.excel_import = Some(crate::excel_ui::ExcelImportWizardState::new(
+            PathBuf::from("dummy.xlsx"),
+            Vec::new(),
+            ids.root_type,
+            None,
+        ));
+        assert!(app.has_open_overlay());
+
+        // Dispara Delete, Ctrl+Z e ArrowDown em quadro headless sobre draw_grid
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1000.0, 600.0),
+            )),
+            events: vec![
+                egui::Event::Key {
+                    key: egui::Key::Delete,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Key {
+                    key: egui::Key::Z,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::CTRL,
+                },
+                egui::Event::Key {
+                    key: egui::Key::ArrowDown,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let pal = app.palette(&ctx);
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::grid_widget::draw_grid(ui, &mut app, &pal);
+            });
+        });
+
+        assert_eq!(
+            app.document.record(r0).unwrap().get_scalar(ids.ped_cliente),
+            &Value::Text("EditadoAntes".into()),
+            "Delete/Ctrl+Z não devem alterar a grade quando assistente estiver aberto"
+        );
+        assert_eq!(
+            app.active_target, initial_target,
+            "ArrowDown não deve mover a seleção da grade quando assistente estiver aberto"
+        );
+
+        app.excel_import = None;
+        app.show_import_history = true;
+        assert!(app.has_open_overlay());
+    }
+
+    #[test]
+    fn formula_error_summary_caches_until_invalidation_d02() {
+        let mut app = EditorApp::new_with_prefs(
+            Locale::PtBr,
+            UserPrefs::default(),
+            AppSessionState::default(),
+            None,
+        );
+        let (mut doc, ids) = build_demo_document();
+        let mut div_f = FieldDef::scalar("Razao", ScalarKind::Number);
+        let div_fid = div_f.id;
+        div_f.formula = Some(format!("=10 / @F({})", ids.ped_num.0));
+        doc.schema
+            .type_def_mut(ids.root_type)
+            .unwrap()
+            .fields
+            .push(div_f);
+        app.document = doc;
+        app.rebuild_view_and_layout();
+
+        assert!(app.formula_error_cells().is_empty());
+        assert!(!app.formula_errors_dirty);
+
+        // Criar divisão por zero marca dirty e atualiza cache na próxima leitura
+        let r0 = app.document.root_records[0];
+        app.apply_op(
+            Operation::Data(DataOp::SetCellValue {
+                address: CellAddress::new(r0, ids.ped_num),
+                value: Value::Number(nestor_core::Decimal::ZERO),
+            }),
+            "DivZero",
+        );
+        assert!(app.formula_errors_dirty);
+        assert_eq!(app.formula_error_cells(), &[CellAddress::new(r0, div_fid)]);
+        assert!(!app.formula_errors_dirty);
+
+        // Undo limpa o erro e marca dirty novamente
+        app.undo();
+        assert!(app.formula_errors_dirty);
+        assert!(app.formula_error_cells().is_empty());
+        assert!(!app.formula_errors_dirty);
+    }
+
+    #[test]
+    fn visible_selection_avoids_global_plan_and_handles_offscreen_ranges_d01() {
+        let mut app = EditorApp::new_with_prefs(
+            Locale::PtBr,
+            UserPrefs::default(),
+            AppSessionState::default(),
+            None,
+        );
+        let (doc, ids) = nestor_core::synthetic::build_giant_band_benchmark(2500, 0);
+        app.document = doc;
+        app.rebuild_view_and_layout();
+
+        let r0 = app.document.root_records[0];
+        let r1200 = app.document.root_records[1200];
+        let r2499 = app.document.root_records[2499];
+        let scroll_y = app.layout.root_y_top(r1200).unwrap() as f64;
+        let plan = app.layout.viewport(
+            &app.document,
+            &app.view,
+            &app.view_cache,
+            0.0,
+            scroll_y,
+            1200.0,
+            300.0,
+        );
+        assert!(!plan.cells.is_empty() && plan.bands.len() < 50);
+
+        // 1. Seleção de coluna inteira em 2.500 raízes produz apenas células visíveis no viewport
+        app.view.selection = Some(Selection::Columns(vec![(ids.root_type, ids.ped_cliente)]));
+        let vis_col = crate::grid_widget::VisibleSelection::compute(&app, &plan);
+        assert!(
+            !vis_col.selected_cells.is_empty() && vis_col.selected_cells.len() <= plan.bands.len(),
+            "seleção de coluna por frame não deve alocar todas as 2.500 células: obteve {}",
+            vis_col.selected_cells.len()
+        );
+        assert!(app.is_cell_selected(CellAddress::new(r2499, ids.ped_cliente)));
+        assert!(!app.is_cell_selected(CellAddress::new(r2499, ids.ped_num)));
+
+        // 2. Faixa visual com âncora acima e foco abaixo da janela destacam células visíveis no meio
+        app.view.selection = Some(Selection::VisualRange {
+            anchor: CellAddress::new(r0, ids.ped_num),
+            focus: CellAddress::new(r2499, ids.ped_cliente),
+        });
+        let vis_range = crate::grid_widget::VisibleSelection::compute(&app, &plan);
+        assert_eq!(vis_range.range_boxes.len(), 1);
+        assert!(vis_range
+            .selected_cells
+            .contains(&CellAddress::new(r1200, ids.ped_cliente)));
+        assert!(app.is_cell_selected(CellAddress::new(r1200, ids.ped_cliente)));
+        assert!(!app.is_cell_selected(CellAddress::new(r1200, ids.ped_data)));
+    }
+
+    #[test]
+    fn background_recovery_and_save_propagate_errors_and_flush_cleanly_d05() {
+        let dir = std::env::temp_dir().join(format!("nestor_d05_bg_save_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc_path = dir.join("teste_d05.eda");
+
+        let mut app = EditorApp::new_with_prefs(
+            Locale::PtBr,
+            UserPrefs::default(),
+            AppSessionState::default(),
+            None,
+        );
+        let (demo_doc, ids) = nestor_core::synthetic::build_demo_document();
+        app.document = demo_doc;
+        app.rebuild_view_and_layout();
+        app.store.save(&doc_path, &app.document, &app.view).unwrap();
+        app.current_path = Some(doc_path.clone());
+        let r0 = app.document.root_records[0];
+        let f0 = ids.ped_cliente;
+
+        for i in 0..5 {
+            app.apply_op(
+                Operation::Data(DataOp::SetCellValue {
+                    address: CellAddress::new(r0, f0),
+                    value: Value::Text(format!("Valor {i}")),
+                }),
+                "Edit",
+            );
+        }
+        assert!(app.recovery_in_flight() || SqliteStore::recovery_path_for(&doc_path).exists());
+        app.flush_background_tasks();
+        assert!(
+            SqliteStore::recovery_path_for(&doc_path).exists(),
+            "recovery gravado em segundo plano deve existir após flush"
+        );
+        assert!(app.error_banner.is_none());
+
+        app.save();
+        app.flush_background_tasks();
+        assert!(!app.has_unsaved_changes());
+        assert!(app.error_banner.is_none());
+
+        let (_, _) = app.store.load(&doc_path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn visible_selection_uses_layout_rect_overlap_for_tall_parent_cells_l04() {
+        let mut app = EditorApp::new_with_prefs(
+            Locale::PtBr,
+            UserPrefs::default(),
+            AppSessionState::default(),
+            None,
+        );
+        let (demo_doc, ids) = nestor_core::synthetic::build_demo_document();
+        app.document = demo_doc;
+        app.rebuild_view_and_layout();
+
+        let r0 = app.document.root_records[0];
+        let items = app
+            .view_cache
+            .children_for(&app.document, r0, ids.ped_itens);
+        assert!(items.len() >= 3);
+        let item0 = items[0];
+        let item2 = items[2];
+
+        // Célula pai (r0, ped_cliente) ocupa altura total [0..72); item0 está em [0..24) e item2 em [48..72).
+        // Pela área retangular em coordenadas de layout, selecionar entre item0 e ped_cliente deve incluir
+        // toda a faixa vertical da célula alta (inclusive item2 em [48..72)).
+        let plan = app.layout.viewport(
+            &app.document,
+            &app.view,
+            &app.view_cache,
+            0.0,
+            0.0,
+            2000.0,
+            800.0,
+        );
+        app.view.selection = Some(Selection::VisualRange {
+            anchor: CellAddress::new(item0, ids.item_prod),
+            focus: CellAddress::new(r0, ids.ped_cliente),
+        });
+        let vis = crate::grid_widget::VisibleSelection::compute(&app, &plan);
+        assert!(
+            vis.selected_cells
+                .contains(&CellAddress::new(item2, ids.item_prod)),
+            "seleção que cobre célula pai alta [0..72) deve incluir item2 que a sobrepõe"
+        );
+        assert!(app.is_cell_selected(CellAddress::new(item2, ids.item_prod)));
+        assert!(!vis
+            .selected_cells
+            .contains(&CellAddress::new(r0, ids.ped_num)));
+        let &(min_x, max_x, min_y, max_y) = &vis.range_boxes[0];
+        assert!(max_x - min_x > 20.0);
+        assert!(max_y - min_y >= 3 * nestor_layout::ROW_HEIGHT);
+    }
+
+    #[test]
+    fn schema_error_and_history_modes_are_localized_l05() {
+        let app_en = EditorApp::new_with_prefs(
+            Locale::En,
+            UserPrefs::default(),
+            AppSessionState::default(),
+            None,
+        );
+        let msg = app_en.format_schema_error(&nestor_core::SchemaError::CannotRemoveRootType);
+        assert!(
+            !msg.contains("não é possível") && msg.to_ascii_lowercase().contains("root"),
+            "SchemaError não foi traduzido em EN: {msg}"
+        );
+        let dup = app_en
+            .format_schema_error(&nestor_core::SchemaError::DuplicateFieldName("Qtde".into()));
+        assert!(
+            !dup.contains("já existe") && dup.contains("Qtde"),
+            "DuplicateFieldName não foi traduzido em EN: {dup}"
+        );
+        assert_eq!(
+            crate::popovers::localized_import_history_mode("mesclar", &app_en.t().excel),
+            "Merge"
+        );
+        assert_eq!(
+            crate::popovers::localized_import_history_mode("cli-incrementar", &app_en.t().excel),
+            "CLI · Append"
+        );
+        assert_eq!(
+            crate::popovers::localized_import_history_mode("mesclar", &Locale::Fr.strings().excel),
+            "Fusionner"
+        );
+    }
+}
