@@ -148,10 +148,39 @@ impl Document {
         self.records.values_mut()
     }
 
-    pub(crate) fn insert_raw_record(&mut self, record: Record) {
+    pub(crate) fn insert_raw_record(&mut self, record: Record) -> bool {
         let id = record.id;
+        if self.id_index.contains_key(&id) {
+            return false;
+        }
         let key = self.records.insert(record);
         self.id_index.insert(id, key);
+        true
+    }
+
+    /// Verifica se uma subárvore contém algum `RecordId` já existente no documento ou repetido internamente.
+    #[must_use]
+    pub fn validate_new_subtree_ids(&self, subtree: &RecordSubtree) -> Option<RecordId> {
+        let mut seen = std::collections::HashSet::new();
+        self.find_duplicate_subtree_id(subtree, &mut seen)
+    }
+
+    fn find_duplicate_subtree_id(
+        &self,
+        subtree: &RecordSubtree,
+        seen: &mut std::collections::HashSet<RecordId>,
+    ) -> Option<RecordId> {
+        if self.id_index.contains_key(&subtree.id) || !seen.insert(subtree.id) {
+            return Some(subtree.id);
+        }
+        for children in subtree.children.values() {
+            for ch in children {
+                if let Some(dup) = self.find_duplicate_subtree_id(ch, seen) {
+                    return Some(dup);
+                }
+            }
+        }
+        None
     }
 
     pub(crate) fn remove_raw_record(&mut self, id: RecordId) -> Option<Record> {
@@ -450,5 +479,22 @@ impl Document {
             .values()
             .filter(|r| r.type_id == type_id && !r.get_scalar(field_id).is_null())
             .count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::synthetic::build_demo_document;
+
+    #[test]
+    fn insert_raw_record_rejects_duplicate_id() {
+        let (mut doc, ids) = build_demo_document();
+        let existing_id = doc.root_records[0];
+        let count_before = doc.total_records();
+        let dup = Record::new(existing_id, ids.root_type, None);
+        assert!(!doc.insert_raw_record(dup));
+        assert_eq!(doc.total_records(), count_before);
+        assert!(doc.record(existing_id).is_some());
     }
 }

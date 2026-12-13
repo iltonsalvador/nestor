@@ -573,4 +573,159 @@ mod tests {
             Some((p0, ids.ped_itens))
         );
     }
+
+    #[test]
+    fn invalid_operations_leave_document_unchanged_i02() {
+        #[allow(clippy::type_complexity)]
+        fn snapshot_tree(
+            doc: &Document,
+        ) -> (
+            Vec<RecordId>,
+            Vec<(
+                RecordId,
+                TypeId,
+                Option<(RecordId, FieldId)>,
+                Vec<(FieldId, Vec<RecordId>)>,
+            )>,
+            usize,
+        ) {
+            let mut recs: Vec<_> = doc
+                .iter_records()
+                .map(|r| {
+                    let mut cl: Vec<(FieldId, Vec<RecordId>)> =
+                        r.child_lists.iter().map(|(f, v)| (*f, v.clone())).collect();
+                    cl.sort_by_key(|(f, _)| f.0);
+                    (r.id, r.type_id, r.parent, cl)
+                })
+                .collect();
+            recs.sort_by_key(|(id, ..)| id.0);
+            let total_fields: usize = doc.schema.types.values().map(|t| t.fields.len()).sum();
+            (
+                doc.root_records.clone(),
+                recs,
+                doc.schema.types.len() * 1000 + total_fields,
+            )
+        }
+
+        let (mut doc, ids) = build_demo_document();
+        let mut hist = UndoHistory::new();
+        let snap0 = snapshot_tree(&doc);
+
+        // 1. AddField criando ciclo no schema (List apontando para root_type) não pode mutar o schema
+        let bad_field = FieldDef::list("CicloRaiz", ids.root_type);
+        let r1 = hist.apply(
+            &mut doc,
+            Operation::Schema(SchemaOp::AddField {
+                type_id: ids.item_type,
+                field: bad_field,
+                index: 0,
+            }),
+            "Ciclo AddField",
+        );
+        assert!(r1.is_err());
+        assert_eq!(snapshot_tree(&doc), snap0);
+
+        // 2. AddRecordType com id já existente não pode sobrescrever nem deixar campo órfão
+        let dup_type = doc.schema.type_def(ids.item_type).unwrap().clone();
+        let r2 = hist.apply(
+            &mut doc,
+            Operation::Schema(SchemaOp::AddRecordType {
+                parent_type_id: ids.root_type,
+                collection_field: FieldDef::list("DupSub", ids.item_type),
+                new_type: dup_type,
+                field_index: 0,
+            }),
+            "Dup AddRecordType",
+        );
+        assert!(r2.is_err());
+        assert_eq!(snapshot_tree(&doc), snap0);
+
+        // 3. InsertRecord / InsertChildRecord com RecordId duplicado é rejeitado sem mutação
+        let existing_root = doc.root_records[0];
+        let mut dup_sub = RecordSubtree::new_empty(existing_root, ids.root_type);
+        dup_sub
+            .scalar_values
+            .insert(ids.ped_cliente, Value::Text("Corrompido".into()));
+        let r3 = hist.apply(
+            &mut doc,
+            Operation::Data(DataOp::InsertRecord {
+                record: dup_sub,
+                index: 0,
+            }),
+            "Dup RecordId",
+        );
+        assert!(r3.is_err());
+        assert_eq!(snapshot_tree(&doc), snap0);
+
+        // 4. MoveRecord para pai de tipo incompatível / inexistente / ciclo deixa árvore intacta
+        let p0 = doc.root_records[0];
+        let p1 = doc.root_records[1];
+        let item0 = doc.record(p0).unwrap().children(ids.ped_itens)[0];
+
+        // Item tentando virar raiz (new_parent = None mas item_type != root_type)
+        let r4a = hist.apply(
+            &mut doc,
+            Operation::Data(DataOp::MoveRecord {
+                record_id: item0,
+                new_parent: None,
+                new_index: 0,
+            }),
+            "Item na raiz",
+        );
+        assert!(r4a.is_err());
+        assert_eq!(snapshot_tree(&doc), snap0);
+
+        // Pai inexistente
+        let r4b = hist.apply(
+            &mut doc,
+            Operation::Data(DataOp::MoveRecord {
+                record_id: item0,
+                new_parent: Some((RecordId::new(), ids.ped_itens)),
+                new_index: 0,
+            }),
+            "Pai inexistente",
+        );
+        assert!(r4b.is_err());
+        assert_eq!(snapshot_tree(&doc), snap0);
+
+        // Pedido movido para dentro de outro Pedido (ciclo / incompatível)
+        let r4c = hist.apply(
+            &mut doc,
+            Operation::Data(DataOp::MoveRecord {
+                record_id: p0,
+                new_parent: Some((p1, ids.ped_itens)),
+                new_index: 0,
+            }),
+            "Ciclo / tipo inválido",
+        );
+        assert!(r4c.is_err());
+        assert_eq!(snapshot_tree(&doc), snap0);
+
+        // 5. ReorderRecords não-permutação (duplicata / faltando) é rejeitado sem alterar ordem
+        let mut bad_order = doc.root_records.clone();
+        bad_order[1] = bad_order[0];
+        let r5a = hist.apply(
+            &mut doc,
+            Operation::Data(DataOp::ReorderRecords {
+                parent: None,
+                new_order: bad_order,
+            }),
+            "Reorder duplicado",
+        );
+        assert!(r5a.is_err());
+        assert_eq!(snapshot_tree(&doc), snap0);
+
+        let mut short_order = doc.root_records.clone();
+        short_order.pop();
+        let r5b = hist.apply(
+            &mut doc,
+            Operation::Data(DataOp::ReorderRecords {
+                parent: None,
+                new_order: short_order,
+            }),
+            "Reorder curto",
+        );
+        assert!(r5b.is_err());
+        assert_eq!(snapshot_tree(&doc), snap0);
+    }
 }

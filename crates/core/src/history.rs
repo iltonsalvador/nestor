@@ -499,6 +499,11 @@ fn apply_data_forward(
                     record.type_id,
                 )));
             }
+            if let Some(dup_id) = doc.validate_new_subtree_ids(record) {
+                return Err(OperationError::Invalid(format!(
+                    "RecordId duplicado '{dup_id}'"
+                )));
+            }
             if !defer_uniqueness {
                 let mut intra_seen = HashMap::new();
                 check_subtree_uniqueness(doc, record, None, &mut intra_seen)?;
@@ -521,6 +526,11 @@ fn apply_data_forward(
         } => {
             if doc.record(*parent_id).is_none() {
                 return Err(OperationError::RecordNotFound(*parent_id));
+            }
+            if let Some(dup_id) = doc.validate_new_subtree_ids(record) {
+                return Err(OperationError::Invalid(format!(
+                    "RecordId duplicado '{dup_id}'"
+                )));
             }
             if !defer_uniqueness {
                 let mut intra_seen = HashMap::new();
@@ -604,6 +614,37 @@ fn apply_data_forward(
                     .ok_or(OperationError::RecordNotFound(*record_id))?;
                 (rec.type_id, rec.parent)
             };
+            match new_parent {
+                None => {
+                    if rec_type != doc.schema.root_type {
+                        return Err(OperationError::Schema(SchemaError::IncompatibleFieldKind));
+                    }
+                }
+                Some((pid, cfid)) => {
+                    let parent_rec = doc
+                        .record(*pid)
+                        .ok_or(OperationError::RecordNotFound(*pid))?;
+                    let parent_type = parent_rec.type_id;
+                    // Rejeita ciclo: nenhum ancestral de `pid` (incluindo `pid`) pode ser `record_id`.
+                    let mut anc = Some(*pid);
+                    while let Some(cur) = anc {
+                        if cur == *record_id {
+                            return Err(OperationError::Schema(SchemaError::CycleDetected(
+                                rec_type,
+                            )));
+                        }
+                        anc = doc.record(cur).and_then(|r| r.parent.map(|(p, _)| p));
+                    }
+                    let valid_target = doc
+                        .schema
+                        .type_def(parent_type)
+                        .and_then(|td| td.field(*cfid))
+                        .is_some_and(|f| matches!(f.kind, FieldKind::List { item_type } if item_type == rec_type));
+                    if !valid_target {
+                        return Err(OperationError::Schema(SchemaError::IncompatibleFieldKind));
+                    }
+                }
+            }
             let new_parent_pid = new_parent.map(|(p, _)| p);
             if !defer_uniqueness && old_parent.map(|(p, _)| p) != new_parent_pid {
                 if let Some(td) = doc.schema.type_def(rec_type) {
@@ -699,14 +740,27 @@ fn apply_data_forward(
         }
         DataOp::ReorderRecords { parent, new_order } => {
             let old_order = if let Some((pid, fid)) = parent {
-                let rec = doc
-                    .record_mut(*pid)
-                    .ok_or(OperationError::RecordNotFound(*pid))?;
-                let list = rec.child_lists.entry(*fid).or_default();
-                let old = list.clone();
-                *list = new_order.clone();
+                let old = doc
+                    .record(*pid)
+                    .ok_or(OperationError::RecordNotFound(*pid))?
+                    .children(*fid)
+                    .to_vec();
+                if !is_exact_permutation(&old, new_order) {
+                    return Err(OperationError::Invalid(
+                        "ReorderRecords exige permutação exata dos registros".to_string(),
+                    ));
+                }
+                if let Some(rec) = doc.record_mut(*pid) {
+                    let list = rec.child_lists.entry(*fid).or_default();
+                    *list = new_order.clone();
+                }
                 old
             } else {
+                if !is_exact_permutation(&doc.root_records, new_order) {
+                    return Err(OperationError::Invalid(
+                        "ReorderRecords exige permutação exata das raízes".to_string(),
+                    ));
+                }
                 let old = doc.root_records.clone();
                 doc.root_records = new_order.clone();
                 old
@@ -806,9 +860,21 @@ fn apply_schema_forward(
                 .schema
                 .type_def_mut(*type_id)
                 .ok_or(OperationError::Schema(SchemaError::TypeNotFound(*type_id)))?;
+            if td.field(fid).is_some() {
+                return Err(OperationError::Invalid(format!(
+                    "FieldId duplicado '{fid}'"
+                )));
+            }
             let pos = (*index).min(td.fields.len());
             td.fields.insert(pos, field.clone());
-            doc.schema.validate_strict_tree()?;
+            if let Err(err) = doc.schema.validate_strict_tree() {
+                if let Some(td_revert) = doc.schema.type_def_mut(*type_id) {
+                    if pos < td_revert.fields.len() {
+                        td_revert.fields.remove(pos);
+                    }
+                }
+                return Err(err.into());
+            }
             if is_scalar {
                 doc.schema.sync_groups_on_field_insert(*type_id, fid);
             }
@@ -1230,13 +1296,30 @@ fn apply_schema_forward(
                 )));
             }
             let new_type_id = new_type.id;
+            if doc.schema.types.contains_key(&new_type_id) {
+                return Err(OperationError::Invalid(format!(
+                    "TypeId duplicado '{new_type_id}'"
+                )));
+            }
             let coll_fid = collection_field.id;
             doc.schema.types.insert(new_type_id, new_type.clone());
+            let mut inserted_pos = None;
             if let Some(parent_td) = doc.schema.type_def_mut(*parent_type_id) {
                 let pos = (*field_index).min(parent_td.fields.len());
                 parent_td.fields.insert(pos, collection_field.clone());
+                inserted_pos = Some(pos);
             }
-            doc.schema.validate_strict_tree()?;
+            if let Err(err) = doc.schema.validate_strict_tree() {
+                if let (Some(pos), Some(parent_td)) =
+                    (inserted_pos, doc.schema.type_def_mut(*parent_type_id))
+                {
+                    if pos < parent_td.fields.len() {
+                        parent_td.fields.remove(pos);
+                    }
+                }
+                doc.schema.types.remove(&new_type_id);
+                return Err(err.into());
+            }
             Ok((
                 InverseAction::RemoveAddedRecordType {
                     parent_type_id: *parent_type_id,
@@ -1987,4 +2070,15 @@ fn attach_record(
         let pos = new_index.min(doc.root_records.len());
         doc.root_records.insert(pos, record_id);
     }
+}
+
+fn is_exact_permutation(old_order: &[RecordId], new_order: &[RecordId]) -> bool {
+    if old_order.len() != new_order.len() {
+        return false;
+    }
+    let old_set: HashSet<RecordId> = old_order.iter().copied().collect();
+    let mut seen = HashSet::with_capacity(new_order.len());
+    new_order
+        .iter()
+        .all(|id| old_set.contains(id) && seen.insert(*id))
 }
