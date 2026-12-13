@@ -2515,24 +2515,24 @@ pub fn import_excel_multi_new_document(
                                     MultiSourceRole::ChildOfImported {
                                         parent_source_idx: gp_idx,
                                     } => {
-                                        let gp_rid =
-                                            first_parent_rid_by_source[gp_idx].or_else(|| {
-                                                let gp_auto = RecordId::new();
-                                                let gp_tid = source_type_ids[gp_idx];
-                                                let gp_sub =
-                                                    RecordSubtree::new_empty(gp_auto, gp_tid);
-                                                doc.insert_subtree_at(
-                                                    None,
-                                                    doc.root_records.len(),
-                                                    gp_sub,
-                                                );
-                                                first_parent_rid_by_source[gp_idx] = Some(gp_auto);
-                                                Some(gp_auto)
-                                            });
+                                        let gp_rid = ensure_first_parent_for_source(
+                                            &mut doc,
+                                            specs,
+                                            &source_type_ids,
+                                            &source_collection_fields,
+                                            &mut first_parent_rid_by_source,
+                                            gp_idx,
+                                        );
                                         gp_rid.zip(source_collection_fields[parent_source_idx])
                                     }
                                     _ => None,
                                 };
+                                if specs[parent_source_idx].role != MultiSourceRole::Root
+                                    && p_parent.is_none()
+                                {
+                                    ignored_orphans += 1;
+                                    continue;
+                                }
                                 let p_insert_idx = match p_parent {
                                     Some((gp_rid, cfid)) => doc
                                         .record(gp_rid)
@@ -2541,6 +2541,8 @@ pub fn import_excel_multi_new_document(
                                     None => doc.root_records.len(),
                                 };
                                 doc.insert_subtree_at(p_parent, p_insert_idx, p_sub);
+                                first_parent_rid_by_source[parent_source_idx]
+                                    .get_or_insert(new_pid);
                                 if !link_key.is_empty() {
                                     key_maps[parent_source_idx].insert(link_key.clone(), new_pid);
                                 }
@@ -2612,6 +2614,45 @@ pub fn import_excel_multi_new_document(
         cols_imported: total_cols_imported,
         warnings,
     })
+}
+
+fn ensure_first_parent_for_source(
+    doc: &mut Document,
+    specs: &[MultiSourceSpec],
+    source_type_ids: &[TypeId],
+    source_collection_fields: &[Option<FieldId>],
+    first_parent_rid_by_source: &mut [Option<RecordId>],
+    src_idx: usize,
+) -> Option<RecordId> {
+    if let Some(existing) = first_parent_rid_by_source[src_idx] {
+        return Some(existing);
+    }
+    let parent_opt = match specs[src_idx].role {
+        MultiSourceRole::Root => None,
+        MultiSourceRole::ChildOfImported { parent_source_idx } => {
+            let pid = ensure_first_parent_for_source(
+                doc,
+                specs,
+                source_type_ids,
+                source_collection_fields,
+                first_parent_rid_by_source,
+                parent_source_idx,
+            )?;
+            let cfid = source_collection_fields[src_idx]?;
+            Some((pid, cfid))
+        }
+        MultiSourceRole::ChildOfExisting { .. } => return None,
+    };
+    let rid = RecordId::new();
+    let tid = source_type_ids[src_idx];
+    let sub = RecordSubtree::new_empty(rid, tid);
+    let idx = match parent_opt {
+        Some((pid, cfid)) => doc.record(pid).map(|r| r.children(cfid).len()).unwrap_or(0),
+        None => doc.root_records.len(),
+    };
+    doc.insert_subtree_at(parent_opt, idx, sub);
+    first_parent_rid_by_source[src_idx] = Some(rid);
+    Some(rid)
 }
 
 /// Constrói lote atômico de incremento para múltiplas origens no documento atual (I28, I29, I47).
@@ -2855,12 +2896,14 @@ pub fn build_multi_append_import_plan(
                     record: sub,
                     index: cur,
                 }));
-            } else {
+            } else if target_type == doc.schema.root_type {
                 ops.push(Operation::Data(DataOp::InsertRecord {
                     record: sub,
                     index: root_offset,
                 }));
                 root_offset += 1;
+            } else {
+                continue;
             }
             inserted_ids.push(rid);
             block_inserted += 1;

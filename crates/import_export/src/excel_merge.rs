@@ -454,6 +454,8 @@ pub fn build_merge_import_plan(
         vec![HashMap::new(); specs.len()];
     // Subconjunto de pais que apareceram na planilha (necessário para I121 ao excluir filhos ausentes).
     let mut touched_parents_by_source: Vec<HashSet<RecordId>> = vec![HashSet::new(); specs.len()];
+    // Subárvores já marcadas para exclusão em etapas anteriores da mesclagem (pais excluídos).
+    let mut deleted_rids: HashSet<RecordId> = HashSet::new();
 
     for (step_idx, &src_idx) in order.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -605,7 +607,10 @@ pub fn build_merge_import_plan(
         // Indexa registros existentes neste bloco (`(parent_opt, composite_key) -> Vec<RecordId>`).
         let mut doc_index: HashMap<(Option<RecordId>, String), Vec<RecordId>> = HashMap::new();
         let mut existing_block_rids: Vec<RecordId> = Vec::new();
-        for rec in doc.iter_records().filter(|r| r.type_id == sp.target_type) {
+        for rec in doc
+            .iter_records()
+            .filter(|r| r.type_id == sp.target_type && !deleted_rids.contains(&r.id))
+        {
             existing_block_rids.push(rec.id);
             let parent_opt = if sp.parent_source_idx.is_some() {
                 rec.parent.map(|(pid, _)| pid)
@@ -649,7 +654,10 @@ pub fn build_merge_import_plan(
         // Indexa também todos os possíveis registros pais no documento para resolução de filhos (I57).
         if let Some(p_src_idx) = sp.parent_source_idx {
             let p_type = specs[p_src_idx].target_type;
-            for prec in doc.iter_records().filter(|r| r.type_id == p_type) {
+            for prec in doc
+                .iter_records()
+                .filter(|r| r.type_id == p_type && !deleted_rids.contains(&r.id))
+            {
                 resolved_parent_lookup[p_src_idx]
                     .entry(prec.id.0.to_string().to_lowercase())
                     .or_insert(prec.id);
@@ -886,8 +894,23 @@ pub fn build_merge_import_plan(
                     outcome.ignored += 1;
                     continue;
                 }
+                if sp.target_type != doc.schema.root_type
+                    && (parent_cfid.is_none() || row.parent_id.is_none())
+                {
+                    outcome.error_count += 1;
+                    outcome.validation_errors.push(ImportValidationError {
+                        source: sp.source.display_name.clone(),
+                        row_1based: row.row_1based,
+                        col_name: ex.fallback_parent_col.clone(),
+                        raw_value: String::new(),
+                        reason: ex.err_merge_parent_missing.clone(),
+                        severity: ValidationSeverity::Error,
+                    });
+                    continue;
+                }
                 let new_rid = RecordId::new();
                 let mut sub = RecordSubtree::new_empty(new_rid, sp.target_type);
+                let mut pending_override_ops = Vec::new();
                 for (mi, val) in &row.values {
                     let mc = &mapped_cols[*mi];
                     if val.is_null() {
@@ -896,12 +919,10 @@ pub fn build_merge_import_plan(
                     if mc.is_col_calc {
                         if mc.replace_formula {
                             outcome.replaced_formula_cells += 1;
-                            outcome
-                                .operations
-                                .push(Operation::Data(DataOp::SetCellOverride {
-                                    address: CellAddress::new(new_rid, mc.field_id),
-                                    override_val: CellOverride::Literal(val.clone()),
-                                }));
+                            pending_override_ops.push(Operation::Data(DataOp::SetCellOverride {
+                                address: CellAddress::new(new_rid, mc.field_id),
+                                override_val: CellOverride::Literal(val.clone()),
+                            }));
                         }
                     } else {
                         sub.scalar_values.insert(mc.field_id, val.clone());
@@ -930,6 +951,7 @@ pub fn build_merge_import_plan(
                         }));
                     root_insert_pos += 1;
                 }
+                outcome.operations.extend(pending_override_ops);
                 if let Some(k) = row.key {
                     resolved_parent_lookup[src_idx].insert(k, new_rid);
                 }
@@ -1085,6 +1107,7 @@ pub fn build_merge_import_plan(
                 })
                 .collect();
             for del_rid in candidates {
+                mark_subtree_deleted(doc, del_rid, &mut deleted_rids);
                 let desc = count_descendants(doc, del_rid);
                 outcome.deleted += 1;
                 outcome.deleted_children += desc;
@@ -1140,6 +1163,19 @@ fn count_descendants(doc: &Document, rid: RecordId) -> usize {
         }
     }
     total
+}
+
+fn mark_subtree_deleted(doc: &Document, rid: RecordId, deleted_rids: &mut HashSet<RecordId>) {
+    if !deleted_rids.insert(rid) {
+        return;
+    }
+    if let Some(rec) = doc.record(rid) {
+        for children in rec.child_lists.values() {
+            for &cid in children {
+                mark_subtree_deleted(doc, cid, deleted_rids);
+            }
+        }
+    }
 }
 
 fn values_semantically_equal(a: &Value, b: &Value) -> bool {
@@ -1412,5 +1448,266 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn merge_new_record_with_formula_override_applies_cleanly() {
+        let path = std::env::temp_dir().join(format!(
+            "nestor_xl_merge_new_ovr_{}.xlsx",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let (mut doc, ids) = build_demo_document();
+        let mut calc_f = nestor_core::FieldDef::scalar("StatusCalc", nestor_core::ScalarKind::Text);
+        calc_f.formula = Some("\"AUTO\"".into());
+        let calc_fid = calc_f.id;
+        doc.schema
+            .type_def_mut(ids.root_type)
+            .unwrap()
+            .fields
+            .push(calc_f);
+
+        let mut wb = rust_xlsxwriter::Workbook::new();
+        let ws = wb.add_worksheet();
+        ws.set_name("Pedido").unwrap();
+        ws.write_string(0, 0, "uid").unwrap();
+        ws.write_string(0, 1, "Cliente").unwrap();
+        ws.write_string(0, 2, "StatusCalc").unwrap();
+        // Novo registro (uid vazio) com valor manual para coluna calculada
+        ws.write_string(1, 0, "").unwrap();
+        ws.write_string(1, 1, "Cliente Override Novo").unwrap();
+        ws.write_string(1, 2, "MANUAL").unwrap();
+        wb.save(&path).unwrap();
+
+        let prev = preview_excel_source(&path, &ExcelSourceRef::sheet("Pedido"), true, None, "Col")
+            .unwrap();
+        let mut cols = build_merge_column_configs(&doc, ids.root_type, &prev.columns, None);
+        for c in &mut cols {
+            if c.source_name == "StatusCalc" {
+                c.include = true;
+                c.allow_update = true;
+                c.formula_policy = FormulaImportPolicy::ReplaceWithValue;
+            }
+        }
+        let spec = MergeSourceSpec {
+            source: ExcelSourceRef::sheet("Pedido"),
+            has_header: true,
+            header_row_1based: None,
+            target_type: ids.root_type,
+            parent_source_idx: None,
+            link_source_col_idx: None,
+            parent_link_target_field: None,
+            orphan_policy: OrphanPolicy::Error,
+            match_keys: vec![MergeKeyColumn {
+                source_index: 0,
+                target_field: None,
+            }],
+            case_insensitive_keys: true,
+            existing_policy: MergeExistingPolicy::OverwriteNonEmpty,
+            new_policy: MergeNewPolicy::Create,
+            missing_policy: MergeMissingPolicy::Keep,
+            dup_sheet_policy: MergeDuplicateSheetPolicy::UseFirst,
+            dup_doc_policy: MergeDuplicateDocPolicy::UpdateFirst,
+            replace_all_formulas: true,
+            columns: cols,
+        };
+        let outcome = build_merge_import_plan(
+            &doc,
+            &path,
+            &[spec],
+            ImportErrorPolicy::ImportValidOnly,
+            "R$",
+            false,
+            &|_, _| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(outcome.inserted, 1);
+        let mut hist = UndoHistory::new();
+        hist.apply(&mut doc, Operation::Batch(outcome.operations), "Mesclar")
+            .expect("SetCellOverride on newly inserted record must succeed");
+        let last_root = *doc.root_records.last().unwrap();
+        assert_eq!(
+            doc.cell_overrides
+                .get(&CellAddress::new(last_root, calc_fid)),
+            Some(&CellOverride::Literal(Value::Text("MANUAL".into())))
+        );
+    }
+
+    #[test]
+    fn merge_child_block_with_unresolved_parent_preserves_single_root_invariant() {
+        let path = std::env::temp_dir().join(format!(
+            "nestor_xl_merge_child_root_{}.xlsx",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let (mut doc, ids) = build_demo_document();
+        let mut wb = rust_xlsxwriter::Workbook::new();
+        let ws = wb.add_worksheet();
+        ws.set_name("Itens").unwrap();
+        ws.write_string(0, 0, "uid").unwrap();
+        ws.write_string(0, 1, "Produto").unwrap();
+        ws.write_string(1, 0, "").unwrap();
+        ws.write_string(1, 1, "Produto Órfão").unwrap();
+        wb.save(&path).unwrap();
+
+        let prev = preview_excel_source(&path, &ExcelSourceRef::sheet("Itens"), true, None, "Col")
+            .unwrap();
+        let spec = MergeSourceSpec {
+            source: ExcelSourceRef::sheet("Itens"),
+            has_header: true,
+            header_row_1based: None,
+            target_type: ids.item_type,
+            parent_source_idx: None,
+            link_source_col_idx: None,
+            parent_link_target_field: None,
+            orphan_policy: OrphanPolicy::Ignore,
+            match_keys: vec![MergeKeyColumn {
+                source_index: 0,
+                target_field: None,
+            }],
+            case_insensitive_keys: true,
+            existing_policy: MergeExistingPolicy::OverwriteNonEmpty,
+            new_policy: MergeNewPolicy::Create,
+            missing_policy: MergeMissingPolicy::Keep,
+            dup_sheet_policy: MergeDuplicateSheetPolicy::UseFirst,
+            dup_doc_policy: MergeDuplicateDocPolicy::UpdateFirst,
+            replace_all_formulas: false,
+            columns: build_merge_column_configs(&doc, ids.item_type, &prev.columns, None),
+        };
+        let outcome = build_merge_import_plan(
+            &doc,
+            &path,
+            &[spec],
+            ImportErrorPolicy::ImportValidOnly,
+            "R$",
+            false,
+            &|_, _| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        let mut hist = UndoHistory::new();
+        let _ = hist.apply(&mut doc, Operation::Batch(outcome.operations), "Mesclar");
+        assert!(
+            doc.root_records
+                .iter()
+                .all(|rid| doc.record(*rid).unwrap().type_id == doc.schema.root_type),
+            "single-root invariant violated: child record inserted in doc.root_records"
+        );
+    }
+
+    #[test]
+    fn merge_delete_parent_excludes_deleted_parents_from_child_resolution() {
+        let path = std::env::temp_dir().join(format!(
+            "nestor_xl_merge_del_parent_{}.xlsx",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let (mut doc, ids) = build_demo_document();
+        // Pedido 0 será ausente da aba Pedido (logo deletado); os outros continuam.
+        let deleted_ped_uid = doc.root_records[0].0.to_string();
+        let mut wb = rust_xlsxwriter::Workbook::new();
+        let ws_p = wb.add_worksheet();
+        ws_p.set_name("Pedido").unwrap();
+        ws_p.write_string(0, 0, "uid").unwrap();
+        ws_p.write_string(0, 1, "Cliente").unwrap();
+        for (idx, rid) in doc.root_records.iter().enumerate().skip(1) {
+            ws_p.write_string(idx as u32, 0, rid.0.to_string()).unwrap();
+            ws_p.write_string(idx as u32, 1, format!("Cli {idx}"))
+                .unwrap();
+        }
+        let ws_i = wb.add_worksheet();
+        ws_i.set_name("Itens").unwrap();
+        ws_i.write_string(0, 0, "uid").unwrap();
+        ws_i.write_string(0, 1, "Pedido_uid").unwrap();
+        ws_i.write_string(0, 2, "Produto").unwrap();
+        // Filho novo tentando apontar para o pai deletado
+        ws_i.write_string(1, 0, "").unwrap();
+        ws_i.write_string(1, 1, &deleted_ped_uid).unwrap();
+        ws_i.write_string(1, 2, "Item para Pai Excluído").unwrap();
+        wb.save(&path).unwrap();
+
+        let prev_p =
+            preview_excel_source(&path, &ExcelSourceRef::sheet("Pedido"), true, None, "Col")
+                .unwrap();
+        let prev_i =
+            preview_excel_source(&path, &ExcelSourceRef::sheet("Itens"), true, None, "Col")
+                .unwrap();
+        let spec_p = MergeSourceSpec {
+            source: ExcelSourceRef::sheet("Pedido"),
+            has_header: true,
+            header_row_1based: None,
+            target_type: ids.root_type,
+            parent_source_idx: None,
+            link_source_col_idx: None,
+            parent_link_target_field: None,
+            orphan_policy: OrphanPolicy::Error,
+            match_keys: vec![MergeKeyColumn {
+                source_index: 0,
+                target_field: None,
+            }],
+            case_insensitive_keys: true,
+            existing_policy: MergeExistingPolicy::OverwriteNonEmpty,
+            new_policy: MergeNewPolicy::Create,
+            missing_policy: MergeMissingPolicy::Delete,
+            dup_sheet_policy: MergeDuplicateSheetPolicy::UseFirst,
+            dup_doc_policy: MergeDuplicateDocPolicy::UpdateFirst,
+            replace_all_formulas: false,
+            columns: build_merge_column_configs(&doc, ids.root_type, &prev_p.columns, None),
+        };
+        let mut cols_i = build_merge_column_configs(&doc, ids.item_type, &prev_i.columns, None);
+        for c in &mut cols_i {
+            if c.source_name == "Pedido_uid" {
+                c.include = false;
+            }
+        }
+        let spec_i = MergeSourceSpec {
+            source: ExcelSourceRef::sheet("Itens"),
+            has_header: true,
+            header_row_1based: None,
+            target_type: ids.item_type,
+            parent_source_idx: Some(0),
+            link_source_col_idx: Some(1),
+            parent_link_target_field: None,
+            orphan_policy: OrphanPolicy::Ignore,
+            match_keys: vec![MergeKeyColumn {
+                source_index: 0,
+                target_field: None,
+            }],
+            case_insensitive_keys: true,
+            existing_policy: MergeExistingPolicy::OverwriteNonEmpty,
+            new_policy: MergeNewPolicy::Create,
+            missing_policy: MergeMissingPolicy::Keep,
+            dup_sheet_policy: MergeDuplicateSheetPolicy::UseFirst,
+            dup_doc_policy: MergeDuplicateDocPolicy::UpdateFirst,
+            replace_all_formulas: false,
+            columns: cols_i,
+        };
+        let outcome = build_merge_import_plan(
+            &doc,
+            &path,
+            &[spec_p, spec_i],
+            ImportErrorPolicy::ImportValidOnly,
+            "R$",
+            false,
+            &|_, _| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        let mut hist = UndoHistory::new();
+        hist.apply(&mut doc, Operation::Batch(outcome.operations), "Mesclar")
+            .expect("merge batch must not reference parents deleted earlier in the batch");
     }
 }
