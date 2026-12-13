@@ -27,6 +27,14 @@ use nestor_core::{CellAddress, Document, FieldId, RecordId, ScalarKind, TypeId};
 use nestor_view::{ViewCache, ViewState};
 use std::collections::HashSet;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CellBounds {
+    pub x: f32,
+    pub width: f32,
+    pub y_top: i64,
+    pub height: i64,
+}
+
 #[derive(Clone, Debug)]
 pub struct VisibleCell {
     pub address: CellAddress,
@@ -182,6 +190,70 @@ pub fn compute_viewport(
     }
 
     plan
+}
+
+/// Calcula os limites geométricos de uma única célula em coordenadas de layout sem
+/// construir um `ViewportPlan` global (`[D01]`).
+#[must_use]
+pub fn compute_cell_bounds(
+    doc: &Document,
+    view: &ViewState,
+    cache: &ViewCache,
+    columns: &ColumnLayout,
+    metrics: &LayoutMetrics,
+    addr: CellAddress,
+) -> Option<CellBounds> {
+    let rec = doc.record(addr.record_id)?;
+    let col = columns.leaves.iter().find(|c| {
+        c.owner_type == rec.type_id
+            && matches!(c.kind, LeafKind::Scalar { field_id, .. } if field_id == addr.field_id)
+    })?;
+
+    // Caminho de descida: (parent_id, collection_field, child_id)
+    let mut down_steps: Vec<(RecordId, FieldId, RecordId)> = Vec::new();
+    let mut cur_id = addr.record_id;
+    let mut guard = 0usize;
+    while let Some((pid, coll_fid)) = doc.record(cur_id).and_then(|r| r.parent) {
+        down_steps.push((pid, coll_fid, cur_id));
+        cur_id = pid;
+        guard += 1;
+        if guard > 64 {
+            return None;
+        }
+    }
+    let root_id = cur_id;
+    let &root_idx = metrics.root_index.get(&root_id)?;
+    let mut cur_y = metrics.root_fenwick.prefix_sum(root_idx);
+    let band_h = metrics.root_heights[root_idx];
+    let mut cur_h = if metrics.has_root_subtotals {
+        (band_h - SUBTOTAL_HEIGHT).max(ROW_HEIGHT)
+    } else {
+        band_h
+    };
+
+    for &(parent_id, coll_fid, child_id) in down_steps.iter().rev() {
+        if view.collapsed_blocks.contains(&coll_fid) {
+            return None;
+        }
+        let children = cache.children_for(doc, parent_id, coll_fid);
+        let pos = children.iter().position(|&c| c == child_id)?;
+        if let Some(prefixes) = metrics.collection_prefix_sums(parent_id, coll_fid) {
+            cur_y += prefixes[pos];
+            cur_h = prefixes[pos + 1] - prefixes[pos];
+        } else {
+            for &sib in &children[..pos] {
+                cur_y += metrics.record_height(doc, sib);
+            }
+            cur_h = metrics.record_height(doc, child_id);
+        }
+    }
+
+    Some(CellBounds {
+        x: col.x,
+        width: col.width,
+        y_top: cur_y,
+        height: cur_h,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

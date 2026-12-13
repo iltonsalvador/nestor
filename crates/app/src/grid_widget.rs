@@ -48,6 +48,139 @@ const ROW_MARGIN_W: f32 = 36.0;
 const SCROLLBAR_W: f32 = 14.0;
 const FOOTER_H: f32 = 28.0;
 
+fn record_has_ancestor_in(
+    doc: &nestor_core::Document,
+    record_id: RecordId,
+    set: &std::collections::HashSet<RecordId>,
+) -> bool {
+    let mut cur = Some(record_id);
+    let mut guard = 0usize;
+    while let Some(rid) = cur {
+        if set.contains(&rid) {
+            return true;
+        }
+        cur = doc.record(rid).and_then(|r| r.parent.map(|(p, _)| p));
+        guard += 1;
+        if guard > 64 {
+            break;
+        }
+    }
+    false
+}
+
+/// Seleção restrita aos elementos visíveis no `ViewportPlan` corrente (`[D01]`).
+pub(crate) struct VisibleSelection {
+    pub selected_cells: std::collections::HashSet<CellAddress>,
+    pub selected_records: std::collections::HashSet<RecordId>,
+    pub range_boxes: Vec<(f32, f32, i64, i64)>,
+    pub root_col_selected: bool,
+}
+
+impl VisibleSelection {
+    pub(crate) fn compute(app: &EditorApp, plan: &ViewportPlan) -> Self {
+        let mut selected_cells = std::collections::HashSet::new();
+        let mut selected_records = std::collections::HashSet::new();
+        let mut range_boxes = Vec::new();
+        let mut root_col_selected = false;
+
+        match &app.view.selection {
+            None => {}
+            Some(Selection::Cell(addr)) => {
+                selected_cells.insert(*addr);
+                selected_records.insert(addr.record_id);
+            }
+            Some(Selection::Columns(cols)) => {
+                root_col_selected = cols
+                    .iter()
+                    .any(|&(tid, _)| tid == app.document.schema.root_type);
+                let vis_col_fields: std::collections::HashSet<FieldId> =
+                    visible_leaves_slice(app, plan)
+                        .iter()
+                        .filter_map(|c| match c.kind {
+                            LeafKind::Scalar { field_id, .. }
+                                if cols.contains(&(c.owner_type, field_id)) =>
+                            {
+                                Some(field_id)
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                for cell in &plan.cells {
+                    if vis_col_fields.contains(&cell.address.field_id) {
+                        selected_cells.insert(cell.address);
+                        selected_records.insert(cell.address.record_id);
+                    }
+                }
+            }
+            Some(Selection::Records(rids)) => {
+                let sel_roots: std::collections::HashSet<RecordId> = rids.iter().copied().collect();
+                selected_records.extend(sel_roots.iter().copied());
+                for bar in &plan.record_bars {
+                    if record_has_ancestor_in(&app.document, bar.record_id, &sel_roots) {
+                        selected_records.insert(bar.record_id);
+                    }
+                }
+                for cell in &plan.cells {
+                    if record_has_ancestor_in(&app.document, cell.address.record_id, &sel_roots) {
+                        selected_cells.insert(cell.address);
+                        selected_records.insert(cell.address.record_id);
+                    }
+                }
+            }
+            Some(sel @ (Selection::VisualRange { .. } | Selection::MultiRanges(_))) => {
+                for r in sel.all_ranges() {
+                    let ab = plan
+                        .cells
+                        .iter()
+                        .find(|c| c.address == r.anchor)
+                        .map(|c| (c.x, c.y_top))
+                        .or_else(|| {
+                            app.layout
+                                .cell_bounds(&app.document, &app.view, &app.view_cache, r.anchor)
+                                .map(|b| (b.x, b.y_top))
+                        });
+                    let fb = plan
+                        .cells
+                        .iter()
+                        .find(|c| c.address == r.focus)
+                        .map(|c| (c.x, c.y_top))
+                        .or_else(|| {
+                            app.layout
+                                .cell_bounds(&app.document, &app.view, &app.view_cache, r.focus)
+                                .map(|b| (b.x, b.y_top))
+                        });
+                    if let (Some((ax, ay)), Some((fx, fy))) = (ab, fb) {
+                        range_boxes.push((
+                            ax.min(fx) - 1.0,
+                            ax.max(fx) + 1.0,
+                            ay.min(fy),
+                            ay.max(fy),
+                        ));
+                    }
+                }
+                for cell in &plan.cells {
+                    if range_boxes.iter().any(|&(min_x, max_x, min_y, max_y)| {
+                        cell.x >= min_x
+                            && cell.x <= max_x
+                            && cell.y_top >= min_y
+                            && cell.y_top <= max_y
+                    }) {
+                        selected_cells.insert(cell.address);
+                        selected_records.insert(cell.address.record_id);
+                    }
+                }
+            }
+        }
+
+        Self {
+            selected_cells,
+            selected_records,
+            range_boxes,
+            root_col_selected,
+        }
+    }
+}
+
 pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
     let total_rect = ui.available_rect_before_wrap();
     if total_rect.width() < 100.0 || total_rect.height() < 120.0 {
@@ -118,19 +251,12 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
     let body_painter = painter.with_clip_rect(body_rect);
     let margin_painter = painter.with_clip_rect(margin_rect);
 
-    // Seleção retangular visual e registros selecionados pré-calculados
-    let selected_set: std::collections::HashSet<_> =
-        app.selected_cell_addresses().into_iter().collect();
-    let mut selected_records: std::collections::HashSet<RecordId> =
-        std::collections::HashSet::new();
-    if let Some(Selection::Records(rids)) = &app.view.selection {
-        selected_records.extend(rids.iter().copied());
-    }
-    for addr in &selected_set {
-        selected_records.insert(addr.record_id);
-    }
+    // Seleção restrita aos elementos visíveis no `plan` corrente (`[D01]`).
+    let vis_sel = VisibleSelection::compute(app, &plan);
+    let selected_set = &vis_sel.selected_cells;
+    let selected_records = &vis_sel.selected_records;
     let active_rec = app.active_record_id();
-    let related_hl = app.related_highlight(&selected_set);
+    let related_hl = app.related_highlight(selected_set);
 
     for band in &plan.bands {
         let y_top_screen = body_rect.top() + (band.y_top as f32 - app.scroll_y);
@@ -150,7 +276,8 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
             egui::pos2(margin_rect.left(), y_top_screen),
             egui::vec2(ROW_MARGIN_W, band.height as f32),
         );
-        let root_highlighted = app.is_record_in_active_ancestry(band.root_id)
+        let root_highlighted = vis_sel.root_col_selected
+            || app.is_record_in_active_ancestry(band.root_id)
             || selected_records.contains(&band.root_id)
             || related_hl.contains(&app.document, band.root_id);
         margin_painter.rect(
@@ -254,30 +381,7 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
         }
     }
 
-    let active_ranges = app
-        .view
-        .selection
-        .as_ref()
-        .map(Selection::all_ranges)
-        .unwrap_or_default();
-    let mut range_boxes: Vec<(f32, f32, i64, i64)> = Vec::new();
-    if matches!(
-        app.view.selection,
-        Some(Selection::VisualRange { .. } | Selection::MultiRanges(_))
-    ) {
-        for r in &active_ranges {
-            let a = plan.cells.iter().find(|c| c.address == r.anchor);
-            let f = plan.cells.iter().find(|c| c.address == r.focus);
-            if let (Some(ac), Some(fc)) = (a, f) {
-                range_boxes.push((
-                    ac.x.min(fc.x) - 1.0,
-                    ac.x.max(fc.x) + 1.0,
-                    ac.y_top.min(fc.y_top),
-                    ac.y_top.max(fc.y_top),
-                ));
-            }
-        }
-    }
+    let range_boxes = &vis_sel.range_boxes;
     let mut per_range_rects: Vec<Option<egui::Rect>> = vec![None; range_boxes.len()];
     let is_col_or_rec_sel = matches!(
         app.view.selection,
@@ -1181,7 +1285,7 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
         body_rect,
         header_line_h,
         &plan,
-        &selected_set,
+        &vis_sel,
         overlay_open,
         grid_layer_id,
     );
@@ -1270,7 +1374,7 @@ fn draw_header(
     body_rect: egui::Rect,
     header_line_h: f32,
     plan: &ViewportPlan,
-    selected_set: &std::collections::HashSet<CellAddress>,
+    vis_sel: &VisibleSelection,
     overlay_open: bool,
     grid_layer_id: egui::LayerId,
 ) -> Option<(FieldId, bool)> {
@@ -2076,7 +2180,14 @@ fn draw_header(
                     Some(Selection::Columns(cols))
                         if cols.contains(&(col.owner_type, *field_id))
                 );
-                let has_cell_selected_in_col = selected_set.iter().any(|a| a.field_id == *field_id);
+                let has_cell_selected_in_col = vis_sel
+                    .selected_cells
+                    .iter()
+                    .any(|a| a.field_id == *field_id)
+                    || vis_sel
+                        .range_boxes
+                        .iter()
+                        .any(|&(min_x, max_x, ..)| col.x >= min_x && col.x <= max_x);
                 let is_col_focused = app.focused_header
                     == Some(FocusedHeaderTarget::Column(col.owner_type, *field_id));
                 let col_formula_canon = app
@@ -3083,7 +3194,7 @@ fn handle_body_pointer(
             return;
         }
         if let Some(GridTarget::Cell(addr)) = hit_test(plan, local_x, local_y) {
-            if !app.selected_cell_addresses().contains(&addr) {
+            if !app.is_cell_selected(addr) {
                 app.set_active_cell(addr);
             }
             app.context_menu = Some(ContextMenuState {

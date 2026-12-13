@@ -1900,6 +1900,76 @@ impl EditorApp {
     }
 
     #[must_use]
+    pub fn is_cell_selected(&self, addr: CellAddress) -> bool {
+        let Some(sel) = &self.view.selection else {
+            return false;
+        };
+        match sel {
+            Selection::Cell(a) => *a == addr,
+            Selection::Columns(cols) => self
+                .document
+                .record(addr.record_id)
+                .is_some_and(|r| cols.contains(&(r.type_id, addr.field_id))),
+            Selection::Records(rids) => {
+                if rids.is_empty() {
+                    return false;
+                }
+                let mut cur = Some(addr.record_id);
+                let mut guard = 0usize;
+                while let Some(rid) = cur {
+                    if rids.contains(&rid) {
+                        return true;
+                    }
+                    cur = self
+                        .document
+                        .record(rid)
+                        .and_then(|r| r.parent.map(|(p, _)| p));
+                    guard += 1;
+                    if guard > 64 {
+                        break;
+                    }
+                }
+                false
+            }
+            Selection::VisualRange { anchor, focus } => {
+                self.is_cell_in_range(addr, *anchor, *focus)
+            }
+            Selection::MultiRanges(ranges) => ranges
+                .iter()
+                .any(|r| self.is_cell_in_range(addr, r.anchor, r.focus)),
+        }
+    }
+
+    fn is_cell_in_range(&self, addr: CellAddress, anchor: CellAddress, focus: CellAddress) -> bool {
+        if addr == focus {
+            return true;
+        }
+        let Some(cb) = self
+            .layout
+            .cell_bounds(&self.document, &self.view, &self.view_cache, addr)
+        else {
+            return false;
+        };
+        let Some(ab) =
+            self.layout
+                .cell_bounds(&self.document, &self.view, &self.view_cache, anchor)
+        else {
+            return false;
+        };
+        let Some(fb) = self
+            .layout
+            .cell_bounds(&self.document, &self.view, &self.view_cache, focus)
+        else {
+            return false;
+        };
+        let min_x = ab.x.min(fb.x) - 1.0;
+        let max_x = ab.x.max(fb.x) + 1.0;
+        let min_y = ab.y_top.min(fb.y_top);
+        let max_y = ab.y_top.max(fb.y_top);
+        cb.x >= min_x && cb.x <= max_x && cb.y_top >= min_y && cb.y_top <= max_y
+    }
+
+    #[must_use]
     pub fn selected_cell_addresses(&self) -> Vec<CellAddress> {
         let Some(sel) = &self.view.selection else {
             return Vec::new();
@@ -1957,22 +2027,31 @@ impl EditorApp {
         seen: &mut HashSet<CellAddress>,
         out: &mut Vec<CellAddress>,
     ) {
-        let plan = self.layout.viewport(
-            &self.document,
-            &self.view,
-            &self.view_cache,
-            0.0,
-            0.0,
-            self.layout.total_width() + 200.0,
-            (self.layout.total_height() as f32).max(2000.0),
-        );
-        let a_c = plan.cells.iter().find(|c| c.address == anchor);
-        let f_c = plan.cells.iter().find(|c| c.address == focus);
-        if let (Some(a), Some(f)) = (a_c, f_c) {
+        let a_b = self
+            .layout
+            .cell_bounds(&self.document, &self.view, &self.view_cache, anchor);
+        let f_b = self
+            .layout
+            .cell_bounds(&self.document, &self.view, &self.view_cache, focus);
+        if let (Some(a), Some(f)) = (a_b, f_b) {
             let min_x = a.x.min(f.x) - 1.0;
             let max_x = a.x.max(f.x) + 1.0;
             let min_y = a.y_top.min(f.y_top);
             let max_y = a.y_top.max(f.y_top);
+            let scroll_x = min_x.max(0.0);
+            let scroll_y = min_y.max(0) as f32;
+            let vp_w = (max_x - scroll_x + 64.0).max(1.0);
+            let vp_h = ((max_y - min_y.max(0)) as f32 + nestor_layout::ROW_HEIGHT as f32 * 2.0)
+                .max(nestor_layout::ROW_HEIGHT as f32);
+            let plan = self.layout.viewport(
+                &self.document,
+                &self.view,
+                &self.view_cache,
+                scroll_x,
+                scroll_y,
+                vp_w,
+                vp_h,
+            );
             for c in &plan.cells {
                 if c.x >= min_x
                     && c.x <= max_x
@@ -4553,16 +4632,10 @@ impl EditorApp {
         self.view.selection = Some(Selection::Cell(addr));
         self.sync_address_bar_from_cell(addr);
         self.update_quick_summary();
-        let plan = self.layout.viewport(
-            &self.document,
-            &self.view,
-            &self.view_cache,
-            0.0,
-            0.0,
-            self.layout.total_width() + 400.0,
-            (self.layout.total_height() as f32).max(2000.0),
-        );
-        if let Some(cell) = plan.cells.iter().find(|c| c.address == addr) {
+        if let Some(cell) =
+            self.layout
+                .cell_bounds(&self.document, &self.view, &self.view_cache, addr)
+        {
             self.ensure_visible(cell.x, cell.y_top);
         }
     }
@@ -5286,5 +5359,57 @@ mod tests {
         assert!(app.formula_errors_dirty);
         assert!(app.formula_error_cells().is_empty());
         assert!(!app.formula_errors_dirty);
+    }
+
+    #[test]
+    fn visible_selection_avoids_global_plan_and_handles_offscreen_ranges_d01() {
+        let mut app = EditorApp::new_with_prefs(
+            Locale::PtBr,
+            UserPrefs::default(),
+            AppSessionState::default(),
+            None,
+        );
+        let (doc, ids) = nestor_core::synthetic::build_giant_band_benchmark(2500, 0);
+        app.document = doc;
+        app.rebuild_view_and_layout();
+
+        let r0 = app.document.root_records[0];
+        let r1200 = app.document.root_records[1200];
+        let r2499 = app.document.root_records[2499];
+        let scroll_y = app.layout.root_y_top(r1200).unwrap() as f32;
+        let plan = app.layout.viewport(
+            &app.document,
+            &app.view,
+            &app.view_cache,
+            0.0,
+            scroll_y,
+            1200.0,
+            300.0,
+        );
+        assert!(!plan.cells.is_empty() && plan.bands.len() < 50);
+
+        // 1. Seleção de coluna inteira em 2.500 raízes produz apenas células visíveis no viewport
+        app.view.selection = Some(Selection::Columns(vec![(ids.root_type, ids.ped_cliente)]));
+        let vis_col = crate::grid_widget::VisibleSelection::compute(&app, &plan);
+        assert!(
+            !vis_col.selected_cells.is_empty() && vis_col.selected_cells.len() <= plan.bands.len(),
+            "seleção de coluna por frame não deve alocar todas as 2.500 células: obteve {}",
+            vis_col.selected_cells.len()
+        );
+        assert!(app.is_cell_selected(CellAddress::new(r2499, ids.ped_cliente)));
+        assert!(!app.is_cell_selected(CellAddress::new(r2499, ids.ped_num)));
+
+        // 2. Faixa visual com âncora acima e foco abaixo da janela destacam células visíveis no meio
+        app.view.selection = Some(Selection::VisualRange {
+            anchor: CellAddress::new(r0, ids.ped_num),
+            focus: CellAddress::new(r2499, ids.ped_cliente),
+        });
+        let vis_range = crate::grid_widget::VisibleSelection::compute(&app, &plan);
+        assert_eq!(vis_range.range_boxes.len(), 1);
+        assert!(vis_range
+            .selected_cells
+            .contains(&CellAddress::new(r1200, ids.ped_cliente)));
+        assert!(app.is_cell_selected(CellAddress::new(r1200, ids.ped_cliente)));
+        assert!(!app.is_cell_selected(CellAddress::new(r1200, ids.ped_data)));
     }
 }

@@ -37,8 +37,8 @@ pub use navigation::{
     hit_test, hit_test_record_bar, move_visual, AnchorMemory, GridTarget, MoveDirection,
 };
 pub use viewport::{
-    compute_viewport, ViewportPlan, VisibleAddSlot, VisibleBand, VisibleCell,
-    VisibleCollapsedBadge, VisibleRecordBar,
+    compute_cell_bounds, compute_viewport, CellBounds, ViewportPlan, VisibleAddSlot, VisibleBand,
+    VisibleCell, VisibleCollapsedBadge, VisibleRecordBar,
 };
 
 use nestor_core::{ChangeInvalidation, Document, RecordId};
@@ -182,6 +182,17 @@ impl LayoutEngine {
     pub fn root_y_top(&self, root_id: RecordId) -> Option<i64> {
         let idx = *self.metrics.root_index.get(&root_id)?;
         Some(self.metrics.root_fenwick.prefix_sum(idx))
+    }
+
+    #[must_use]
+    pub fn cell_bounds(
+        &self,
+        doc: &Document,
+        view: &ViewState,
+        cache: &ViewCache,
+        addr: nestor_core::CellAddress,
+    ) -> Option<CellBounds> {
+        compute_cell_bounds(doc, view, cache, &self.columns, &self.metrics, addr)
     }
 }
 
@@ -551,5 +562,64 @@ mod tests {
         let expected2 = LayoutEngine::build(&doc, &view, &cache);
         assert_eq!(engine.total_height(), expected2.total_height());
         assert_eq!(engine.metrics.root_heights, expected2.metrics.root_heights);
+    }
+
+    #[test]
+    fn cell_bounds_matches_viewport_plan_on_visible_and_offscreen_cells_d01() {
+        let (doc, ids) = build_giant_band_benchmark(100, 12);
+        let mut view = ViewState::default();
+        let mut cache = ViewCache::default();
+        cache.rebuild(&doc, &view);
+        let engine = LayoutEngine::build(&doc, &view, &cache);
+
+        let r0 = doc.root_records[0];
+        let r90 = doc.root_records[90];
+        let child90_5 = doc.record(r90).unwrap().children(ids.ped_itens)[5];
+
+        let r90_y = engine.root_y_top(r90).unwrap() as f32;
+        let plan_end = engine.viewport(&doc, &view, &cache, 0.0, r90_y, 2000.0, 600.0);
+        let expected_r90 = plan_end
+            .cells
+            .iter()
+            .find(|c| c.address == CellAddress::new(r90, ids.ped_cliente))
+            .unwrap();
+        let b_r90 = engine
+            .cell_bounds(&doc, &view, &cache, CellAddress::new(r90, ids.ped_cliente))
+            .expect("cell_bounds deve localizar raiz distante");
+        assert!((b_r90.x - expected_r90.x).abs() < 0.01);
+        assert!((b_r90.width - expected_r90.width).abs() < 0.01);
+        assert_eq!(b_r90.y_top, expected_r90.y_top);
+        assert_eq!(b_r90.height, expected_r90.height);
+
+        let expected_c90 = plan_end
+            .cells
+            .iter()
+            .find(|c| c.address == CellAddress::new(child90_5, ids.item_prod))
+            .unwrap();
+        let b_c90 = engine
+            .cell_bounds(
+                &doc,
+                &view,
+                &cache,
+                CellAddress::new(child90_5, ids.item_prod),
+            )
+            .expect("cell_bounds deve localizar filho dentro de coleção com prefix_sums");
+        assert!((b_c90.x - expected_c90.x).abs() < 0.01);
+        assert_eq!(b_c90.y_top, expected_c90.y_top);
+        assert_eq!(b_c90.height, expected_c90.height);
+
+        let r0_first_child = doc.record(r0).unwrap().children(ids.ped_itens)[0];
+        view.collapsed_blocks.insert(ids.ped_itens);
+        let mut collapsed_cache = ViewCache::default();
+        collapsed_cache.rebuild(&doc, &view);
+        let collapsed_engine = LayoutEngine::build(&doc, &view, &collapsed_cache);
+        assert!(collapsed_engine
+            .cell_bounds(
+                &doc,
+                &view,
+                &collapsed_cache,
+                CellAddress::new(r0_first_child, ids.item_prod),
+            )
+            .is_none());
     }
 }
