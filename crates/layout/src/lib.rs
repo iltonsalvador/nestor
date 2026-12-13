@@ -160,7 +160,7 @@ impl LayoutEngine {
         view: &ViewState,
         cache: &ViewCache,
         scroll_x: f32,
-        scroll_y: f32,
+        scroll_y: f64,
         viewport_w: f32,
         viewport_h: f32,
     ) -> ViewportPlan {
@@ -338,11 +338,13 @@ mod tests {
         let bar_body_y = (first_item_bar.y_top + 6) as f32;
         let bar_edge_y = (first_item_bar.y_top + first_item_bar.height) as f32;
         assert_eq!(
-            hit_test_record_bar(&plan, bar_mid_x, bar_body_y).map(|(b, edge)| (b.record_id, edge)),
+            hit_test_record_bar(&plan, bar_mid_x, bar_body_y.into())
+                .map(|(b, edge)| (b.record_id, edge)),
             Some((first_item_bar.record_id, false))
         );
         assert_eq!(
-            hit_test_record_bar(&plan, bar_mid_x, bar_edge_y).map(|(b, edge)| (b.record_id, edge)),
+            hit_test_record_bar(&plan, bar_mid_x, bar_edge_y.into())
+                .map(|(b, edge)| (b.record_id, edge)),
             Some((first_item_bar.record_id, true))
         );
 
@@ -575,7 +577,7 @@ mod tests {
         let r90 = doc.root_records[90];
         let child90_5 = doc.record(r90).unwrap().children(ids.ped_itens)[5];
 
-        let r90_y = engine.root_y_top(r90).unwrap() as f32;
+        let r90_y = engine.root_y_top(r90).unwrap() as f64;
         let plan_end = engine.viewport(&doc, &view, &cache, 0.0, r90_y, 2000.0, 600.0);
         let expected_r90 = plan_end
             .cells
@@ -644,5 +646,186 @@ mod tests {
             engine.metrics.collection_prefix_sums(r2, ids.ped_itens),
             expected.metrics.collection_prefix_sums(r2, ids.ped_itens)
         );
+    }
+
+    #[test]
+    fn navigation_from_deep_child_in_giant_band_preserves_intra_band_position_l04() {
+        let (doc, ids) = build_giant_band_benchmark(1, 1_000);
+        let view = ViewState::new();
+        let cache = ViewCache::build(&doc, &view);
+        let engine = LayoutEngine::build(&doc, &view, &cache);
+
+        let root_id = doc.root_records[0];
+        let children = cache.children_for(&doc, root_id, ids.ped_itens);
+        let child500 = children[500];
+        let child501 = children[501];
+
+        let cur = GridTarget::Cell(CellAddress::new(child500, ids.item_prod));
+        let mut anchor = AnchorMemory::default();
+        let (next, y_top, _) = move_visual(
+            &doc,
+            &view,
+            &cache,
+            &engine.columns,
+            &engine.metrics,
+            Some(&cur),
+            MoveDirection::Down,
+            &mut anchor,
+            480.0,
+        )
+        .expect("mover Down a partir do filho 500 deve encontrar filho 501");
+
+        assert_eq!(
+            next,
+            GridTarget::Cell(CellAddress::new(child501, ids.item_prod))
+        );
+        assert_eq!(y_top, 501 * ROW_HEIGHT);
+    }
+
+    #[test]
+    fn ctrl_arrows_jump_contiguous_blocks_in_rows_and_columns_l04() {
+        let (mut doc, ids) = build_giant_band_benchmark(8, 1);
+        let r0 = doc.root_records[0];
+        let r2 = doc.root_records[2];
+        let r5 = doc.root_records[5];
+        let r7 = doc.root_records[7];
+        // Limpa r3 e r4 na coluna `ped_cliente` criando dois blocos contíguos: [0..=2] e [5..=7]
+        for rid in [doc.root_records[3], doc.root_records[4]] {
+            doc.record_mut(rid)
+                .unwrap()
+                .scalar_values
+                .insert(ids.ped_cliente, nestor_core::Value::Null);
+        }
+        // Também preenche a 1a célula e a 3a na linha 0 para testar salto horizontal
+        let ped_fids: Vec<_> = doc
+            .schema
+            .type_def(ids.root_type)
+            .unwrap()
+            .scalar_fields()
+            .map(|f| f.id)
+            .collect();
+        assert!(ped_fids.len() >= 2);
+        let first_f = ped_fids[0];
+        let last_f = *ped_fids.last().unwrap();
+        doc.record_mut(r0)
+            .unwrap()
+            .scalar_values
+            .insert(first_f, nestor_core::Value::Text("A".into()));
+        doc.record_mut(r0)
+            .unwrap()
+            .scalar_values
+            .insert(last_f, nestor_core::Value::Text("Z".into()));
+
+        let view = ViewState::new();
+        let cache = ViewCache::build(&doc, &view);
+        let engine = LayoutEngine::build(&doc, &view, &cache);
+        let mut anchor = AnchorMemory::default();
+
+        // JumpDown de r0 -> fim do 1o bloco (r2)
+        let (t1, _, _) = move_visual(
+            &doc,
+            &view,
+            &cache,
+            &engine.columns,
+            &engine.metrics,
+            Some(&GridTarget::Cell(CellAddress::new(r0, ids.ped_cliente))),
+            MoveDirection::JumpDown,
+            &mut anchor,
+            480.0,
+        )
+        .unwrap();
+        assert_eq!(t1, GridTarget::Cell(CellAddress::new(r2, ids.ped_cliente)));
+
+        // Próximo JumpDown atravessa o vão vazio r3..=r4 e pousa no início do 2o bloco (r5)
+        let (t2, _, _) = move_visual(
+            &doc,
+            &view,
+            &cache,
+            &engine.columns,
+            &engine.metrics,
+            Some(&t1),
+            MoveDirection::JumpDown,
+            &mut anchor,
+            480.0,
+        )
+        .unwrap();
+        assert_eq!(t2, GridTarget::Cell(CellAddress::new(r5, ids.ped_cliente)));
+
+        // JumpDown seguinte vai até o fim do 2o bloco (r7)
+        let (t3, _, _) = move_visual(
+            &doc,
+            &view,
+            &cache,
+            &engine.columns,
+            &engine.metrics,
+            Some(&t2),
+            MoveDirection::JumpDown,
+            &mut anchor,
+            480.0,
+        )
+        .unwrap();
+        assert_eq!(t3, GridTarget::Cell(CellAddress::new(r7, ids.ped_cliente)));
+
+        // JumpUp retorna ao início do 2o bloco (r5)
+        let (t4, _, _) = move_visual(
+            &doc,
+            &view,
+            &cache,
+            &engine.columns,
+            &engine.metrics,
+            Some(&t3),
+            MoveDirection::JumpUp,
+            &mut anchor,
+            480.0,
+        )
+        .unwrap();
+        assert_eq!(t4, GridTarget::Cell(CellAddress::new(r5, ids.ped_cliente)));
+
+        // JumpRight a partir de first_f -> deve avançar horizontalmente pela linha visual
+        let (hr, _, _) = move_visual(
+            &doc,
+            &view,
+            &cache,
+            &engine.columns,
+            &engine.metrics,
+            Some(&GridTarget::Cell(CellAddress::new(r0, first_f))),
+            MoveDirection::JumpRight,
+            &mut anchor,
+            480.0,
+        )
+        .unwrap();
+        assert_ne!(hr, GridTarget::Cell(CellAddress::new(r0, first_f)));
+        let (hl, _, _) = move_visual(
+            &doc,
+            &view,
+            &cache,
+            &engine.columns,
+            &engine.metrics,
+            Some(&hr),
+            MoveDirection::JumpLeft,
+            &mut anchor,
+            480.0,
+        )
+        .unwrap();
+        assert_ne!(hl, hr);
+    }
+
+    #[test]
+    fn viewport_and_hit_test_preserve_subpixel_f64_beyond_16m_rows_l04() {
+        let (doc, _) = build_giant_band_benchmark(1, 700_000);
+        let view = ViewState::new();
+        let cache = ViewCache::build(&doc, &view);
+        let engine = LayoutEngine::build(&doc, &view, &cache);
+
+        // Acima de 2^24 = 16_777_216 px (onde f32 colapsaria 16_777_217.0 -> 16_777_216.0).
+        let exact_y: f64 = 16_777_217.0;
+        let plan = engine.viewport(&doc, &view, &cache, 0.0, exact_y, 1000.0, 200.0);
+        assert!(!plan.cells.is_empty());
+        let hit = hit_test(
+            &plan,
+            plan.cells[0].x + 4.0,
+            (plan.cells[0].y_top as f64) + 1.0,
+        );
+        assert_eq!(hit, Some(GridTarget::Cell(plan.cells[0].address)));
     }
 }

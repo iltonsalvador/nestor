@@ -53,8 +53,8 @@ use nestor_import_export::{
     JsonImportOptions, JsonPreview, MAX_IMPORT_BYTES,
 };
 use nestor_layout::{
-    move_visual, AnchorMemory, GridTarget, LayoutEngine, LeafKind, MoveDirection, MAX_ROW_HEIGHT,
-    MIN_ROW_HEIGHT, ROW_HEIGHT,
+    move_visual, AnchorMemory, CellBounds, GridTarget, LayoutEngine, LeafKind, MoveDirection,
+    MAX_ROW_HEIGHT, MIN_ROW_HEIGHT, ROW_HEIGHT,
 };
 use nestor_store::{
     detect_sync_or_network_path, DocumentLock, SqliteStore, Store, StoreError, SyncWarningKind,
@@ -389,7 +389,7 @@ pub struct EditorApp {
     pub number_locale_follow_system: bool,
     pub view_dirty: bool,
     pub scroll_x: f32,
-    pub scroll_y: f32,
+    pub scroll_y: f64,
     pub last_viewport_w: f32,
     pub last_viewport_h: f32,
 
@@ -1926,11 +1926,12 @@ impl EditorApp {
     }
 
     pub fn ensure_visible(&mut self, x: f32, y_top: i64) {
-        let y_f = y_top as f32;
+        let y_f = y_top as f64;
+        let vp_h = f64::from(self.last_viewport_h);
         if y_f < self.scroll_y {
             self.scroll_y = y_f;
-        } else if y_f + (ROW_HEIGHT as f32) > self.scroll_y + self.last_viewport_h - 10.0 {
-            self.scroll_y = (y_f + (ROW_HEIGHT as f32) - self.last_viewport_h + 24.0).max(0.0);
+        } else if y_f + (ROW_HEIGHT as f64) > self.scroll_y + vp_h - 10.0 {
+            self.scroll_y = (y_f + (ROW_HEIGHT as f64) - vp_h + 24.0).max(0.0);
         }
         if x < self.scroll_x {
             self.scroll_x = x;
@@ -2096,11 +2097,8 @@ impl EditorApp {
         else {
             return false;
         };
-        let min_x = ab.x.min(fb.x) - 1.0;
-        let max_x = ab.x.max(fb.x) + 1.0;
-        let min_y = ab.y_top.min(fb.y_top);
-        let max_y = ab.y_top.max(fb.y_top);
-        cb.x >= min_x && cb.x <= max_x && cb.y_top >= min_y && cb.y_top <= max_y
+        let rect = ab.range_rect(fb);
+        CellBounds::rect_intersects(rect, cb.x, cb.width, cb.y_top, cb.height)
     }
 
     #[must_use]
@@ -2168,14 +2166,11 @@ impl EditorApp {
             .layout
             .cell_bounds(&self.document, &self.view, &self.view_cache, focus);
         if let (Some(a), Some(f)) = (a_b, f_b) {
-            let min_x = a.x.min(f.x) - 1.0;
-            let max_x = a.x.max(f.x) + 1.0;
-            let min_y = a.y_top.min(f.y_top);
-            let max_y = a.y_top.max(f.y_top);
-            let scroll_x = min_x.max(0.0);
-            let scroll_y = min_y.max(0) as f32;
-            let vp_w = (max_x - scroll_x + 64.0).max(1.0);
-            let vp_h = ((max_y - min_y.max(0)) as f32 + nestor_layout::ROW_HEIGHT as f32 * 2.0)
+            let rect = a.range_rect(f);
+            let scroll_x = rect.0.max(0.0);
+            let scroll_y = rect.2.max(0) as f64;
+            let vp_w = (rect.1 - scroll_x + 64.0).max(1.0);
+            let vp_h = ((rect.3 - rect.2.max(0)) as f32 + nestor_layout::ROW_HEIGHT as f32 * 2.0)
                 .max(nestor_layout::ROW_HEIGHT as f32);
             let plan = self.layout.viewport(
                 &self.document,
@@ -2187,10 +2182,7 @@ impl EditorApp {
                 vp_h,
             );
             for c in &plan.cells {
-                if c.x >= min_x
-                    && c.x <= max_x
-                    && c.y_top >= min_y
-                    && c.y_top <= max_y
+                if CellBounds::rect_intersects(rect, c.x, c.width, c.y_top, c.height)
                     && seen.insert(c.address)
                 {
                     out.push(c.address);
@@ -2751,12 +2743,14 @@ impl EditorApp {
             let mut rows_map: std::collections::BTreeMap<i64, Vec<(f32, CellAddress)>> =
                 std::collections::BTreeMap::new();
             if let (Some(a), Some(f)) = (a_c, f_c) {
-                let min_x = a.x.min(f.x) - 1.0;
-                let max_x = a.x.max(f.x) + 1.0;
-                let min_y = a.y_top.min(f.y_top);
-                let max_y = a.y_top.max(f.y_top);
+                let rect = (
+                    a.x.min(f.x),
+                    (a.x + a.width).max(f.x + f.width),
+                    a.y_top.min(f.y_top),
+                    (a.y_top + a.height).max(f.y_top + f.height),
+                );
                 for c in &plan.cells {
-                    if c.x >= min_x && c.x <= max_x && c.y_top >= min_y && c.y_top <= max_y {
+                    if CellBounds::rect_intersects(rect, c.x, c.width, c.y_top, c.height) {
                         rows_map.entry(c.y_top).or_default().push((c.x, c.address));
                     }
                 }
@@ -2876,13 +2870,15 @@ impl EditorApp {
         );
         let a = plan.cells.iter().find(|c| c.address == anchor)?;
         let f = plan.cells.iter().find(|c| c.address == focus)?;
-        let min_x = a.x.min(f.x) - 1.0;
-        let max_x = a.x.max(f.x) + 1.0;
-        let min_y = a.y_top.min(f.y_top);
-        let max_y = a.y_top.max(f.y_top);
+        let rect = (
+            a.x.min(f.x),
+            (a.x + a.width).max(f.x + f.width),
+            a.y_top.min(f.y_top),
+            (a.y_top + a.height).max(f.y_top + f.height),
+        );
         plan.cells
             .iter()
-            .filter(|c| c.x >= min_x && c.x <= max_x && c.y_top >= min_y && c.y_top <= max_y)
+            .filter(|c| CellBounds::rect_intersects(rect, c.x, c.width, c.y_top, c.height))
             .min_by(|c1, c2| c1.y_top.cmp(&c2.y_top).then(c1.x.total_cmp(&c2.x)))
             .map(|c| c.address)
     }
@@ -5511,7 +5507,7 @@ mod tests {
         let r0 = app.document.root_records[0];
         let r1200 = app.document.root_records[1200];
         let r2499 = app.document.root_records[2499];
-        let scroll_y = app.layout.root_y_top(r1200).unwrap() as f32;
+        let scroll_y = app.layout.root_y_top(r1200).unwrap() as f64;
         let plan = app.layout.viewport(
             &app.document,
             &app.view,
@@ -5593,5 +5589,56 @@ mod tests {
 
         let (_, _) = app.store.load(&doc_path).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn visible_selection_uses_layout_rect_overlap_for_tall_parent_cells_l04() {
+        let mut app = EditorApp::new_with_prefs(
+            Locale::PtBr,
+            UserPrefs::default(),
+            AppSessionState::default(),
+            None,
+        );
+        let (demo_doc, ids) = nestor_core::synthetic::build_demo_document();
+        app.document = demo_doc;
+        app.rebuild_view_and_layout();
+
+        let r0 = app.document.root_records[0];
+        let items = app
+            .view_cache
+            .children_for(&app.document, r0, ids.ped_itens);
+        assert!(items.len() >= 3);
+        let item0 = items[0];
+        let item2 = items[2];
+
+        // Célula pai (r0, ped_cliente) ocupa altura total [0..72); item0 está em [0..24) e item2 em [48..72).
+        // Pela área retangular em coordenadas de layout, selecionar entre item0 e ped_cliente deve incluir
+        // toda a faixa vertical da célula alta (inclusive item2 em [48..72)).
+        let plan = app.layout.viewport(
+            &app.document,
+            &app.view,
+            &app.view_cache,
+            0.0,
+            0.0,
+            2000.0,
+            800.0,
+        );
+        app.view.selection = Some(Selection::VisualRange {
+            anchor: CellAddress::new(item0, ids.item_prod),
+            focus: CellAddress::new(r0, ids.ped_cliente),
+        });
+        let vis = crate::grid_widget::VisibleSelection::compute(&app, &plan);
+        assert!(
+            vis.selected_cells
+                .contains(&CellAddress::new(item2, ids.item_prod)),
+            "seleção que cobre célula pai alta [0..72) deve incluir item2 que a sobrepõe"
+        );
+        assert!(app.is_cell_selected(CellAddress::new(item2, ids.item_prod)));
+        assert!(!vis
+            .selected_cells
+            .contains(&CellAddress::new(r0, ids.ped_num)));
+        let &(min_x, max_x, min_y, max_y) = &vis.range_boxes[0];
+        assert!(max_x - min_x > 20.0);
+        assert!(max_y - min_y >= 3 * nestor_layout::ROW_HEIGHT);
     }
 }

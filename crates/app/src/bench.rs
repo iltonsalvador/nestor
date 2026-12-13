@@ -52,7 +52,7 @@ pub fn run_benchmarks() {
     let t7 = Instant::now();
     let mut giant_cells = 0usize;
     for i in 0..500 {
-        let sy = (i as f32) * 3_500.0;
+        let sy = (i as f64) * 3_500.0;
         let plan = giant_layout.viewport(
             &giant_doc,
             &giant_view,
@@ -144,9 +144,9 @@ fn run_scale_benchmark(root_count: usize) {
 
     let t3 = Instant::now();
     let mut total_emitted = 0usize;
-    let max_y = (layout.total_height() - 800).max(0) as f32;
+    let max_y = (layout.total_height() - 800).max(0) as f64;
     for i in 0..1_000 {
-        let sy = ((i as f32) / 999.0) * max_y;
+        let sy = ((i as f64) / 999.0) * max_y;
         let plan = layout.viewport(&doc, &view, &cache, 0.0, sy, 1280.0, 600.0);
         total_emitted += plan.cells.len();
     }

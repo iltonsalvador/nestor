@@ -35,6 +35,32 @@ pub struct CellBounds {
     pub height: i64,
 }
 
+impl CellBounds {
+    #[must_use]
+    pub fn range_rect(self, other: Self) -> (f32, f32, i64, i64) {
+        (
+            self.x.min(other.x),
+            (self.x + self.width).max(other.x + other.width),
+            self.y_top.min(other.y_top),
+            (self.y_top + self.height).max(other.y_top + other.height),
+        )
+    }
+
+    #[must_use]
+    pub fn rect_intersects(
+        rect: (f32, f32, i64, i64),
+        x: f32,
+        width: f32,
+        y_top: i64,
+        height: i64,
+    ) -> bool {
+        (x + width) > rect.0 + 0.5
+            && x < rect.1 - 0.5
+            && (y_top + height) > rect.2
+            && y_top < rect.3
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct VisibleCell {
     pub address: CellAddress,
@@ -114,7 +140,7 @@ pub fn compute_viewport(
     columns: &ColumnLayout,
     metrics: &LayoutMetrics,
     scroll_x: f32,
-    scroll_y: f32,
+    scroll_y: f64,
     viewport_w: f32,
     viewport_h: f32,
 ) -> ViewportPlan {
@@ -127,9 +153,9 @@ pub fn compute_viewport(
         return plan;
     }
 
-    let min_y = (scroll_y as i64 - ROW_HEIGHT).max(0);
-    let max_y = (scroll_y + viewport_h) as i64 + ROW_HEIGHT;
-    let scroll_y_i64 = scroll_y.max(0.0) as i64;
+    let min_y = (scroll_y.floor() as i64 - ROW_HEIGHT).max(0);
+    let max_y = (scroll_y + f64::from(viewport_h)).ceil() as i64 + ROW_HEIGHT;
+    let scroll_y_i64 = scroll_y.max(0.0).floor() as i64;
 
     let visible_types: HashSet<TypeId> = columns.leaves[col_range.clone()]
         .iter()
@@ -192,26 +218,15 @@ pub fn compute_viewport(
     plan
 }
 
-/// Calcula os limites geométricos de uma única célula em coordenadas de layout sem
-/// construir um `ViewportPlan` global (`[D01]`).
-#[must_use]
-pub fn compute_cell_bounds(
+pub(crate) fn record_y_bounds(
     doc: &Document,
     view: &ViewState,
     cache: &ViewCache,
-    columns: &ColumnLayout,
     metrics: &LayoutMetrics,
-    addr: CellAddress,
-) -> Option<CellBounds> {
-    let rec = doc.record(addr.record_id)?;
-    let col = columns.leaves.iter().find(|c| {
-        c.owner_type == rec.type_id
-            && matches!(c.kind, LeafKind::Scalar { field_id, .. } if field_id == addr.field_id)
-    })?;
-
-    // Caminho de descida: (parent_id, collection_field, child_id)
+    record_id: RecordId,
+) -> Option<(i64, i64)> {
     let mut down_steps: Vec<(RecordId, FieldId, RecordId)> = Vec::new();
-    let mut cur_id = addr.record_id;
+    let mut cur_id = record_id;
     let mut guard = 0usize;
     while let Some((pid, coll_fid)) = doc.record(cur_id).and_then(|r| r.parent) {
         down_steps.push((pid, coll_fid, cur_id));
@@ -248,11 +263,31 @@ pub fn compute_cell_bounds(
         }
     }
 
+    Some((cur_y, cur_h))
+}
+
+/// Calcula os limites geométricos de uma única célula em coordenadas de layout sem
+/// construir um `ViewportPlan` global (`[D01]`).
+#[must_use]
+pub fn compute_cell_bounds(
+    doc: &Document,
+    view: &ViewState,
+    cache: &ViewCache,
+    columns: &ColumnLayout,
+    metrics: &LayoutMetrics,
+    addr: CellAddress,
+) -> Option<CellBounds> {
+    let rec = doc.record(addr.record_id)?;
+    let col = columns.leaves.iter().find(|c| {
+        c.owner_type == rec.type_id
+            && matches!(c.kind, LeafKind::Scalar { field_id, .. } if field_id == addr.field_id)
+    })?;
+    let (y_top, height) = record_y_bounds(doc, view, cache, metrics, addr.record_id)?;
     Some(CellBounds {
         x: col.x,
         width: col.width,
-        y_top: cur_y,
-        height: cur_h,
+        y_top,
+        height,
     })
 }
 

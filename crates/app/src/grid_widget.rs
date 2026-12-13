@@ -36,8 +36,8 @@ use nestor_format::{format_value_styled, format_value_with_locale, resolve_forma
 use nestor_formulas::canonical_to_display;
 use nestor_i18n::{fmt1, fmt2, Locale};
 use nestor_layout::{
-    collapsed_block_lane_widths, hit_test, hit_test_record_bar, GridTarget, LeafColumn, LeafKind,
-    MoveDirection, ViewportPlan, COLLAPSED_BLOCK_MAX_WIDTH, COLLAPSED_BLOCK_MIN_WIDTH,
+    collapsed_block_lane_widths, hit_test, hit_test_record_bar, CellBounds, GridTarget, LeafColumn,
+    LeafKind, MoveDirection, ViewportPlan, COLLAPSED_BLOCK_MAX_WIDTH, COLLAPSED_BLOCK_MIN_WIDTH,
     MAX_ROW_HEIGHT, MIN_ROW_HEIGHT, RECORD_BAR_WIDTH, ROW_HEIGHT,
 };
 use nestor_view::{AggKind, CellRange, Selection, SortDirection};
@@ -133,37 +133,51 @@ impl VisibleSelection {
                         .cells
                         .iter()
                         .find(|c| c.address == r.anchor)
-                        .map(|c| (c.x, c.y_top))
+                        .map(|c| CellBounds {
+                            x: c.x,
+                            width: c.width,
+                            y_top: c.y_top,
+                            height: c.height,
+                        })
                         .or_else(|| {
-                            app.layout
-                                .cell_bounds(&app.document, &app.view, &app.view_cache, r.anchor)
-                                .map(|b| (b.x, b.y_top))
+                            app.layout.cell_bounds(
+                                &app.document,
+                                &app.view,
+                                &app.view_cache,
+                                r.anchor,
+                            )
                         });
                     let fb = plan
                         .cells
                         .iter()
                         .find(|c| c.address == r.focus)
-                        .map(|c| (c.x, c.y_top))
+                        .map(|c| CellBounds {
+                            x: c.x,
+                            width: c.width,
+                            y_top: c.y_top,
+                            height: c.height,
+                        })
                         .or_else(|| {
-                            app.layout
-                                .cell_bounds(&app.document, &app.view, &app.view_cache, r.focus)
-                                .map(|b| (b.x, b.y_top))
+                            app.layout.cell_bounds(
+                                &app.document,
+                                &app.view,
+                                &app.view_cache,
+                                r.focus,
+                            )
                         });
-                    if let (Some((ax, ay)), Some((fx, fy))) = (ab, fb) {
-                        range_boxes.push((
-                            ax.min(fx) - 1.0,
-                            ax.max(fx) + 1.0,
-                            ay.min(fy),
-                            ay.max(fy),
-                        ));
+                    if let (Some(a), Some(f)) = (ab, fb) {
+                        range_boxes.push(a.range_rect(f));
                     }
                 }
                 for cell in &plan.cells {
-                    if range_boxes.iter().any(|&(min_x, max_x, min_y, max_y)| {
-                        cell.x >= min_x
-                            && cell.x <= max_x
-                            && cell.y_top >= min_y
-                            && cell.y_top <= max_y
+                    if range_boxes.iter().any(|&rect| {
+                        CellBounds::rect_intersects(
+                            rect,
+                            cell.x,
+                            cell.width,
+                            cell.y_top,
+                            cell.height,
+                        )
                     }) {
                         selected_cells.insert(cell.address);
                         selected_records.insert(cell.address.record_id);
@@ -201,7 +215,7 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
     app.last_viewport_h = body_h;
 
     let max_scroll_x = (app.layout.total_width() - body_w).max(0.0);
-    let max_scroll_y = ((app.layout.total_height() as f32) - body_h).max(0.0);
+    let max_scroll_y = ((app.layout.total_height() as f64) - f64::from(body_h)).max(0.0);
     app.scroll_x = app.scroll_x.clamp(0.0, max_scroll_x);
     app.scroll_y = app.scroll_y.clamp(0.0, max_scroll_y);
 
@@ -259,7 +273,7 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
     let related_hl = app.related_highlight(selected_set);
 
     for band in &plan.bands {
-        let y_top_screen = body_rect.top() + (band.y_top as f32 - app.scroll_y);
+        let y_top_screen = body_rect.top() + (band.y_top as f64 - app.scroll_y) as f32;
         let band_rect = egui::Rect::from_min_size(
             egui::pos2(body_rect.left(), y_top_screen),
             egui::vec2(body_rect.width(), band.height as f32),
@@ -314,7 +328,7 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
         );
 
         if let Some(sub_y) = band.subtotal_y {
-            let sy_screen = body_rect.top() + (sub_y as f32 - app.scroll_y);
+            let sy_screen = body_rect.top() + (sub_y as f64 - app.scroll_y) as f32;
             let sub_rect = egui::Rect::from_min_size(
                 egui::pos2(body_rect.left(), sy_screen),
                 egui::vec2(body_rect.width(), ROW_HEIGHT as f32),
@@ -392,7 +406,7 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
     // Células visíveis
     for cell in &plan.cells {
         let sx = body_rect.left() + cell.x - app.scroll_x;
-        let sy = body_rect.top() + (cell.y_top as f32 - app.scroll_y);
+        let sy = body_rect.top() + (cell.y_top as f64 - app.scroll_y) as f32;
         let cell_rect = egui::Rect::from_min_size(
             egui::pos2(sx, sy),
             egui::vec2(cell.width, cell.height as f32),
@@ -465,9 +479,8 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
         }
         if selected_set.contains(&cell.address) {
             body_painter.rect_filled(cell_rect, egui::CornerRadius::ZERO, pal.selection_fill);
-            for (idx, &(min_x, max_x, min_y, max_y)) in range_boxes.iter().enumerate() {
-                if cell.x >= min_x && cell.x <= max_x && cell.y_top >= min_y && cell.y_top <= max_y
-                {
+            for (idx, &rect) in range_boxes.iter().enumerate() {
+                if CellBounds::rect_intersects(rect, cell.x, cell.width, cell.y_top, cell.height) {
                     per_range_rects[idx] = Some(match per_range_rects[idx] {
                         Some(b) => b.union(cell_rect),
                         None => cell_rect,
@@ -597,7 +610,9 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                 let box_r = egui::Rect::from_center_size(
                     egui::pos2(
                         cell_rect.center().x,
-                        (body_rect.top() + (cell.sticky_text_y as f32 - app.scroll_y) + 12.0)
+                        (body_rect.top()
+                            + (cell.sticky_text_y as f64 - app.scroll_y) as f32
+                            + 12.0)
                             .clamp(cell_rect.top() + 9.0, cell_rect.bottom() - 9.0),
                     ),
                     egui::vec2(15.0, 15.0),
@@ -627,8 +642,9 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                     pal.fonts.body_font()
                 };
                 let text_top_pad = ((ROW_HEIGHT as f32 - pal.fonts.body) * 0.4).max(2.0);
-                let sticky_screen_y =
-                    body_rect.top() + (cell.sticky_text_y as f32 - app.scroll_y) + text_top_pad;
+                let sticky_screen_y = body_rect.top()
+                    + (cell.sticky_text_y as f64 - app.scroll_y) as f32
+                    + text_top_pad;
                 let cell_clip =
                     body_painter.with_clip_rect(cell_rect.shrink(2.0).intersect(body_rect));
                 if let Some(sym) = styled.accounting_prefix {
@@ -770,7 +786,7 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
     // Espaços "+ Adicionar filho" em coleções vazias
     for slot in &plan.add_slots {
         let sx = body_rect.left() + slot.x - app.scroll_x;
-        let sy = body_rect.top() + (slot.y_top as f32 - app.scroll_y);
+        let sy = body_rect.top() + (slot.y_top as f64 - app.scroll_y) as f32;
         let full_slot_rect = egui::Rect::from_min_size(
             egui::pos2(sx, sy),
             egui::vec2(slot.width, slot.height as f32),
@@ -850,7 +866,7 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
     for badge in &plan.collapsed_badges {
         let (label_w, pill_w) = collapsed_block_lane_widths(badge.width);
         let sx = body_rect.left() + badge.x - app.scroll_x;
-        let sy = body_rect.top() + (badge.y_top as f32 - app.scroll_y);
+        let sy = body_rect.top() + (badge.y_top as f64 - app.scroll_y) as f32;
         let pill_cell_rect = egui::Rect::from_min_size(
             egui::pos2(sx + label_w, sy),
             egui::vec2(pill_w, badge.height as f32),
@@ -1021,7 +1037,7 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
     // Barras do registro (alça lateral de cada bloco filho expandido; sem números)
     for bar in &plan.record_bars {
         let bx = body_rect.left() + bar.x - app.scroll_x;
-        let by = body_rect.top() + (bar.y_top as f32 - app.scroll_y);
+        let by = body_rect.top() + (bar.y_top as f64 - app.scroll_y) as f32;
         let bar_rect =
             egui::Rect::from_min_size(egui::pos2(bx, by), egui::vec2(bar.width, bar.height as f32));
         let is_active = active_rec == Some(bar.record_id);
@@ -1089,12 +1105,12 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
             plan.bands
                 .iter()
                 .find(|b| b.root_id == rs.record_id)
-                .map(|b| body_rect.top() + (b.y_top + b.body_height) as f32 - app.scroll_y)
+                .map(|b| body_rect.top() + ((b.y_top + b.body_height) as f64 - app.scroll_y) as f32)
         } else {
             plan.record_bars
                 .iter()
                 .find(|b| b.record_id == rs.record_id)
-                .map(|b| body_rect.top() + (b.y_top + b.height) as f32 - app.scroll_y)
+                .map(|b| body_rect.top() + ((b.y_top + b.height) as f64 - app.scroll_y) as f32)
         };
         if let Some(gy) = guide_y_opt {
             draw_dashed_hline(
@@ -2184,10 +2200,9 @@ fn draw_header(
                     .selected_cells
                     .iter()
                     .any(|a| a.field_id == *field_id)
-                    || vis_sel
-                        .range_boxes
-                        .iter()
-                        .any(|&(min_x, max_x, ..)| col.x >= min_x && col.x <= max_x);
+                    || vis_sel.range_boxes.iter().any(|&(min_x, max_x, ..)| {
+                        (col.x + col.width) > min_x + 0.5 && col.x < max_x - 0.5
+                    });
                 let is_col_focused = app.focused_header
                     == Some(FocusedHeaderTarget::Column(col.owner_type, *field_id));
                 let col_formula_canon = app
@@ -2801,7 +2816,7 @@ fn draw_scrollbars(
     body_rect: egui::Rect,
     footer_h: f32,
     max_x: f32,
-    max_y: f32,
+    max_y: f64,
     pal: &Palette,
 ) {
     let painter = ui.painter();
@@ -2811,10 +2826,10 @@ fn draw_scrollbars(
     );
     painter.rect_filled(v_track, egui::CornerRadius::ZERO, pal.ribbon_bg);
     if max_y > 0.0 {
-        let total_h = app.layout.total_height() as f32;
-        let thumb_h =
-            ((body_rect.height() / total_h) * v_track.height()).clamp(28.0, v_track.height());
-        let frac = app.scroll_y / max_y;
+        let total_h = app.layout.total_height() as f64;
+        let thumb_h = ((f64::from(body_rect.height()) / total_h) * f64::from(v_track.height()))
+            .clamp(28.0, f64::from(v_track.height())) as f32;
+        let frac = (app.scroll_y / max_y) as f32;
         let thumb_y = v_track.top() + frac * (v_track.height() - thumb_h);
         let thumb = egui::Rect::from_min_size(
             egui::pos2(v_track.left() + 2.0, thumb_y),
@@ -2832,7 +2847,8 @@ fn draw_scrollbars(
         if v_resp.dragged() {
             let delta = v_resp.drag_delta().y;
             let travel = (v_track.height() - thumb_h).max(1.0);
-            app.scroll_y = (app.scroll_y + (delta / travel) * max_y).clamp(0.0, max_y);
+            app.scroll_y =
+                (app.scroll_y + (f64::from(delta) / f64::from(travel)) * max_y).clamp(0.0, max_y);
         }
     }
 
@@ -2898,7 +2914,7 @@ fn draw_inline_cell_editor(
     };
 
     let sx = body_rect.left() + cell.x - app.scroll_x;
-    let sy = body_rect.top() + (cell.sticky_text_y as f32 - app.scroll_y);
+    let sy = body_rect.top() + (cell.sticky_text_y as f64 - app.scroll_y) as f32;
     let editor_rect = egui::Rect::from_min_size(
         egui::pos2(sx + 1.0, sy + 1.0),
         egui::vec2(
@@ -3039,8 +3055,8 @@ fn handle_margin_pointer(
     if let Some(pos) = hover_pos {
         if margin_rect.contains(pos) {
             for band in &plan.bands {
-                let y_edge =
-                    body_rect.top() + (band.y_top + band.body_height) as f32 - app.scroll_y;
+                let y_edge = body_rect.top()
+                    + ((band.y_top + band.body_height) as f64 - app.scroll_y) as f32;
                 if (pos.y - y_edge).abs() <= 3.5 {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
                     break;
@@ -3056,13 +3072,13 @@ fn handle_margin_pointer(
         return;
     }
 
-    let local_y = pos.y - body_rect.top() + app.scroll_y;
+    let local_y = f64::from(pos.y - body_rect.top()) + app.scroll_y;
     let edge_band = plan.bands.iter().find(|b| {
-        let y_edge = body_rect.top() + (b.y_top + b.body_height) as f32 - app.scroll_y;
+        let y_edge = body_rect.top() + ((b.y_top + b.body_height) as f64 - app.scroll_y) as f32;
         (pos.y - y_edge).abs() <= 3.5
     });
     let body_band = plan.bands.iter().find(|b| {
-        let ly = local_y as i64;
+        let ly = local_y.floor() as i64;
         ly >= b.y_top && ly < b.y_top + b.height
     });
 
@@ -3133,7 +3149,7 @@ fn handle_body_pointer(
     if let Some(hpos) = ui.input(|i| i.pointer.hover_pos()) {
         if body_rect.contains(hpos) {
             let lx = hpos.x - body_rect.left() + app.scroll_x;
-            let ly = hpos.y - body_rect.top() + app.scroll_y;
+            let ly = f64::from(hpos.y - body_rect.top()) + app.scroll_y;
             if let Some((_, true)) = hit_test_record_bar(plan, lx, ly) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
             }
@@ -3156,7 +3172,7 @@ fn handle_body_pointer(
     }
 
     let local_x = pos.x - body_rect.left() + app.scroll_x;
-    let local_y = pos.y - body_rect.top() + app.scroll_y;
+    let local_y = f64::from(pos.y - body_rect.top()) + app.scroll_y;
 
     if grid_resp.secondary_clicked() {
         for col in visible_leaves_slice(app, plan) {
@@ -3388,8 +3404,8 @@ fn handle_body_pointer(
                                     plan.cells.iter().find(|c| c.address == addr)
                                 {
                                     let cx = body_rect.left() + cell_info.x - app.scroll_x;
-                                    let cy =
-                                        body_rect.top() + (cell_info.y_top as f32 - app.scroll_y);
+                                    let cy = body_rect.top()
+                                        + (cell_info.y_top as f64 - app.scroll_y) as f32;
                                     let rect = egui::Rect::from_min_size(
                                         egui::pos2(cx, cy),
                                         egui::vec2(cell_info.width, cell_info.height as f32),
@@ -3455,7 +3471,7 @@ fn handle_grid_scroll_and_keys(
     app: &mut EditorApp,
     total_rect: egui::Rect,
     max_x: f32,
-    max_y: f32,
+    max_y: f64,
 ) {
     // Scroll com roda do mouse quando o ponteiro está sobre a grade (Ctrl+Roda reservado para zoom).
     if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
@@ -3464,7 +3480,7 @@ fn handle_grid_scroll_and_keys(
             let delta = ui.input(|i| i.smooth_scroll_delta);
             if delta != egui::Vec2::ZERO {
                 app.scroll_x = (app.scroll_x - delta.x).clamp(0.0, max_x);
-                app.scroll_y = (app.scroll_y - delta.y).clamp(0.0, max_y);
+                app.scroll_y = (app.scroll_y - f64::from(delta.y)).clamp(0.0, max_y);
             }
         }
     }
@@ -3790,6 +3806,14 @@ fn handle_grid_scroll_and_keys(
             app.navigate(MoveDirection::DocHome, shift);
         } else if cmd && i.key_pressed(egui::Key::End) {
             app.navigate(MoveDirection::DocEnd, shift);
+        } else if cmd && i.key_pressed(egui::Key::ArrowLeft) {
+            app.navigate(MoveDirection::JumpLeft, shift);
+        } else if cmd && i.key_pressed(egui::Key::ArrowRight) {
+            app.navigate(MoveDirection::JumpRight, shift);
+        } else if cmd && i.key_pressed(egui::Key::ArrowUp) {
+            app.navigate(MoveDirection::JumpUp, shift);
+        } else if cmd && i.key_pressed(egui::Key::ArrowDown) {
+            app.navigate(MoveDirection::JumpDown, shift);
         } else if i.key_pressed(egui::Key::Home) {
             app.navigate(MoveDirection::Home, shift);
         } else if i.key_pressed(egui::Key::End) {
