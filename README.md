@@ -65,7 +65,7 @@ nestor my-data.eda
 
 - Available in **English (`en`)**, **Portuguese — Brazil (`pt-BR`)**, **Spanish (`es`)**, **French (`fr`)**, and **Simplified Chinese (`zh-CN`)**, with automatic fallback to English.
 - Formula function names, separators (`,` / `;`), and error codes adapt to the active language, while formulas are stored canonically so switching languages never breaks documents.
-- Automatic OS CJK font fallback for rendering Simplified Chinese cleanly across Linux, Windows, and macOS.
+- **Automatic OS CJK font fallback** paired with bundled **Liberation Sans & Liberation Mono** (`SIL OFL 1.1`) fonts for crisp Latin/CJK rendering without `epaint` default fonts.
 
 **Interchange** (Excel, ODS, CSV/TSV, JSON): see [Import and export](#import-and-export).
 
@@ -119,10 +119,12 @@ cargo build --release
 cargo run --release -p nestor
 ```
 
-Run the tests:
+Run the tests and supply-chain checks:
 
 ```bash
 cargo test --workspace
+cargo deny check
+cargo audit
 ```
 
 Target platforms: **Linux** (first) and **Windows**.
