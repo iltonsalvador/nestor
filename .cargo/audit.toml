@@ -1,0 +1,14 @@
+# Políticas do cargo-audit alinhadas a deny.toml (`[L01]`)
+[advisories]
+ignore = [
+    # `quick-xml 0.30` apenas via `zbus_xml 4.0` (accesskit AT-SPI D-Bus local no `eframe 0.31`).
+    "RUSTSEC-2026-0194",
+    "RUSTSEC-2026-0195",
+    # Avisos informativos de manutenção sem CVEs abertos
+    "RUSTSEC-2026-0543",
+    "RUSTSEC-2024-0436",
+    "RUSTSEC-2026-0192",
+    "RUSTSEC-2026-0370",
+    "RUSTSEC-2026-0371",
+    "RUSTSEC-2026-0372",
+]

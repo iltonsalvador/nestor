@@ -31,9 +31,9 @@ nestor-import-export = { path = "crates/import_export" }
 nestor-format = { path = "crates/format" }
 
 # Third-party dependencies shared across workspace
-egui = "0.31"
-eframe = { version = "0.31", features = ["wgpu"] }
-rusqlite = { version = "0.34", features = ["bundled"] }
+egui = { version = "0.31", default-features = false }
+eframe = { version = "0.31", default-features = false, features = ["accesskit", "glow", "wayland", "x11", "wgpu"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 uuid = { version = "1.15", features = ["v4", "serde"] }

@@ -167,15 +167,47 @@ fn detect_platform_fonts() -> UiFonts {
     UiFonts::fallback()
 }
 
+const LIBERATION_SANS_TTF: &[u8] = include_bytes!("../assets/fonts/LiberationSans-Regular.ttf");
+const LIBERATION_MONO_TTF: &[u8] = include_bytes!("../assets/fonts/LiberationMono-Regular.ttf");
+
+/// Constrói as fontes embutidas compatíveis com GPLv3 (`Liberation Sans` e `Liberation Mono`,
+/// SIL OFL 1.1) substituindo `epaint_default_fonts` (`[L01]`).
+#[must_use]
+pub fn build_embedded_font_definitions() -> egui::FontDefinitions {
+    let mut defs = egui::FontDefinitions::empty();
+    defs.font_data.insert(
+        "liberation_sans".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(LIBERATION_SANS_TTF)),
+    );
+    defs.font_data.insert(
+        "liberation_mono".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(LIBERATION_MONO_TTF)),
+    );
+    defs.families.insert(
+        egui::FontFamily::Proportional,
+        vec!["liberation_sans".to_owned(), "liberation_mono".to_owned()],
+    );
+    defs.families.insert(
+        egui::FontFamily::Monospace,
+        vec!["liberation_mono".to_owned(), "liberation_sans".to_owned()],
+    );
+    defs
+}
+
+/// Instala as fontes SIL OFL 1.1 embutidas no contexto do `egui`.
+pub fn install_embedded_fonts(ctx: &egui::Context) {
+    ctx.set_fonts(build_embedded_font_definitions());
+}
+
 /// Instala uma fonte CJK do sistema operacional como fallback em `egui` para renderizar
 /// corretamente caracteres de Chinês Simplificado (`zh-CN`) sem caixas vazias (`☐`).
 ///
-/// Mantém as fontes padrão do `egui` na frente da cadeia para preservar métricas latinas.
+/// Mantém as fontes Liberation embutidas na frente da cadeia para preservar métricas latinas.
 pub fn install_cjk_fallback_font(ctx: &egui::Context) {
     let Some(bytes) = load_system_cjk_font_bytes() else {
         return;
     };
-    let mut defs = egui::FontDefinitions::default();
+    let mut defs = build_embedded_font_definitions();
     let key = "system_cjk_fallback".to_owned();
     defs.font_data.insert(
         key.clone(),
@@ -459,5 +491,22 @@ font=Noto Sans,11,-1,5,400,0,0,0,0,0,0,0,0,0,0,1
 </channel>
 "#;
         assert_eq!(parse_xfce_xsettings_font_size(sample), Some(12.0));
+    }
+
+    #[test]
+    fn embedded_fonts_register_proportional_and_monospace_without_default_fonts_l01() {
+        let defs = build_embedded_font_definitions();
+        assert!(defs.font_data.contains_key("liberation_sans"));
+        assert!(defs.font_data.contains_key("liberation_mono"));
+        let prop = defs
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .expect("Proportional family");
+        let mono = defs
+            .families
+            .get(&egui::FontFamily::Monospace)
+            .expect("Monospace family");
+        assert!(prop.iter().any(|k| k == "liberation_sans"));
+        assert!(mono.iter().any(|k| k == "liberation_mono"));
     }
 }

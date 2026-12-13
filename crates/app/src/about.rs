@@ -31,6 +31,7 @@ use nestor_store::FORMAT_VERSION;
 include!(concat!(env!("OUT_DIR"), "/about_generated.rs"));
 
 const FULL_LICENSE_TEXT: &str = include_str!("../../../LICENSE");
+const LIBERATION_FONTS_OFL_LICENSE: &str = include_str!("../assets/fonts/LICENSE-OFL.txt");
 
 pub fn draw_about_window(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
     if !app.show_about {
@@ -74,12 +75,14 @@ pub fn draw_about_window(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette
                             });
                         });
                         ui.separator();
+                        let combined_notices;
                         let text = if is_gpl {
                             FULL_LICENSE_TEXT
-                        } else if THIRD_PARTY_NOTICES.is_empty() {
-                            t.dialogs.about_third_party_fallback.as_str()
                         } else {
-                            THIRD_PARTY_NOTICES
+                            combined_notices = format!(
+                                "{THIRD_PARTY_NOTICES}\n============================================================\nLiberation Fonts (LiberationSans-Regular, LiberationMono-Regular) — SIL OFL 1.1\n============================================================\n{LIBERATION_FONTS_OFL_LICENSE}"
+                            );
+                            combined_notices.as_str()
                         };
                         egui::ScrollArea::vertical()
                             .max_height(360.0)

@@ -18,9 +18,18 @@ allow = [
     "Unicode-3.0",
     "Unicode-DFS-2016",
     "CC0-1.0",
-    "MPL-2.0"
+    "MPL-2.0",
+    "OFL-1.1"
 ]
 confidence-threshold = 0.8
+
+[advisories]
+ignore = [
+    # `quick-xml 0.30` entra exclusivamente via `zbus_xml 4.0` (AT-SPI/accesskit do `eframe 0.31`);
+    # a leitura de planilhas do Nestor usa `quick-xml 0.42`, já corrigida.
+    { id = "RUSTSEC-2026-0194", reason = "Somente via zbus_xml 4.0 (accesskit AT-SPI D-Bus local), não processa XML externo" },
+    { id = "RUSTSEC-2026-0195", reason = "Somente via zbus_xml 4.0 (accesskit AT-SPI D-Bus local), não processa XML externo" },
+]
 
 [bans]
 multiple-versions = "warn"

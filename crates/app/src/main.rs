@@ -449,6 +449,7 @@ fn main() -> eframe::Result<()> {
                 let info = rs.adapter.get_info();
                 app.gpu_backend_info = format!("wgpu ({:?} — {})", info.backend, info.name);
             }
+            fonts::install_embedded_fonts(&cc.egui_ctx);
             fonts::install_cjk_fallback_font(&cc.egui_ctx);
             app.fonts.apply_to_context(&cc.egui_ctx);
             cc.egui_ctx.options_mut(|o| {
