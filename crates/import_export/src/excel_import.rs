@@ -428,6 +428,13 @@ pub(crate) fn reject_legacy_xls_if_needed(path: &Path) -> Result<(), ImportExpor
     {
         return Err(ImportExportError::UnsupportedXlsFormat);
     }
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() > crate::MAX_IMPORT_BYTES as u64 {
+            return Err(ImportExportError::SizeLimitExceeded {
+                limit: crate::MAX_IMPORT_BYTES,
+            });
+        }
+    }
     Ok(())
 }
 

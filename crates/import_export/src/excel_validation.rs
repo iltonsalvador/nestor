@@ -32,7 +32,6 @@ use quick_xml::Reader as XmlReader;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::Read;
 use std::path::Path;
 use zip::ZipArchive;
 
@@ -142,6 +141,23 @@ pub struct DirtyPreviewExtras {
     pub ignored_hidden_rows: usize,
 }
 
+pub(crate) const MAX_XML_BYTES: usize = 32 * 1024 * 1024;
+const MAX_MERGED_CELLS_EXPANDED: usize = 500_000;
+
+pub(crate) fn read_zip_entry_limited<R: std::io::Read>(
+    entry: R,
+    max_bytes: usize,
+) -> Result<String, ImportExportError> {
+    let mut buf = Vec::new();
+    let mut limited = entry.take(max_bytes as u64 + 1);
+    std::io::Read::read_to_end(&mut limited, &mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(ImportExportError::SizeLimitExceeded { limit: max_bytes });
+    }
+    String::from_utf8(buf)
+        .map_err(|e| ImportExportError::Excel(format!("invalid UTF-8 XML entry: {e}")))
+}
+
 /// Lê índices 0-based das linhas e colunas ocultas em uma aba `.xlsx` via `zip` + `quick-xml` (I89).
 #[must_use]
 pub fn read_xlsx_hidden_rows_and_cols(
@@ -150,6 +166,12 @@ pub fn read_xlsx_hidden_rows_and_cols(
 ) -> (HashSet<usize>, HashSet<usize>) {
     let mut hidden_rows = HashSet::new();
     let mut hidden_cols = HashSet::new();
+    let Ok(meta) = std::fs::metadata(path) else {
+        return (hidden_rows, hidden_cols);
+    };
+    if meta.len() > crate::MAX_IMPORT_BYTES as u64 {
+        return (hidden_rows, hidden_cols);
+    }
     let Ok(file) = File::open(path) else {
         return (hidden_rows, hidden_cols);
     };
@@ -161,13 +183,12 @@ pub fn read_xlsx_hidden_rows_and_cols(
         return (hidden_rows, hidden_cols);
     };
 
-    let Ok(mut xml_entry) = archive.by_name(&sheet_xml_path) else {
+    let Ok(xml_entry) = archive.by_name(&sheet_xml_path) else {
         return (hidden_rows, hidden_cols);
     };
-    let mut xml = String::new();
-    if xml_entry.read_to_string(&mut xml).is_err() {
+    let Ok(xml) = read_zip_entry_limited(xml_entry, MAX_XML_BYTES) else {
         return (hidden_rows, hidden_cols);
-    }
+    };
 
     let mut reader = XmlReader::from_str(&xml);
     let mut buf = Vec::new();
@@ -215,7 +236,8 @@ pub fn read_xlsx_hidden_rows_and_cols(
                     }
                     if is_hidden {
                         if let (Some(a), Some(b)) = (min_c, max_c) {
-                            for c in a..=b.min(a + 1024) {
+                            let end = b.min(a.saturating_add(1024)).min(crate::EXCEL_MAX_COLS);
+                            for c in a..=end {
                                 if c >= 1 {
                                     hidden_cols.insert(c - 1);
                                 }
@@ -237,12 +259,8 @@ pub(crate) fn resolve_sheet_xml_path(
     archive: &mut ZipArchive<File>,
     sheet_name: &str,
 ) -> Option<String> {
-    let mut wb_xml = String::new();
-    archive
-        .by_name("xl/workbook.xml")
-        .ok()?
-        .read_to_string(&mut wb_xml)
-        .ok()?;
+    let wb_entry = archive.by_name("xl/workbook.xml").ok()?;
+    let wb_xml = read_zip_entry_limited(wb_entry, MAX_XML_BYTES).ok()?;
     let mut rid_target: Option<String> = None;
     let mut reader = XmlReader::from_str(&wb_xml);
     let mut buf = Vec::new();
@@ -270,12 +288,8 @@ pub(crate) fn resolve_sheet_xml_path(
     }
     let rid = rid_target?;
 
-    let mut rels_xml = String::new();
-    archive
-        .by_name("xl/_rels/workbook.xml.rels")
-        .ok()?
-        .read_to_string(&mut rels_xml)
-        .ok()?;
+    let rels_entry = archive.by_name("xl/_rels/workbook.xml.rels").ok()?;
+    let rels_xml = read_zip_entry_limited(rels_entry, MAX_XML_BYTES).ok()?;
     let mut r_reader = XmlReader::from_str(&rels_xml);
     buf.clear();
     while let Ok(ev) = r_reader.read_event_into(&mut buf) {
@@ -363,24 +377,33 @@ pub fn preview_excel_sheet_dirty(
             .into_iter()
             .map(|dims| (dims.start.0, dims.start.1, dims.end.0, dims.end.1))
             .collect();
-        for (mr0, mc0, mr1, mc1) in regions {
-            let top_rel_r = (mr0 as usize).saturating_sub(sr);
-            let top_rel_c = (mc0 as usize).saturating_sub(sc);
+        let max_abs_r = sr + range.height().saturating_sub(1);
+        let max_abs_c = sc + range.width().saturating_sub(1);
+        'regions: for (mr0, mc0, mr1, mc1) in regions {
+            let mr0_u = mr0 as usize;
+            let mc0_u = mc0 as usize;
+            if mr0_u < sr || mc0_u < sc || mr0_u > max_abs_r || mc0_u > max_abs_c {
+                continue;
+            }
+            let top_rel_r = mr0_u - sr;
+            let top_rel_c = mc0_u - sc;
             if let Some(top_val) = range.get((top_rel_r, top_rel_c)).cloned() {
                 if !matches!(top_val, Data::Empty) {
-                    for rr in mr0..=mr1 {
-                        for cc in mc0..=mc1 {
-                            if rr == mr0 && cc == mc0 {
+                    let r_end = (mr1 as usize).min(max_abs_r);
+                    let c_end = (mc1 as usize).min(max_abs_c);
+                    for rr in mr0_u..=r_end {
+                        for cc in mc0_u..=c_end {
+                            if rr == mr0_u && cc == mc0_u {
                                 continue;
                             }
-                            let rel_r = (rr as usize).saturating_sub(sr);
-                            let rel_c = (cc as usize).saturating_sub(sc);
-                            if rel_r < range.height()
-                                && rel_c < range.width()
-                                && matches!(range.get((rel_r, rel_c)), Some(Data::Empty) | None)
-                            {
-                                range.set_value((rr, cc), top_val.clone());
+                            let rel_r = rr - sr;
+                            let rel_c = cc - sc;
+                            if matches!(range.get((rel_r, rel_c)), Some(Data::Empty) | None) {
+                                range.set_value((rr as u32, cc as u32), top_val.clone());
                                 merged_cells_expanded += 1;
+                                if merged_cells_expanded >= MAX_MERGED_CELLS_EXPANDED {
+                                    break 'regions;
+                                }
                             }
                         }
                     }
@@ -1043,5 +1066,101 @@ mod tests {
         assert_eq!(rep.new_sheet_columns, vec!["ColunaExtra".to_string()]);
         assert!(rep.missing_sheet_columns.is_empty());
         assert!(rep.missing_schema_targets.is_empty());
+    }
+
+    #[test]
+    fn read_xlsx_hidden_rows_and_cols_handles_u64_overflow_without_panic() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!(
+            "nestor_xl_col_overflow_{}.xlsx",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        {
+            let f = File::create(&path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opt = zip::write::SimpleFileOptions::default();
+            zw.start_file("xl/workbook.xml", opt).unwrap();
+            zw.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><workbook><sheets><sheet name="Dados" r:id="rId1"/></sheets></workbook>"#).unwrap();
+            zw.start_file("xl/_rels/workbook.xml.rels", opt).unwrap();
+            zw.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>"#).unwrap();
+            zw.start_file("xl/worksheets/sheet1.xml", opt).unwrap();
+            zw.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><worksheet><cols><col min="18446744073709551000" max="18446744073709551005" hidden="1"/></cols></worksheet>"#).unwrap();
+            zw.finish().unwrap();
+        }
+        let (_rows, cols) = read_xlsx_hidden_rows_and_cols(&path, "Dados");
+        let _ = std::fs::remove_file(&path);
+        assert!(cols.is_empty());
+    }
+
+    #[test]
+    fn giant_merge_cell_clamped_and_fast() {
+        use std::io::{Read, Write};
+        let path = std::env::temp_dir().join(format!(
+            "nestor_xl_giant_merge_{}.xlsx",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let raw_path = std::env::temp_dir().join(format!(
+            "nestor_xl_giant_merge_raw_{}.xlsx",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut wb = rust_xlsxwriter::Workbook::new();
+        let ws = wb.add_worksheet();
+        ws.set_name("Dados").unwrap();
+        ws.write_string(0, 0, "Col").unwrap();
+        ws.write_string(1, 0, "Val").unwrap();
+        wb.save(&raw_path).unwrap();
+
+        // Copia o xlsx injetando <mergeCells><mergeCell ref="A1:XFD2000"/></mergeCells>
+        {
+            let in_f = File::open(&raw_path).unwrap();
+            let mut zr = ZipArchive::new(in_f).unwrap();
+            let out_f = File::create(&path).unwrap();
+            let mut zw = zip::ZipWriter::new(out_f);
+            let opt = zip::write::SimpleFileOptions::default();
+            for i in 0..zr.len() {
+                let mut entry = zr.by_index(i).unwrap();
+                let name = entry.name().unwrap().to_string();
+                let mut buf = Vec::new();
+                entry.read_to_end(&mut buf).unwrap();
+                if name == "xl/worksheets/sheet1.xml" {
+                    let s = String::from_utf8(buf).unwrap();
+                    let patched = s.replace(
+                        "</sheetData>",
+                        "</sheetData><mergeCells count=\"1\"><mergeCell ref=\"A1:XFD1048576\"/></mergeCells>",
+                    );
+                    buf = patched.into_bytes();
+                }
+                zw.start_file(&name, opt).unwrap();
+                zw.write_all(&buf).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let _ = std::fs::remove_file(&raw_path);
+
+        let t0 = std::time::Instant::now();
+        let res = preview_excel_sheet_dirty(
+            &path,
+            "Dados",
+            true,
+            Some(1),
+            "Coluna",
+            &DirtySheetOptions::default(),
+        );
+        let dt = t0.elapsed();
+        let _ = std::fs::remove_file(&path);
+        assert!(res.is_ok(), "preview failed: {res:?}");
+        assert!(
+            dt < std::time::Duration::from_secs(1),
+            "giant mergeCell took {dt:?}"
+        );
     }
 }

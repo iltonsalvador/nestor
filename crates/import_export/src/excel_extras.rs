@@ -31,7 +31,6 @@ use quick_xml::events::Event;
 use quick_xml::Reader as XmlReader;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::Read;
 use std::path::Path;
 use zip::ZipArchive;
 
@@ -123,6 +122,11 @@ pub fn import_delimited_with_options(
     decimal_comma: bool,
     col_prefix: &str,
 ) -> Result<ExcelImportReport, ImportExportError> {
+    if bytes.len() > crate::MAX_IMPORT_BYTES {
+        return Err(ImportExportError::SizeLimitExceeded {
+            limit: crate::MAX_IMPORT_BYTES,
+        });
+    }
     let (text, encoding_used) = decode_text_bytes_auto(bytes);
     let sep = delimiter.unwrap_or_else(|| detect_delimited_separator(&text));
     let mut grid = parse_delimited_rows(&text, sep);
@@ -340,24 +344,36 @@ pub struct SheetAnnotations {
 fn parse_a1_ref(a1: &str) -> Option<(u32, u16)> {
     let split = a1.find(|c: char| c.is_ascii_digit())?;
     let (col_s, row_s) = a1.split_at(split);
+    if col_s.is_empty() || col_s.len() > 4 {
+        return None;
+    }
     let mut col_1based = 0u32;
     for ch in col_s.chars() {
         if !ch.is_ascii_alphabetic() {
             return None;
         }
-        col_1based = col_1based * 26 + (ch.to_ascii_uppercase() as u32 - b'A' as u32 + 1);
+        let digit = (ch.to_ascii_uppercase() as u32) - (b'A' as u32) + 1;
+        col_1based = col_1based.checked_mul(26)?.checked_add(digit)?;
     }
     let row_1based = row_s.parse::<u32>().ok()?;
-    if col_1based == 0 || row_1based == 0 {
+    if col_1based == 0 || row_1based == 0 || col_1based > crate::EXCEL_MAX_COLS as u32 {
         return None;
     }
-    Some((row_1based - 1, (col_1based - 1) as u16))
+    let col_0based = u16::try_from(col_1based - 1).ok()?;
+    Some((row_1based - 1, col_0based))
 }
 
 /// Extrai comentários de célula (`xl/comments*.xml`) e hiperlinks (`<hyperlinks>`) de `.xlsx` (`I100`).
 #[must_use]
 pub fn extract_xlsx_comments_and_hyperlinks(path: &Path, sheet_name: &str) -> SheetAnnotations {
+    use crate::excel_validation::{read_zip_entry_limited, MAX_XML_BYTES};
     let mut out = SheetAnnotations::default();
+    let Ok(meta) = std::fs::metadata(path) else {
+        return out;
+    };
+    if meta.len() > crate::MAX_IMPORT_BYTES as u64 {
+        return out;
+    }
     let Ok(file) = File::open(path) else {
         return out;
     };
@@ -375,9 +391,8 @@ pub fn extract_xlsx_comments_and_hyperlinks(path: &Path, sheet_name: &str) -> Sh
         .unwrap_or_default();
     let mut rel_targets: HashMap<String, String> = HashMap::new();
     let mut comment_files: Vec<String> = Vec::new();
-    if let Ok(mut entry) = archive.by_name(&rels_path) {
-        let mut raw = String::new();
-        if entry.read_to_string(&mut raw).is_ok() {
+    if let Ok(entry) = archive.by_name(&rels_path) {
+        if let Ok(raw) = read_zip_entry_limited(entry, MAX_XML_BYTES) {
             let mut xr = XmlReader::from_str(&raw);
             let mut buf = Vec::new();
             while let Ok(ev) = xr.read_event_into(&mut buf) {
@@ -414,9 +429,8 @@ pub fn extract_xlsx_comments_and_hyperlinks(path: &Path, sheet_name: &str) -> Sh
     }
 
     // 2. Hiperlinks no XML da aba.
-    if let Ok(mut entry) = archive.by_name(&sheet_xml) {
-        let mut raw = String::new();
-        if entry.read_to_string(&mut raw).is_ok() {
+    if let Ok(entry) = archive.by_name(&sheet_xml) {
+        if let Ok(raw) = read_zip_entry_limited(entry, MAX_XML_BYTES) {
             let mut xr = XmlReader::from_str(&raw);
             let mut buf = Vec::new();
             while let Ok(ev) = xr.read_event_into(&mut buf) {
@@ -447,9 +461,8 @@ pub fn extract_xlsx_comments_and_hyperlinks(path: &Path, sheet_name: &str) -> Sh
 
     // 3. Comentários em `xl/comments*.xml`.
     for cpath in comment_files {
-        if let Ok(mut entry) = archive.by_name(&cpath) {
-            let mut raw = String::new();
-            if entry.read_to_string(&mut raw).is_ok() {
+        if let Ok(entry) = archive.by_name(&cpath) {
+            if let Ok(raw) = read_zip_entry_limited(entry, MAX_XML_BYTES) {
                 let mut xr = XmlReader::from_str(&raw);
                 let mut buf = Vec::new();
                 let mut cur_rc: Option<(u32, u16)> = None;
@@ -593,5 +606,53 @@ mod tests {
         hist.apply(&mut target, Operation::Batch(ops), "Importar .eda")
             .unwrap();
         assert_eq!(target.schema.types.len(), 2);
+    }
+
+    #[test]
+    fn parse_a1_ref_rejects_overflow_without_panic() {
+        assert_eq!(parse_a1_ref("AAAAAAAA1"), None);
+        assert_eq!(parse_a1_ref("XFE1"), None);
+        assert_eq!(parse_a1_ref("A1"), Some((0, 0)));
+    }
+
+    #[test]
+    fn zip_bomb_entry_aborts_before_reading_excess_bytes() {
+        let xl_path = std::env::temp_dir().join(format!(
+            "nestor_xl_bomb_{}.xlsx",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        {
+            let f = File::create(&xl_path).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opt = SimpleFileOptions::default();
+            zw.start_file("xl/workbook.xml", opt).unwrap();
+            zw.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><workbook><sheets><sheet name="Links" r:id="rId1"/></sheets></workbook>"#).unwrap();
+            zw.start_file("xl/_rels/workbook.xml.rels", opt).unwrap();
+            zw.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>"#).unwrap();
+            zw.start_file("xl/worksheets/_rels/sheet1.xml.rels", opt)
+                .unwrap();
+            zw.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Relationships><Relationship Id="rId9" Target="https://example.org/payload"/></Relationships>"#).unwrap();
+            zw.start_file("xl/worksheets/sheet1.xml", opt).unwrap();
+            // 33 MiB de espaços comprimidos antes do hyperlink válido
+            zw.write_all(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><worksheet><hyperlinks>")
+                .unwrap();
+            let chunk = vec![b' '; 1024 * 1024];
+            for _ in 0..33 {
+                zw.write_all(&chunk).unwrap();
+            }
+            zw.write_all(br#"<hyperlink ref="A1" r:id="rId9"/></hyperlinks></worksheet>"#)
+                .unwrap();
+            zw.finish().unwrap();
+        }
+
+        let ann = extract_xlsx_comments_and_hyperlinks(&xl_path, "Links");
+        let _ = std::fs::remove_file(&xl_path);
+        assert!(
+            ann.hyperlinks.is_empty(),
+            "zip bomb entry (>32 MiB) must be rejected before reaching trailing elements"
+        );
     }
 }
