@@ -1498,7 +1498,17 @@ fn loaded_grid_from_range(range: Range<Data>) -> Option<LoadedSourceGrid> {
     })
 }
 
-fn load_grids_single_pass(
+#[cfg(test)]
+thread_local! {
+    static TEST_WORKBOOK_OPEN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_workbook_open_calls() -> usize {
+    TEST_WORKBOOK_OPEN_CALLS.with(|c| c.replace(0))
+}
+
+pub(crate) fn load_grids_single_pass(
     path: &Path,
     sources: &[ExcelSourceRef],
 ) -> Result<Vec<Option<LoadedSourceGrid>>, ImportExportError> {
@@ -1506,6 +1516,8 @@ fn load_grids_single_pass(
     if sources.is_empty() {
         return Ok(Vec::new());
     }
+    #[cfg(test)]
+    TEST_WORKBOOK_OPEN_CALLS.with(|c| c.set(c.get() + 1));
 
     if let Ok(mut xlsx) = open_workbook::<Xlsx<_>, _>(path) {
         if sources.iter().any(|s| s.kind == ExcelSourceKind::Table) {
@@ -2141,10 +2153,12 @@ pub fn validate_multi_source_link(
     else {
         return LinkValidationSummary::default();
     };
-    let Ok(Some(pgrid)) = load_source_grid(path, &parent.source) else {
+    let Ok(mut grids) =
+        load_grids_single_pass(path, &[parent.source.clone(), child.source.clone()])
+    else {
         return LinkValidationSummary::default();
     };
-    let Ok(Some(cgrid)) = load_source_grid(path, &child.source) else {
+    let (Some(pgrid), Some(cgrid)) = (grids[0].take(), grids[1].take()) else {
         return LinkValidationSummary::default();
     };
     let parent_key_available = parent.columns.iter().any(|c| c.source_index == pkey_ci);
@@ -2417,6 +2431,9 @@ pub fn import_excel_multi_new_document(
         }
     }
 
+    let source_refs: Vec<ExcelSourceRef> = specs.iter().map(|s| s.source.clone()).collect();
+    let mut grids = load_grids_single_pass(path, &source_refs)?;
+
     let total_sources = order.len().max(1);
     for (step_s, &idx) in order.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -2425,7 +2442,7 @@ pub fn import_excel_multi_new_document(
         progress(step_s, total_sources);
 
         let sp = &specs[idx];
-        let Some(grid) = load_source_grid(path, &sp.source)? else {
+        let Some(grid) = grids[idx].take() else {
             continue;
         };
         if grid.range.height() == 0 {
@@ -2694,6 +2711,9 @@ pub fn build_multi_append_import_plan(
         source_target_types[i] = sp.existing_target_type.unwrap_or(fallback_tid);
     }
 
+    let source_refs: Vec<ExcelSourceRef> = specs.iter().map(|s| s.source.clone()).collect();
+    let mut grids = load_grids_single_pass(path, &source_refs)?;
+
     let total_sources = order.len().max(1);
     let default_year = NaiveDate::current_system_year();
 
@@ -2707,7 +2727,7 @@ pub fn build_multi_append_import_plan(
         let Some(td) = doc.schema.type_def(target_type) else {
             return Err(ImportExportError::TypeNotFound);
         };
-        let Some(grid) = load_source_grid(path, &sp.source)? else {
+        let Some(grid) = grids[idx].take() else {
             continue;
         };
         if grid.range.height() == 0 {
@@ -3312,6 +3332,24 @@ mod tests {
             .map(|f| f.name.as_str())
             .collect();
         assert_eq!(itens_field_names, vec!["ItemCod", "Produto"]);
+
+        // D07: validar que cada operação multi-fonte abre o workbook apenas 1 vez (single-pass)
+        reset_workbook_open_calls();
+        let _ = validate_multi_source_link(&path, &specs[1], &specs[0]);
+        assert_eq!(reset_workbook_open_calls(), 1);
+
+        let cancel2 = AtomicBool::new(false);
+        let _ = import_excel_multi_new_document(
+            &path,
+            "PedidosMultiCheck",
+            &specs,
+            "R$",
+            false,
+            &|_, _| {},
+            &cancel2,
+        )
+        .unwrap();
+        assert_eq!(reset_workbook_open_calls(), 1);
 
         let _ = std::fs::remove_file(path);
     }

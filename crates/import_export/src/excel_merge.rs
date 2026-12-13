@@ -19,7 +19,7 @@
 //! `I117`, `I120`–`I123`, `I126`, `E43`).
 
 use crate::excel_import::{
-    cell_to_preview_string, convert_calamine_cell, load_source_grid, normalize_match_name,
+    cell_to_preview_string, convert_calamine_cell, normalize_match_name,
     normalized_link_key_from_cell, reject_legacy_xls_if_needed, row_is_empty, AppendColumnAction,
     ExcelColumnMapping, ExcelColumnTypeChoice, ExcelSourceRef, FormulaImportPolicy, OrphanPolicy,
 };
@@ -461,6 +461,9 @@ pub fn build_merge_import_plan(
     // Subárvores já marcadas para exclusão em etapas anteriores da mesclagem (pais excluídos).
     let mut deleted_rids: HashSet<RecordId> = HashSet::new();
 
+    let source_refs: Vec<_> = specs.iter().map(|s| s.source.clone()).collect();
+    let mut grids = crate::excel_import::load_grids_single_pass(path, &source_refs)?;
+
     for (step_idx, &src_idx) in order.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return Err(ImportExportError::Cancelled);
@@ -499,7 +502,7 @@ pub fn build_merge_import_plan(
             }
         }
 
-        let Some(grid) = load_source_grid(path, &sp.source)? else {
+        let Some(grid) = grids[src_idx].take() else {
             continue;
         };
         if grid.range.height() == 0 {

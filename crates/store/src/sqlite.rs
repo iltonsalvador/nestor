@@ -153,6 +153,7 @@ impl SqliteStore {
             }
 
             // Registros, relações pai-filho e valores escalares
+            let lookup = BulkWriteLookup::from_schema(&doc.schema);
             {
                 let mut stmt_rec = tx.prepare(
                     "INSERT INTO records (id, type_id, parent_id, parent_field_id, position)
@@ -164,9 +165,20 @@ impl SqliteStore {
                 )?;
 
                 for (pos, &root_id) in doc.root_records.iter().enumerate() {
-                    write_record_subtree(doc, root_id, None, pos, &mut stmt_rec, &mut stmt_val)?;
+                    write_record_subtree(
+                        doc,
+                        &lookup,
+                        root_id,
+                        None,
+                        pos,
+                        &mut stmt_rec,
+                        &mut stmt_val,
+                    )?;
                 }
             }
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_records_parent ON records(parent_id, parent_field_id, position);",
+            )?;
 
             // Exceções de formatação por célula
             {
@@ -266,7 +278,7 @@ impl SqliteStore {
 
             tx.commit()?;
 
-            let check: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+            let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
             if check != "ok" {
                 return Err(StoreError::CorruptedDocument(check));
             }
@@ -916,7 +928,6 @@ fn create_schema_v5(conn: &Connection) -> Result<(), StoreError> {
             parent_field_id TEXT,
             position INTEGER NOT NULL
         );
-        CREATE INDEX idx_records_parent ON records(parent_id, parent_field_id, position);
         CREATE TABLE scalar_values (
             record_id TEXT NOT NULL REFERENCES records(id) ON DELETE CASCADE,
             field_id TEXT NOT NULL,
@@ -1002,10 +1013,39 @@ fn str_to_unique_scope(raw: Option<&str>) -> UniqueScope {
     }
 }
 
+struct BulkWriteLookup {
+    calc_fields: HashSet<FieldId>,
+    type_ids: HashMap<TypeId, String>,
+    field_ids: HashMap<FieldId, String>,
+}
+
+impl BulkWriteLookup {
+    fn from_schema(schema: &Schema) -> Self {
+        let mut calc_fields = HashSet::new();
+        let mut type_ids = HashMap::with_capacity(schema.types.len());
+        let mut field_ids = HashMap::new();
+        for (&tid, td) in &schema.types {
+            type_ids.insert(tid, tid.to_string());
+            for f in &td.fields {
+                field_ids.insert(f.id, f.id.to_string());
+                if f.is_calculated() {
+                    calc_fields.insert(f.id);
+                }
+            }
+        }
+        Self {
+            calc_fields,
+            type_ids,
+            field_ids,
+        }
+    }
+}
+
 fn write_record_subtree(
     doc: &Document,
+    lookup: &BulkWriteLookup,
     record_id: RecordId,
-    parent: Option<(RecordId, FieldId)>,
+    parent: Option<(&str, &str)>,
     pos: usize,
     stmt_rec: &mut rusqlite::Statement<'_>,
     stmt_val: &mut rusqlite::Statement<'_>,
@@ -1013,17 +1053,17 @@ fn write_record_subtree(
     let Some(rec) = doc.record(record_id) else {
         return Ok(());
     };
+    let rec_id_s = rec.id.to_string();
+    let type_id_s = lookup
+        .type_ids
+        .get(&rec.type_id)
+        .map(String::as_str)
+        .unwrap_or("");
     let (pid_s, pfid_s) = match parent {
-        Some((p, f)) => (Some(p.to_string()), Some(f.to_string())),
+        Some((p, f)) => (Some(p), Some(f)),
         None => (None, None),
     };
-    stmt_rec.execute(params![
-        rec.id.to_string(),
-        rec.type_id.to_string(),
-        pid_s,
-        pfid_s,
-        pos as i64,
-    ])?;
+    stmt_rec.execute(params![&rec_id_s, type_id_s, pid_s, pfid_s, pos as i64,])?;
 
     for (&fid, val) in &rec.scalar_values {
         if val.is_null() {
@@ -1031,26 +1071,40 @@ fn write_record_subtree(
         }
         // Colunas calculadas derivam de `formula_canonical` + `cell_overrides`; ignorar
         // `scalar_values` evita persistir resultados defasados no `.eda` v4.
-        if doc
-            .schema
-            .find_field(fid)
-            .is_some_and(|(_, f)| f.is_calculated())
-        {
+        if lookup.calc_fields.contains(&fid) {
             continue;
         }
         let (kind, text, inv_target) = encode_value(val);
-        stmt_val.execute(params![
-            rec.id.to_string(),
-            fid.to_string(),
-            kind,
-            text,
-            inv_target,
-        ])?;
+        let fid_owned;
+        let fid_s = match lookup.field_ids.get(&fid) {
+            Some(s) => s.as_str(),
+            None => {
+                fid_owned = fid.to_string();
+                fid_owned.as_str()
+            }
+        };
+        stmt_val.execute(params![&rec_id_s, fid_s, kind, text, inv_target,])?;
     }
 
     for (&fid, children) in &rec.child_lists {
+        let fid_owned;
+        let pfid_str = match lookup.field_ids.get(&fid) {
+            Some(s) => s.as_str(),
+            None => {
+                fid_owned = fid.to_string();
+                fid_owned.as_str()
+            }
+        };
         for (cpos, &cid) in children.iter().enumerate() {
-            write_record_subtree(doc, cid, Some((rec.id, fid)), cpos, stmt_rec, stmt_val)?;
+            write_record_subtree(
+                doc,
+                lookup,
+                cid,
+                Some((&rec_id_s, pfid_str)),
+                cpos,
+                stmt_rec,
+                stmt_val,
+            )?;
         }
     }
     Ok(())
@@ -1730,5 +1784,51 @@ mod tests {
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&orphan_path);
         let _ = fs::remove_file(&ro_path);
+    }
+
+    #[test]
+    fn bulk_write_with_cached_ids_skips_calc_fields_and_preserves_parent_index_d07() {
+        let (mut doc, ids) = nestor_core::synthetic::build_giant_band_benchmark(20, 8);
+        let mut calc_f = nestor_core::FieldDef::scalar("CalcD07", ScalarKind::Number);
+        let calc_fid = calc_f.id;
+        calc_f.formula = Some(format!("=@F({}) * 2", ids.item_qtde.0));
+        doc.schema
+            .type_def_mut(ids.item_type)
+            .unwrap()
+            .fields
+            .push(calc_f);
+        // Injeta valor residual em scalar_values da coluna calculada para garantir que save ignora-o
+        let r0 = doc.root_records[0];
+        let c0 = doc.record(r0).unwrap().children(ids.ped_itens)[0];
+        doc.record_mut(c0)
+            .unwrap()
+            .set_scalar(calc_fid, Value::Number(nestor_core::Decimal::from_i64(999)));
+
+        let store = SqliteStore::new();
+        let path = std::env::temp_dir().join(format!("nestor_d07_bulk_{}.eda", std::process::id()));
+        let _ = fs::remove_file(&path);
+        store.save(&path, &doc, &ViewState::new()).unwrap();
+
+        let conn = Connection::open(&path).unwrap();
+        let has_idx: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_records_parent'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_idx, 1);
+        let calc_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM scalar_values WHERE field_id = ?1",
+                params![calc_fid.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(calc_rows, 0);
+
+        let (loaded, _) = store.load(&path).unwrap();
+        assert_eq!(loaded.total_records(), doc.total_records());
+        let _ = fs::remove_file(&path);
     }
 }
