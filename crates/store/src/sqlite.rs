@@ -24,14 +24,14 @@
 
 use crate::{Store, StoreError, DOCUMENT_MODE_LOCAL, FORMAT_VERSION, SQLITE_APP_ID};
 use nestor_core::{
-    format_duration_hms, format_time_hms, parse_datetime_value, parse_duration_seconds,
-    parse_raw_for_kind, parse_time_seconds, CellAddress, CellOverride, ColumnGroup, ColumnGroupId,
-    CustomFormatDef, CustomFormatId, Document, FieldDef, FieldId, FieldKind, Format, ListOption,
-    RecordId, RecordSubtree, ScalarKind, Schema, TypeDef, TypeId, UniquePolicy, UniqueScope, Value,
+    format_duration_hms, format_time_hms, parse_duration_seconds, parse_time_seconds, CellAddress,
+    CellOverride, ColumnGroup, ColumnGroupId, CustomFormatDef, CustomFormatId, Decimal, Document,
+    FieldDef, FieldId, FieldKind, Format, ListOption, NaiveDate, RecordId, RecordSubtree,
+    ScalarKind, Schema, TypeDef, TypeId, UniquePolicy, UniqueScope, Value,
 };
 use nestor_view::ViewState;
-use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::HashMap;
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -292,7 +292,10 @@ impl SqliteStore {
         // Verifica assinatura mágica SQLite + `application_id` antes de consultar tabelas
         // para rejeitar arquivos arbitrários ou de outros aplicativos com falha clara.
         verify_sqlite_header(path)?;
-        let conn = Connection::open(path)?;
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
 
         let quick: String = conn
             .query_row("PRAGMA quick_check", [], |r| r.get(0))
@@ -314,15 +317,18 @@ impl SqliteStore {
             )
             .map_err(|_| StoreError::InvalidFileFormat)?;
 
+        if format_version < 1 {
+            return Err(StoreError::CorruptedDocument(format!(
+                "format_version inválido: {format_version}"
+            )));
+        }
         if format_version > FORMAT_VERSION {
             return Err(StoreError::UnsupportedFutureVersion(format_version));
         }
 
         if format_version < FORMAT_VERSION {
-            // Ponto de extensão para migrações futuras (backup .bak + migração transacional).
-            let mut bak_os = path.as_os_str().to_os_string();
-            bak_os.push(".bak");
-            let _ = fs::copy(path, PathBuf::from(bak_os));
+            // Backup versionado antes de migrar, sem sobrescrever backups anteriores e propagando erro.
+            create_version_backup(path, format_version)?;
         }
 
         let root_type = TypeId::parse_str(&root_type_str)
@@ -602,7 +608,14 @@ impl SqliteStore {
             schema: &Schema,
             values_by_rec: &mut HashMap<RecordId, HashMap<FieldId, Value>>,
             children_map: &mut HashMap<(RecordId, FieldId), Vec<RawRec>>,
-        ) -> RecordSubtree {
+            visited: &mut HashSet<RecordId>,
+        ) -> Result<RecordSubtree, StoreError> {
+            if !visited.insert(raw.id) {
+                return Err(StoreError::CorruptedDocument(format!(
+                    "ciclo ou RecordId duplicado em records: {}",
+                    raw.id
+                )));
+            }
             let mut sub = RecordSubtree::new_empty(raw.id, raw.type_id);
             if let Some(vals) = values_by_rec.remove(&raw.id) {
                 sub.scalar_values = vals;
@@ -612,7 +625,13 @@ impl SqliteStore {
                     if let Some(child_raws) = children_map.remove(&(raw.id, f.id)) {
                         let mut subs = Vec::with_capacity(child_raws.len());
                         for ch in child_raws {
-                            subs.push(build_subtree(ch, schema, values_by_rec, children_map));
+                            subs.push(build_subtree(
+                                ch,
+                                schema,
+                                values_by_rec,
+                                children_map,
+                                visited,
+                            )?);
                         }
                         if !subs.is_empty() {
                             sub.children.insert(f.id, subs);
@@ -620,13 +639,32 @@ impl SqliteStore {
                     }
                 }
             }
-            sub
+            Ok(sub)
         }
 
         let mut doc = Document::from_parts(title, schema);
+        let mut visited_recs = HashSet::new();
         for (idx, r) in roots.into_iter().enumerate() {
-            let sub = build_subtree(r, &doc.schema, &mut values_by_rec, &mut children_map);
+            let sub = build_subtree(
+                r,
+                &doc.schema,
+                &mut values_by_rec,
+                &mut children_map,
+                &mut visited_recs,
+            )?;
             doc.insert_subtree_at(None, idx, sub);
+        }
+        if !children_map.is_empty() {
+            return Err(StoreError::CorruptedDocument(format!(
+                "registros filhos órfãos ou ciclo detectado ({} grupo(s) sem raiz)",
+                children_map.len()
+            )));
+        }
+        if !values_by_rec.is_empty() {
+            return Err(StoreError::CorruptedDocument(format!(
+                "valores escalares órfãos detectados ({} registro(s))",
+                values_by_rec.len()
+            )));
         }
 
         // Formatos de célula
@@ -1070,28 +1108,36 @@ fn decode_value(kind: &str, text: &str, inv_target: Option<&str>) -> Result<Valu
     match kind {
         "null" => Ok(Value::Null),
         "text" => Ok(Value::Text(text.to_string())),
-        "number" => Ok(parse_raw_for_kind(text, ScalarKind::Number, 2026)),
-        "date" => Ok(parse_raw_for_kind(text, ScalarKind::Date, 2026)),
+        "number" => Ok(Decimal::parse_canonical(text)
+            .map(Value::Number)
+            .unwrap_or_else(|_| Value::Invalid {
+                raw: text.to_string(),
+                target: ScalarKind::Number,
+            })),
+        "date" => Ok(NaiveDate::parse_iso(text)
+            .map(Value::Date)
+            .unwrap_or_else(|_| Value::Invalid {
+                raw: text.to_string(),
+                target: ScalarKind::Date,
+            })),
         "time" => Ok(parse_time_seconds(text)
             .map(Value::Time)
-            .unwrap_or(Value::Invalid {
+            .unwrap_or_else(|| Value::Invalid {
                 raw: text.to_string(),
                 target: ScalarKind::Date,
             })),
-        "datetime" => Ok(parse_datetime_value(text, 2026)
+        "datetime" => Ok(parse_iso_datetime_strict(text)
             .map(|(date, seconds)| Value::DateTime { date, seconds })
-            .unwrap_or(Value::Invalid {
+            .unwrap_or_else(|| Value::Invalid {
                 raw: text.to_string(),
                 target: ScalarKind::Date,
             })),
-        "duration" => {
-            Ok(parse_duration_seconds(text)
-                .map(Value::Duration)
-                .unwrap_or(Value::Invalid {
-                    raw: text.to_string(),
-                    target: ScalarKind::Date,
-                }))
-        }
+        "duration" => Ok(parse_duration_seconds(text)
+            .map(Value::Duration)
+            .unwrap_or_else(|| Value::Invalid {
+                raw: text.to_string(),
+                target: ScalarKind::Date,
+            })),
         "boolean" => Ok(Value::Boolean(text == "1" || text == "true")),
         "invalid" => Ok(Value::Invalid {
             raw: text.to_string(),
@@ -1101,6 +1147,45 @@ fn decode_value(kind: &str, text: &str, inv_target: Option<&str>) -> Result<Valu
             "value_kind desconhecido: {kind}"
         ))),
     }
+}
+
+fn parse_iso_datetime_strict(raw: &str) -> Option<(NaiveDate, u32)> {
+    let s = raw.trim();
+    let (d_str, t_str) = s.split_once('T').or_else(|| s.split_once(' '))?;
+    let date = NaiveDate::parse_iso(d_str.trim()).ok()?;
+    let seconds = parse_time_seconds(t_str.trim())?;
+    Some((date, seconds))
+}
+
+fn create_version_backup(path: &Path, format_version: i64) -> Result<PathBuf, StoreError> {
+    let mut src = fs::File::open(path)?;
+    for idx in 0..=999usize {
+        let suffix = if idx == 0 {
+            format!(".v{format_version}.bak")
+        } else {
+            format!(".v{format_version}-{idx}.bak")
+        };
+        let mut os = path.as_os_str().to_os_string();
+        os.push(&suffix);
+        let cand = PathBuf::from(os);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&cand)
+        {
+            Ok(mut dst) => {
+                std::io::copy(&mut src, &mut dst)?;
+                let _ = dst.sync_all();
+                return Ok(cand);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(StoreError::Io(e)),
+        }
+    }
+    Err(StoreError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "não foi possível alocar nome único para backup de migração",
+    )))
 }
 
 #[cfg(test)]
@@ -1294,7 +1379,7 @@ mod tests {
         );
 
         let mut bak = v1_path.as_os_str().to_os_string();
-        bak.push(".bak");
+        bak.push(".v1.bak");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&v1_path);
         let _ = fs::remove_file(PathBuf::from(bak));
@@ -1435,7 +1520,7 @@ mod tests {
         assert!(migrated_doc.cell_overrides.is_empty());
 
         let mut bak = v3_path.as_os_str().to_os_string();
-        bak.push(".bak");
+        bak.push(".v3.bak");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&v3_path);
         let _ = fs::remove_file(PathBuf::from(bak));
@@ -1529,11 +1614,121 @@ mod tests {
         assert!(migrated_v4.import_profiles.is_empty());
         assert!(migrated_v4.import_history.is_empty());
         let mut bak = v4_path.as_os_str().to_os_string();
-        bak.push(".bak");
+        bak.push(".v4.bak");
         assert!(PathBuf::from(&bak).exists());
+        // Segunda abertura em v4 cria .v4-1.bak sem sobrescrever .v4.bak.
+        fs::write(&bak, b"keep-existing-backup").unwrap();
+        let _ = store.load(&v4_path).unwrap();
+        assert_eq!(fs::read(&bak).unwrap(), b"keep-existing-backup");
+        let mut bak_next = v4_path.as_os_str().to_os_string();
+        bak_next.push(".v4-1.bak");
+        assert!(PathBuf::from(&bak_next).exists());
 
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&v4_path);
         let _ = fs::remove_file(PathBuf::from(bak));
+        let _ = fs::remove_file(PathBuf::from(bak_next));
+    }
+
+    #[test]
+    fn rejects_version_zero_orphans_and_decodes_strictly_without_2026_i05() {
+        let store = SqliteStore;
+        let path = temp_file("v0_bad");
+        let (doc, ids) = build_demo_document();
+        store.save(&path, &doc, &ViewState::new()).unwrap();
+
+        // 1. format_version = 0 deve retornar erro claro (CorruptedDocument)
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(
+                "UPDATE document_meta SET format_version = 0 WHERE id = 1",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(
+            matches!(store.load(&path), Err(StoreError::CorruptedDocument(_))),
+            "format_version = 0 deveria falhar"
+        );
+
+        // 2. Filho órfão (parent_id inexistente) deve retornar CorruptedDocument em vez de descartar silenciosamente
+        let orphan_path = temp_file("orphan_bad");
+        store.save(&orphan_path, &doc, &ViewState::new()).unwrap();
+        {
+            let conn = Connection::open(&orphan_path).unwrap();
+            let orphan_id = RecordId::new().to_string();
+            let missing_parent = RecordId::new().to_string();
+            conn.execute(
+                "INSERT INTO records (id, type_id, parent_id, parent_field_id, position) VALUES (?1, ?2, ?3, ?4, 0)",
+                params![
+                    orphan_id,
+                    ids.item_type.to_string(),
+                    missing_parent,
+                    ids.ped_itens.to_string()
+                ],
+            )
+            .unwrap();
+        }
+        assert!(
+            matches!(
+                store.load(&orphan_path),
+                Err(StoreError::CorruptedDocument(_))
+            ),
+            "filho órfão deveria falhar"
+        );
+
+        // 2b. Ciclo de parent_id (A <-> B) também deve retornar CorruptedDocument
+        let cycle_path = temp_file("cycle_bad");
+        store.save(&cycle_path, &doc, &ViewState::new()).unwrap();
+        {
+            let conn = Connection::open(&cycle_path).unwrap();
+            let ra = RecordId::new().to_string();
+            let rb = RecordId::new().to_string();
+            conn.execute(
+                "INSERT INTO records (id, type_id, parent_id, parent_field_id, position) VALUES (?1, ?2, ?3, ?4, 0)",
+                params![ra, ids.item_type.to_string(), rb, ids.ped_itens.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO records (id, type_id, parent_id, parent_field_id, position) VALUES (?1, ?2, ?3, ?4, 0)",
+                params![rb, ids.item_type.to_string(), ra, ids.ped_itens.to_string()],
+            )
+            .unwrap();
+        }
+        assert!(
+            matches!(
+                store.load(&cycle_path),
+                Err(StoreError::CorruptedDocument(_))
+            ),
+            "ciclo entre registros deveria falhar"
+        );
+        let _ = fs::remove_file(&cycle_path);
+
+        // 3. decode_value não deve assumir ano fixo 2026 nem parsear moeda humana em tipo canônico
+        let d_short = decode_value("date", "05/11", None).unwrap();
+        assert!(matches!(d_short, Value::Invalid { .. }));
+        let d_iso = decode_value("date", "2024-02-29", None).unwrap();
+        assert_eq!(
+            d_iso,
+            Value::Date(nestor_core::NaiveDate::from_ymd(2024, 2, 29).unwrap())
+        );
+
+        // 4. Arquivo somente leitura deve abrir com sucesso
+        let ro_path = temp_file("readonly_ok");
+        store.save(&ro_path, &doc, &ViewState::new()).unwrap();
+        let mut perms = fs::metadata(&ro_path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro_path, perms.clone()).unwrap();
+        assert!(store.load(&ro_path).is_ok());
+
+        #[allow(clippy::permissions_set_readonly_false)]
+        {
+            let mut rw = fs::metadata(&ro_path).unwrap().permissions();
+            rw.set_readonly(false);
+            let _ = fs::set_permissions(&ro_path, rw);
+        }
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&orphan_path);
+        let _ = fs::remove_file(&ro_path);
     }
 }
