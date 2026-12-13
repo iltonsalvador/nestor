@@ -383,6 +383,8 @@ pub struct EditorApp {
     pub formula_help: Option<FormulaHelpState>,
     pub edit_literal_override: bool,
     pub last_error_jump_idx: usize,
+    pub cached_formula_errors: Vec<CellAddress>,
+    pub formula_errors_dirty: bool,
     pub address_bar_buffer: String,
     pub address_bar_dirty: bool,
     pub header_rename: Option<HeaderRenameSession>,
@@ -516,6 +518,8 @@ impl EditorApp {
             formula_help: None,
             edit_literal_override: false,
             last_error_jump_idx: 0,
+            cached_formula_errors: Vec::new(),
+            formula_errors_dirty: true,
             address_bar_buffer: String::new(),
             address_bar_dirty: false,
             header_rename: None,
@@ -675,6 +679,7 @@ impl EditorApp {
             self.rebuild_view_and_layout();
         }
         self.locale = locale;
+        self.formula_errors_dirty = true;
         self.update_quick_summary();
         self.save_prefs();
         self.status_message = fmt1(&next_t.messages.language_changed, locale.native_name());
@@ -1353,6 +1358,7 @@ impl EditorApp {
                     &inv,
                     &report,
                 );
+                self.formula_errors_dirty = true;
                 self.error_banner = None;
                 self.status_message = label.to_string();
                 if let Some(GridTarget::Cell(addr)) = self.active_target {
@@ -1386,6 +1392,7 @@ impl EditorApp {
                     &inv,
                     &report,
                 );
+                self.formula_errors_dirty = true;
                 self.status_message = self.t().messages.undone.clone();
                 self.error_banner = None;
                 if let Some(GridTarget::Cell(addr)) = self.active_target {
@@ -1416,6 +1423,7 @@ impl EditorApp {
                     &inv,
                     &report,
                 );
+                self.formula_errors_dirty = true;
                 self.status_message = self.t().messages.redone.clone();
                 self.error_banner = None;
                 if let Some(GridTarget::Cell(addr)) = self.active_target {
@@ -1436,6 +1444,7 @@ impl EditorApp {
         self.view_cache.rebuild(&self.document, &self.view);
         self.layout
             .rebuild(&self.document, &self.view, &self.view_cache);
+        self.formula_errors_dirty = true;
         self.update_quick_summary();
     }
 
@@ -4522,10 +4531,18 @@ impl EditorApp {
         self.view.selection = Some(Selection::Columns(vec![(type_id, new_field_id)]));
     }
 
+    pub fn formula_error_cells(&mut self) -> &[CellAddress] {
+        if self.formula_errors_dirty {
+            self.cached_formula_errors = self
+                .view_cache
+                .collect_formula_error_cells(&self.document, 5_000);
+            self.formula_errors_dirty = false;
+        }
+        &self.cached_formula_errors
+    }
+
     pub fn jump_to_next_formula_error(&mut self) {
-        let errs = self
-            .view_cache
-            .collect_formula_error_cells(&self.document, 5_000);
+        let errs = self.formula_error_cells().to_vec();
         if errs.is_empty() {
             return;
         }
@@ -5226,5 +5243,48 @@ mod tests {
         app.excel_import = None;
         app.show_import_history = true;
         assert!(app.has_open_overlay());
+    }
+
+    #[test]
+    fn formula_error_summary_caches_until_invalidation_d02() {
+        let mut app = EditorApp::new_with_prefs(
+            Locale::PtBr,
+            UserPrefs::default(),
+            AppSessionState::default(),
+            None,
+        );
+        let (mut doc, ids) = build_demo_document();
+        let mut div_f = FieldDef::scalar("Razao", ScalarKind::Number);
+        let div_fid = div_f.id;
+        div_f.formula = Some(format!("=10 / @F({})", ids.ped_num.0));
+        doc.schema
+            .type_def_mut(ids.root_type)
+            .unwrap()
+            .fields
+            .push(div_f);
+        app.document = doc;
+        app.rebuild_view_and_layout();
+
+        assert!(app.formula_error_cells().is_empty());
+        assert!(!app.formula_errors_dirty);
+
+        // Criar divisão por zero marca dirty e atualiza cache na próxima leitura
+        let r0 = app.document.root_records[0];
+        app.apply_op(
+            Operation::Data(DataOp::SetCellValue {
+                address: CellAddress::new(r0, ids.ped_num),
+                value: Value::Number(nestor_core::Decimal::ZERO),
+            }),
+            "DivZero",
+        );
+        assert!(app.formula_errors_dirty);
+        assert_eq!(app.formula_error_cells(), &[CellAddress::new(r0, div_fid)]);
+        assert!(!app.formula_errors_dirty);
+
+        // Undo limpa o erro e marca dirty novamente
+        app.undo();
+        assert!(app.formula_errors_dirty);
+        assert!(app.formula_error_cells().is_empty());
+        assert!(!app.formula_errors_dirty);
     }
 }

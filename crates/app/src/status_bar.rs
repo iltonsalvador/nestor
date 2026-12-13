@@ -196,14 +196,12 @@ pub fn draw_status_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                     app.clear_merge_highlights();
                 }
 
-                let formula_errs = app
-                    .view_cache
-                    .collect_formula_error_cells(&app.document, 5_000);
-                if !formula_errs.is_empty() {
-                    let err_txt = if formula_errs.len() == 1 {
+                let err_cnt = app.formula_error_cells().len();
+                if err_cnt > 0 {
+                    let err_txt = if err_cnt == 1 {
                         t.formulas.error_count_one.clone()
                     } else {
-                        fmt1(&t.formulas.error_count_many, formula_errs.len())
+                        fmt1(&t.formulas.error_count_many, err_cnt)
                     };
                     let err_btn = egui::Button::new(
                         egui::RichText::new(err_txt)
