@@ -123,8 +123,7 @@ impl LayoutEngine {
             return;
         }
         for &root_id in &report.affected_roots {
-            self.metrics
-                .update_record_ancestors(doc, view, cache, root_id);
+            self.metrics.rebuild_root_subtree(doc, view, cache, root_id);
         }
         if !inv.touched_collections.is_empty() {
             for (pid_opt, _) in &inv.touched_collections {
@@ -621,5 +620,29 @@ mod tests {
                 CellAddress::new(r0_first_child, ids.item_prod),
             )
             .is_none());
+    }
+
+    #[test]
+    fn shallow_update_record_ancestors_matches_full_rebuild_d06() {
+        let (doc, ids) = build_giant_band_benchmark(5, 32);
+        let mut view = ViewState::default();
+        let mut cache = ViewCache::default();
+        cache.rebuild(&doc, &view);
+        let mut engine = LayoutEngine::build(&doc, &view, &cache);
+
+        let r2 = doc.root_records[2];
+        let child17 = doc.record(r2).unwrap().children(ids.ped_itens)[17];
+        view.row_heights.insert(child17, 72);
+        engine
+            .metrics
+            .update_record_ancestors(&doc, &view, &cache, child17);
+
+        let expected = LayoutEngine::build(&doc, &view, &cache);
+        assert_eq!(engine.total_height(), expected.total_height());
+        assert_eq!(engine.metrics.root_heights, expected.metrics.root_heights);
+        assert_eq!(
+            engine.metrics.collection_prefix_sums(r2, ids.ped_itens),
+            expected.metrics.collection_prefix_sums(r2, ids.ped_itens)
+        );
     }
 }

@@ -90,17 +90,26 @@ impl NumberLocale {
         self.locale.strings().format.no_label.as_str()
     }
 
-    /// Detecta separadores a partir das variáveis de ambiente do sistema (`LC_NUMERIC`, `LC_ALL`, `LANG`).
+    /// Detecta separadores a partir das variáveis de ambiente do sistema (`NESTOR_LANG`, `LC_NUMERIC`, `LC_ALL`, `LANG`), cacheado em `OnceLock`.
     #[must_use]
     pub fn from_system() -> Self {
-        let raw = std::env::var("LC_NUMERIC")
-            .or_else(|_| std::env::var("LC_ALL"))
-            .or_else(|_| std::env::var("LANG"))
-            .unwrap_or_default();
-        if let Some(loc) = Locale::from_tag(&raw) {
+        static CACHED: std::sync::OnceLock<NumberLocale> = std::sync::OnceLock::new();
+        *CACHED.get_or_init(|| {
+            let raw = std::env::var("NESTOR_LANG")
+                .or_else(|_| std::env::var("LC_NUMERIC"))
+                .or_else(|_| std::env::var("LC_ALL"))
+                .or_else(|_| std::env::var("LANG"))
+                .unwrap_or_default();
+            Self::from_env_tag(&raw)
+        })
+    }
+
+    #[must_use]
+    pub fn from_env_tag(raw: &str) -> Self {
+        if let Some(loc) = Locale::from_tag(raw) {
             Self::from_locale(loc)
         } else {
-            Self::PT_BR
+            Self::EN
         }
     }
 }
@@ -894,5 +903,21 @@ mod tests {
             "10 de novembro de 2026"
         );
         assert_eq!(format_duration_hms(32 * 3600 + 15 * 60), "32:15:00");
+    }
+
+    #[test]
+    fn system_number_locale_falls_back_to_en_and_parses_tags_d06() {
+        assert_eq!(NumberLocale::from_env_tag(""), NumberLocale::EN);
+        assert_eq!(NumberLocale::from_env_tag("C"), NumberLocale::EN);
+        assert_eq!(NumberLocale::from_env_tag("en_US.UTF-8"), NumberLocale::EN);
+        assert_eq!(
+            NumberLocale::from_env_tag("pt_BR.UTF-8"),
+            NumberLocale::PT_BR
+        );
+        assert_eq!(
+            NumberLocale::from_env_tag("fr_FR.UTF-8"),
+            NumberLocale::from_locale(Locale::Fr)
+        );
+        assert_eq!(NumberLocale::from_system(), NumberLocale::from_system());
     }
 }

@@ -546,94 +546,17 @@ impl ViewCache {
         record_id: RecordId,
         ctx: &FilterContext<'_>,
     ) -> bool {
-        let Some(rec) = doc.record(record_id) else {
-            return false;
-        };
-        if view.hidden_records.contains(&record_id) {
-            return false;
-        }
-        let Some(td) = doc.schema.type_def(rec.type_id) else {
-            return false;
-        };
-
-        // 1a. Filtros nos campos escalares do próprio registro que não dependem de `_VISÍVEIS`.
-        if let Some(filters) = ctx.direct_filters.get(&rec.type_id) {
-            for (fid, cf) in filters {
-                let val = self.eval_cell_as_value(doc, CellAddress::new(record_id, *fid));
-                if !cf.matches_value(&val) {
-                    return false;
-                }
-            }
-        }
-
-        // 2. Avaliar cada coleção filha de baixo para cima.
-        for f in td.list_fields() {
-            let Some(child_tid) = f.list_item_type() else {
-                continue;
-            };
-            let child_ids = rec.children(f.id);
-            let child_needs_eval = self.active_filter_types.contains(&child_tid)
-                || view.sorts.contains_key(&child_tid)
-                || !view.hidden_records.is_empty();
-
-            if !child_needs_eval {
-                continue;
-            }
-
-            let mut visible_list = Vec::with_capacity(child_ids.len());
-            let mut hidden = 0usize;
-            for &cid in child_ids {
-                if self.eval_record_and_descendants(doc, view, cid, ctx) {
-                    visible_list.push(cid);
-                } else {
-                    hidden += 1;
-                }
-            }
-
-            if hidden > 0 {
-                *self.hidden_counts.entry(child_tid).or_insert(0) += hidden;
-            }
-
-            // Política de "Exibir pais sem filhos correspondentes":
-            // só oculta o pai quando há filtro ativo na subárvore de `child_tid` e `visible_list` ficou vazio.
-            let subtree_has_filter = ctx.subtree_has_filter.contains(&child_tid);
-            if subtree_has_filter && (visible_list.is_empty() || child_ids.is_empty()) {
-                let show_empty = ctx.subtree_allows_empty_parents.contains(&child_tid);
-                if !show_empty {
-                    return false;
-                }
-            }
-
-            if let Some(sort) = view.sorts.get(&child_tid).copied() {
-                let scope = ViewVisibilityRef {
-                    visible_roots: &self.visible_roots,
-                    visible_children: &self.visible_children,
-                };
-                sort_record_ids_with(&mut visible_list, sort.direction, |rid| {
-                    self.eval_cache.eval_cell(
-                        doc,
-                        &scope,
-                        CellAddress::new(rid, sort.field_id),
-                        false,
-                    )
-                });
-            }
-
-            self.visible_children
-                .insert((record_id, f.id), visible_list);
-        }
-
-        // 1b. Filtros em colunas calculadas que dependem de `_VISÍVEIS`.
-        if let Some(filters) = ctx.vis_filters.get(&rec.type_id) {
-            for (fid, cf) in filters {
-                let val = self.eval_cell_as_value(doc, CellAddress::new(record_id, *fid));
-                if !cf.matches_value(&val) {
-                    return false;
-                }
-            }
-        }
-
-        true
+        eval_record_and_descendants_raw(
+            doc,
+            view,
+            record_id,
+            ctx,
+            &self.active_filter_types,
+            &self.eval_cache,
+            &self.visible_roots,
+            &mut self.visible_children,
+            Some(&mut self.hidden_counts),
+        )
     }
 
     /// Retorna os IDs visíveis de uma coleção filha (O(1) sem cópia quando não filtrada/ordenada).
@@ -665,21 +588,35 @@ impl ViewCache {
             return (Vec::new(), 0);
         };
 
-        let mut temp_cache = ViewCache {
-            active_filter_types: compute_types_with_filters_except(doc, view, target_field_id),
-            eval_cache: self.eval_cache.clone(),
-            ..Default::default()
-        };
-        let filter_ctx =
-            FilterContext::build(doc, view, &temp_cache.eval_cache, Some(target_field_id));
+        let active_filter_types = compute_types_with_filters_except(doc, view, target_field_id);
+        let filter_ctx = FilterContext::build(doc, view, &self.eval_cache, Some(target_field_id));
+        let mut visible_children: HashMap<(RecordId, FieldId), Vec<RecordId>> = HashMap::new();
+        let mut visible_roots = Vec::with_capacity(doc.root_records.len());
 
-        let mut visible_roots = Vec::new();
-        for &root_id in &doc.root_records {
-            if temp_cache.eval_record_and_descendants(doc, view, root_id, &filter_ctx) {
-                visible_roots.push(root_id);
+        if active_filter_types.is_empty() && view.hidden_records.is_empty() {
+            visible_roots.extend_from_slice(&doc.root_records);
+        } else {
+            for &root_id in &doc.root_records {
+                if eval_record_and_descendants_raw(
+                    doc,
+                    view,
+                    root_id,
+                    &filter_ctx,
+                    &active_filter_types,
+                    &self.eval_cache,
+                    &visible_roots,
+                    &mut visible_children,
+                    None,
+                ) {
+                    visible_roots.push(root_id);
+                }
             }
         }
 
+        let scope = ViewVisibilityRef {
+            visible_roots: &visible_roots,
+            visible_children: &visible_children,
+        };
         let mut counts: HashMap<String, usize> = HashMap::new();
         let mut empty_count = 0usize;
         let path =
@@ -687,7 +624,8 @@ impl ViewCache {
         for &root_id in &visible_roots {
             collect_field_values_along_path(
                 doc,
-                &temp_cache,
+                &scope,
+                &self.eval_cache,
                 root_id,
                 target_field_id,
                 &path,
@@ -697,7 +635,7 @@ impl ViewCache {
         }
 
         let mut items: Vec<(String, usize)> = counts.into_iter().collect();
-        items.sort_by_key(|a| a.0.to_lowercase());
+        items.sort_by_cached_key(|a| a.0.to_lowercase());
         (items, empty_count)
     }
 
@@ -820,9 +758,126 @@ impl ViewCache {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn eval_record_and_descendants_raw(
+    doc: &Document,
+    view: &ViewState,
+    record_id: RecordId,
+    ctx: &FilterContext<'_>,
+    active_filter_types: &HashSet<TypeId>,
+    eval_cache: &EvalCache,
+    visible_roots: &[RecordId],
+    visible_children: &mut HashMap<(RecordId, FieldId), Vec<RecordId>>,
+    mut hidden_counts: Option<&mut HashMap<TypeId, usize>>,
+) -> bool {
+    let Some(rec) = doc.record(record_id) else {
+        return false;
+    };
+    if view.hidden_records.contains(&record_id) {
+        return false;
+    }
+    let Some(td) = doc.schema.type_def(rec.type_id) else {
+        return false;
+    };
+
+    if let Some(filters) = ctx.direct_filters.get(&rec.type_id) {
+        let scope = ViewVisibilityRef {
+            visible_roots,
+            visible_children,
+        };
+        for (fid, cf) in filters {
+            let val = eval_cache
+                .eval_cell(doc, &scope, CellAddress::new(record_id, *fid), false)
+                .to_core_value();
+            if !cf.matches_value(&val) {
+                return false;
+            }
+        }
+    }
+
+    for f in td.list_fields() {
+        let Some(child_tid) = f.list_item_type() else {
+            continue;
+        };
+        let child_ids = rec.children(f.id);
+        let child_needs_eval = active_filter_types.contains(&child_tid)
+            || view.sorts.contains_key(&child_tid)
+            || !view.hidden_records.is_empty();
+
+        if !child_needs_eval {
+            continue;
+        }
+
+        let mut visible_list = Vec::with_capacity(child_ids.len());
+        let mut hidden = 0usize;
+        for &cid in child_ids {
+            if eval_record_and_descendants_raw(
+                doc,
+                view,
+                cid,
+                ctx,
+                active_filter_types,
+                eval_cache,
+                visible_roots,
+                visible_children,
+                hidden_counts.as_deref_mut(),
+            ) {
+                visible_list.push(cid);
+            } else {
+                hidden += 1;
+            }
+        }
+
+        if hidden > 0 {
+            if let Some(hc) = hidden_counts.as_deref_mut() {
+                *hc.entry(child_tid).or_insert(0) += hidden;
+            }
+        }
+
+        let subtree_has_filter = ctx.subtree_has_filter.contains(&child_tid);
+        if subtree_has_filter && (visible_list.is_empty() || child_ids.is_empty()) {
+            let show_empty = ctx.subtree_allows_empty_parents.contains(&child_tid);
+            if !show_empty {
+                return false;
+            }
+        }
+
+        if let Some(sort) = view.sorts.get(&child_tid).copied() {
+            let scope = ViewVisibilityRef {
+                visible_roots,
+                visible_children,
+            };
+            sort_record_ids_with(&mut visible_list, sort.direction, |rid| {
+                eval_cache.eval_cell(doc, &scope, CellAddress::new(rid, sort.field_id), false)
+            });
+        }
+
+        visible_children.insert((record_id, f.id), visible_list);
+    }
+
+    if let Some(filters) = ctx.vis_filters.get(&rec.type_id) {
+        let scope = ViewVisibilityRef {
+            visible_roots,
+            visible_children,
+        };
+        for (fid, cf) in filters {
+            let val = eval_cache
+                .eval_cell(doc, &scope, CellAddress::new(record_id, *fid), false)
+                .to_core_value();
+            if !cf.matches_value(&val) {
+                return false;
+            }
+        }
+    }
+
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_field_values_along_path(
     doc: &Document,
-    cache: &ViewCache,
+    scope: &ViewVisibilityRef<'_>,
+    eval_cache: &EvalCache,
     record_id: RecordId,
     target_field_id: FieldId,
     path: &[FieldId],
@@ -830,10 +885,11 @@ fn collect_field_values_along_path(
     empty_count: &mut usize,
 ) {
     if let Some((&coll_fid, rest)) = path.split_first() {
-        for &cid in cache.children_for(doc, record_id, coll_fid) {
+        for &cid in scope.visible_children(doc, record_id, coll_fid) {
             collect_field_values_along_path(
                 doc,
-                cache,
+                scope,
+                eval_cache,
                 cid,
                 target_field_id,
                 rest,
@@ -842,7 +898,14 @@ fn collect_field_values_along_path(
             );
         }
     } else {
-        let val = cache.eval_cell_as_value(doc, CellAddress::new(record_id, target_field_id));
+        let val = eval_cache
+            .eval_cell(
+                doc,
+                scope,
+                CellAddress::new(record_id, target_field_id),
+                false,
+            )
+            .to_core_value();
         if val.is_null() {
             *empty_count += 1;
         } else {
@@ -1170,6 +1233,49 @@ mod tests {
         assert!(
             !cache.subtotals.contains_key(&(r0, ids.lote_val)),
             "chave de subtotal (r0, lote_val) de nível 3 também deve ser removida"
+        );
+    }
+
+    #[test]
+    fn distinct_and_sort_schwartzian_preserve_order_d06() {
+        let (mut doc, ids) = build_demo_document();
+        let mut view = ViewState::new();
+        let r0 = doc.root_records[0];
+        let r1 = doc.root_records[1];
+        let r2 = doc.root_records[2];
+        let r3 = doc.root_records[3];
+        doc.record_mut(r0)
+            .unwrap()
+            .set_scalar(ids.ped_cliente, Value::Text("zeta".into()));
+        doc.record_mut(r1)
+            .unwrap()
+            .set_scalar(ids.ped_cliente, Value::Text("Alfa".into()));
+        doc.record_mut(r2)
+            .unwrap()
+            .set_scalar(ids.ped_cliente, Value::Text("beta".into()));
+        doc.record_mut(r3)
+            .unwrap()
+            .set_scalar(ids.ped_cliente, Value::Null);
+
+        view.sorts.insert(
+            ids.root_type,
+            BlockSort {
+                field_id: ids.ped_cliente,
+                direction: SortDirection::Asc,
+            },
+        );
+        let cache = ViewCache::build(&doc, &view);
+        assert_eq!(cache.visible_roots, vec![r1, r2, r0, r3]);
+
+        let (distinct, empty) = cache.distinct_values_for_column(&doc, &view, ids.ped_cliente);
+        assert_eq!(empty, 1);
+        assert_eq!(
+            distinct,
+            vec![
+                ("Alfa".to_string(), 1),
+                ("beta".to_string(), 1),
+                ("zeta".to_string(), 1),
+            ]
         );
     }
 }

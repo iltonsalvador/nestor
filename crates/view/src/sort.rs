@@ -51,15 +51,19 @@ pub fn sort_record_ids_with<F>(ids: &mut [RecordId], direction: SortDirection, m
 where
     F: FnMut(RecordId) -> EvalValue,
 {
-    let mut keyed: Vec<(RecordId, EvalValue)> = ids
+    let mut keyed: Vec<(RecordId, EvalValue, Option<String>)> = ids
         .iter()
         .copied()
         .map(|rid| {
             let v = eval_fn(rid);
-            (rid, v)
+            let text_lower = match &v {
+                EvalValue::Text(s) => Some(s.to_lowercase()),
+                _ => None,
+            };
+            (rid, v, text_lower)
         })
         .collect();
-    keyed.sort_by(|(_, a), (_, b)| {
+    keyed.sort_by(|(_, a, a_low), (_, b, b_low)| {
         if a.is_null() && b.is_null() {
             Ordering::Equal
         } else if a.is_null() {
@@ -73,14 +77,17 @@ where
         } else if a.is_error() && b.is_error() {
             a.cmp_for_sort(b)
         } else {
-            let ord = a.cmp_for_sort(b);
+            let ord = match (a_low, b_low) {
+                (Some(al), Some(bl)) => al.cmp(bl),
+                _ => a.cmp_for_sort(b),
+            };
             match direction {
                 SortDirection::Asc => ord,
                 SortDirection::Desc => ord.reverse(),
             }
         }
     });
-    for (slot, (rid, _)) in ids.iter_mut().zip(keyed) {
+    for (slot, (rid, _, _)) in ids.iter_mut().zip(keyed) {
         *slot = rid;
     }
 }

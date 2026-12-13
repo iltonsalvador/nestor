@@ -280,21 +280,29 @@ impl Document {
             self.root_records.retain(|id| *id != record_id);
             pos
         };
-        self.purge_subtree_nodes(&snap);
+        let mut removed_ids = std::collections::HashSet::new();
+        Self::collect_subtree_ids(&snap, &mut removed_ids);
+        if !self.cell_formats.is_empty() {
+            self.cell_formats
+                .retain(|addr, _| !removed_ids.contains(&addr.record_id));
+        }
+        if !self.cell_overrides.is_empty() {
+            self.cell_overrides
+                .retain(|addr, _| !removed_ids.contains(&addr.record_id));
+        }
+        for rid in removed_ids {
+            self.remove_raw_record(rid);
+        }
         Some((parent, index, snap))
     }
 
-    fn purge_subtree_nodes(&mut self, snap: &RecordSubtree) {
+    fn collect_subtree_ids(snap: &RecordSubtree, out: &mut std::collections::HashSet<RecordId>) {
+        out.insert(snap.id);
         for subs in snap.children.values() {
             for child in subs {
-                self.purge_subtree_nodes(child);
+                Self::collect_subtree_ids(child, out);
             }
         }
-        self.cell_formats
-            .retain(|addr, _| addr.record_id != snap.id);
-        self.cell_overrides
-            .retain(|addr, _| addr.record_id != snap.id);
-        self.remove_raw_record(snap.id);
     }
 
     /// Indica se o campo possui algum valor preenchido ou exceção registrada.
@@ -496,5 +504,30 @@ mod tests {
         assert!(!doc.insert_raw_record(dup));
         assert_eq!(doc.total_records(), count_before);
         assert!(doc.record(existing_id).is_some());
+    }
+
+    #[test]
+    fn remove_subtree_clears_formats_and_overrides_for_entire_subtree_d06() {
+        let (mut doc, ids) = build_demo_document();
+        let r0 = doc.root_records[0];
+        let r1 = doc.root_records[1];
+        let child0 = doc.record(r0).unwrap().children(ids.ped_itens)[0];
+        let fmt_r0 = CellAddress::new(r0, ids.ped_cliente);
+        let fmt_c0 = CellAddress::new(child0, ids.item_prod);
+        let ovr_c0 = CellAddress::new(child0, ids.item_qtde);
+        let keep_r1 = CellAddress::new(r1, ids.ped_cliente);
+
+        doc.cell_formats.insert(fmt_r0, Format::default());
+        doc.cell_formats.insert(fmt_c0, Format::default());
+        doc.cell_formats.insert(keep_r1, Format::default());
+        doc.cell_overrides
+            .insert(ovr_c0, CellOverride::Literal(Value::Null));
+
+        assert!(doc.remove_subtree(r0).is_some());
+        assert!(!doc.cell_formats.contains_key(&fmt_r0));
+        assert!(!doc.cell_formats.contains_key(&fmt_c0));
+        assert!(!doc.cell_overrides.contains_key(&ovr_c0));
+        assert!(doc.cell_formats.contains_key(&keep_r1));
+        assert!(doc.record(child0).is_none());
     }
 }

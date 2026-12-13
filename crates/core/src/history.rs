@@ -263,8 +263,7 @@ impl UndoHistory {
             return Ok(None);
         }
         let idx = self.cursor - 1;
-        let inv_action = self.entries[idx].inverse.clone();
-        let invalidation = apply_inverse(doc, &inv_action)?;
+        let invalidation = apply_inverse(doc, &self.entries[idx].inverse)?;
         self.cursor -= 1;
         Ok(Some(invalidation))
     }
@@ -277,8 +276,7 @@ impl UndoHistory {
         if self.cursor >= self.entries.len() {
             return Ok(None);
         }
-        let forward = self.entries[self.cursor].forward.clone();
-        let (new_inv, invalidation) = apply_forward(doc, &forward)?;
+        let (new_inv, invalidation) = apply_forward(doc, &self.entries[self.cursor].forward)?;
         self.entries[self.cursor].inverse = new_inv;
         self.cursor += 1;
         Ok(Some(invalidation))

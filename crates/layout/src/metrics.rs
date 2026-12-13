@@ -135,7 +135,7 @@ impl LayoutMetrics {
             }
             let is_root = i + 1 == chain.len();
             let old_h = self.record_height(doc, rid);
-            let new_h = self.compute_record_height(doc, view, cache, rid, is_root);
+            let new_h = self.compute_record_height_shallow(doc, view, cache, rid, is_root);
             prev_changed = old_h != new_h;
             if is_root {
                 if let Some(&idx) = self.root_index.get(&rid) {
@@ -149,6 +149,40 @@ impl LayoutMetrics {
         }
     }
 
+    /// Recompõe completamente a subárvore de um registro raiz afetado por mudança de filtro.
+    pub fn rebuild_root_subtree(
+        &mut self,
+        doc: &Document,
+        view: &ViewState,
+        cache: &ViewCache,
+        root_id: RecordId,
+    ) {
+        let new_subtotals = cache.has_root_subtotals(doc, view);
+        if new_subtotals != self.has_root_subtotals {
+            self.rebuild(doc, view, cache);
+            return;
+        }
+        let new_h = self.compute_record_height(doc, view, cache, root_id, true);
+        if let Some(&idx) = self.root_index.get(&root_id) {
+            let prev_root = self.root_heights[idx];
+            if prev_root != new_h {
+                self.root_heights[idx] = new_h;
+                self.root_fenwick.add(idx, new_h - prev_root);
+            }
+        }
+    }
+
+    fn compute_record_height_shallow(
+        &mut self,
+        doc: &Document,
+        view: &ViewState,
+        cache: &ViewCache,
+        record_id: RecordId,
+        is_root: bool,
+    ) -> i64 {
+        self.compute_record_height_inner(doc, view, cache, record_id, is_root, false)
+    }
+
     fn compute_record_height(
         &mut self,
         doc: &Document,
@@ -156,6 +190,18 @@ impl LayoutMetrics {
         cache: &ViewCache,
         record_id: RecordId,
         is_root: bool,
+    ) -> i64 {
+        self.compute_record_height_inner(doc, view, cache, record_id, is_root, true)
+    }
+
+    fn compute_record_height_inner(
+        &mut self,
+        doc: &Document,
+        view: &ViewState,
+        cache: &ViewCache,
+        record_id: RecordId,
+        is_root: bool,
+        recurse_children: bool,
     ) -> i64 {
         let Some(rec) = doc.record(record_id) else {
             return ROW_HEIGHT;
@@ -196,7 +242,7 @@ impl LayoutMetrics {
                 let mut prefixes = Vec::with_capacity(children.len() + 1);
                 prefixes.push(0);
                 for &cid in children {
-                    let ch = self.compute_record_height(doc, view, cache, cid, false);
+                    let ch = self.resolve_child_height(doc, view, cache, cid, recurse_children);
                     sum += ch;
                     prefixes.push(sum);
                 }
@@ -205,7 +251,7 @@ impl LayoutMetrics {
             } else {
                 self.large_collection_prefixes.remove(&(record_id, f.id));
                 for &cid in children {
-                    sum += self.compute_record_height(doc, view, cache, cid, false);
+                    sum += self.resolve_child_height(doc, view, cache, cid, recurse_children);
                 }
             }
             max_child_block_h = max_child_block_h.max(sum);
@@ -218,5 +264,25 @@ impl LayoutMetrics {
         };
         self.record_heights.insert(record_id, total);
         total
+    }
+
+    fn resolve_child_height(
+        &mut self,
+        doc: &Document,
+        view: &ViewState,
+        cache: &ViewCache,
+        cid: RecordId,
+        recurse_children: bool,
+    ) -> i64 {
+        let needs_init = !self.record_heights.contains_key(&cid)
+            && (view.row_heights.contains_key(&cid)
+                || doc
+                    .record(cid)
+                    .is_some_and(|r| self.types_with_lists.contains(&r.type_id)));
+        if recurse_children || needs_init {
+            self.compute_record_height_inner(doc, view, cache, cid, false, true)
+        } else {
+            self.record_height(doc, cid)
+        }
     }
 }
