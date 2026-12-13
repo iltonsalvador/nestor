@@ -397,6 +397,13 @@ pub fn build_synthetic_benchmark(root_count: usize, seed: u64) -> (Document, Ord
         state >> 32
     };
 
+    let mut next_child_id: u128 = 1_000_000_000;
+    let mut alloc_id = || {
+        let id = RecordId::from_u128(next_child_id);
+        next_child_id += 1;
+        id
+    };
+
     for i in 0..root_count {
         let r = next_rand();
         let mut root_sub =
@@ -421,7 +428,7 @@ pub fn build_synthetic_benchmark(root_count: usize, seed: u64) -> (Document, Ord
         let mut items = Vec::with_capacity(item_count as usize);
         for j in 0..item_count {
             let r2 = next_rand();
-            let mut item_sub = RecordSubtree::new_empty(RecordId::new(), ids.item_type);
+            let mut item_sub = RecordSubtree::new_empty(alloc_id(), ids.item_type);
             item_sub.scalar_values.insert(
                 ids.item_prod,
                 Value::Text(products[(r2 as usize) % products.len()].to_string()),
@@ -437,7 +444,7 @@ pub fn build_synthetic_benchmark(root_count: usize, seed: u64) -> (Document, Ord
             let lote_count = ((r2 >> 8) % 2) + 1;
             let mut lotes = Vec::with_capacity(lote_count as usize);
             for k in 0..lote_count {
-                let mut lote_sub = RecordSubtree::new_empty(RecordId::new(), ids.lote_type);
+                let mut lote_sub = RecordSubtree::new_empty(alloc_id(), ids.lote_type);
                 lote_sub.scalar_values.insert(
                     ids.lote_cod,
                     Value::Text(format!("L-{}-{}-{}", i + 1, j + 1, k + 1)),
@@ -461,7 +468,7 @@ pub fn build_synthetic_benchmark(root_count: usize, seed: u64) -> (Document, Ord
         let mut pags = Vec::with_capacity(pag_count as usize);
         for _ in 0..pag_count {
             let r3 = next_rand();
-            let mut pag_sub = RecordSubtree::new_empty(RecordId::new(), ids.pag_type);
+            let mut pag_sub = RecordSubtree::new_empty(alloc_id(), ids.pag_type);
             pag_sub.scalar_values.insert(
                 ids.pag_forma,
                 Value::Text(formas[(r3 as usize) % formas.len()].to_string()),
@@ -492,8 +499,10 @@ pub fn build_giant_band_benchmark(
 ) -> (Document, OrderSchemaIds) {
     let (schema, ids) = build_order_schema();
     let mut doc = Document::from_parts("benchmark-faixa-gigante", schema);
+    let mut next_id: u128 = 2_000_000_000;
     for r in 0..root_count {
-        let mut root_sub = RecordSubtree::new_empty(RecordId::new(), ids.root_type);
+        let mut root_sub = RecordSubtree::new_empty(RecordId::from_u128(next_id), ids.root_type);
+        next_id += 1;
         root_sub.scalar_values.insert(
             ids.ped_num,
             Value::Number(Decimal::from_i64((r + 1) as i64)),
@@ -509,7 +518,8 @@ pub fn build_giant_band_benchmark(
 
         let mut items = Vec::with_capacity(children_per_root);
         for c in 0..children_per_root {
-            let mut item = RecordSubtree::new_empty(RecordId::new(), ids.item_type);
+            let mut item = RecordSubtree::new_empty(RecordId::from_u128(next_id), ids.item_type);
+            next_id += 1;
             item.scalar_values
                 .insert(ids.item_prod, Value::Text(format!("Item #{c}")));
             item.scalar_values.insert(
