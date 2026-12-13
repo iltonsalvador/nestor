@@ -153,68 +153,187 @@ impl Decimal {
         if self.mantissa == 0 {
             return Ok(Self::ZERO);
         }
-        let target_scale = max_scale.min(MAX_SCALE);
         let negative = (self.mantissa < 0) ^ (rhs.mantissa < 0);
         let num = self.mantissa.unsigned_abs();
         let den = rhs.mantissa.unsigned_abs();
+        if num == 0 {
+            return Ok(Self::ZERO);
+        }
 
-        // Queremos (num * 10^(target_scale + rhs.scale - self.scale)) / den
-        let shift = (target_scale as i32) + (rhs.scale as i32) - (self.scale as i32);
-        let (quot, rem, used_scale) = if shift >= 0 {
-            let mut s = shift as u32;
-            let scaled_num = loop {
-                if let Some(pow) = 10_u128.checked_pow(s) {
-                    if let Some(v) = num.checked_mul(pow) {
-                        break v;
-                    }
-                }
-                if s == 0 {
-                    return Err(DecimalError::Overflow);
-                }
-                s -= 1;
-            };
-            let actual_scale = (s as i32 + self.scale as i32 - rhs.scale as i32).max(0) as u8;
-            (scaled_num / den, scaled_num % den, actual_scale)
+        let target = i32::from(max_scale.min(MAX_SCALE));
+        let cur_scale_start = i32::from(self.scale) - i32::from(rhs.scale);
+
+        let (mut q, r, eff_den, used_scale) = if cur_scale_start > target {
+            let drop = (cur_scale_start - target) as u32;
+            if let Some(div_den) = 10_u128.checked_pow(drop).and_then(|p| den.checked_mul(p)) {
+                (num / div_den, num % div_den, div_den, target as u8)
+            } else {
+                // `num <= i128::MAX < u128::MAX / 2 < den * 10^drop` => quociente e arredondamento são 0.
+                return Ok(Self::ZERO);
+            }
         } else {
-            let div_pow = 10_u128
-                .checked_pow((-shift) as u32)
-                .ok_or(DecimalError::Overflow)?;
-            let scaled_den = den.checked_mul(div_pow).ok_or(DecimalError::Overflow)?;
-            (num / scaled_den, num % scaled_den, target_scale)
+            let mut q = num / den;
+            let mut r = num % den;
+            let mut cur_scale = cur_scale_start;
+
+            // Obrigatório atingir pelo menos escala 0 (sem perda da parte inteira).
+            while cur_scale < 0 {
+                let (digit, next_r) = mul10_div_rem(r, den);
+                q = q
+                    .checked_mul(10)
+                    .and_then(|v| v.checked_add(digit))
+                    .ok_or(DecimalError::Overflow)?;
+                r = next_r;
+                cur_scale += 1;
+            }
+
+            // Sobe casas decimais até `target` enquanto couber em `i128`.
+            while cur_scale < target {
+                let (digit, next_r) = mul10_div_rem(r, den);
+                let Some(next_q) = q.checked_mul(10).and_then(|v| v.checked_add(digit)) else {
+                    break;
+                };
+                if !fits_signed_i128(next_q, negative) {
+                    break;
+                }
+                q = next_q;
+                r = next_r;
+                cur_scale += 1;
+            }
+
+            (q, r, den, cur_scale as u8)
         };
 
-        let effective_den = if shift >= 0 {
-            den
-        } else {
-            den * 10_u128.pow((-shift) as u32)
-        };
-        let rounded = if rem.saturating_mul(2) >= effective_den {
-            quot + 1
-        } else {
-            quot
-        };
-        let signed = i128::try_from(rounded).map_err(|_| DecimalError::Overflow)?;
-        let final_m = if negative { -signed } else { signed };
+        let (r2, carry) = r.overflowing_add(r);
+        if carry || r2 >= eff_den {
+            q = q.checked_add(1).ok_or(DecimalError::Overflow)?;
+        }
+        let final_m = signed_from_abs(q, negative).ok_or(DecimalError::Overflow)?;
         Ok(Self::normalize(final_m, used_scale))
     }
 
     /// Arredonda para `decimals` casas usando critério *half-up*.
     #[must_use]
     pub fn round_dp(self, decimals: u8) -> Self {
-        if self.scale <= decimals {
-            return self;
+        self.round_dp_signed(i32::from(decimals)).unwrap_or(self)
+    }
+
+    /// Arredonda para `digits` casas (aceita negativo) usando critério *half-up* away-from-zero em `i128`.
+    pub fn round_dp_signed(self, digits: i32) -> Result<Self, DecimalError> {
+        self.round_with_mode(digits, RoundMode::HalfUp)
+    }
+
+    /// Arredonda afastando-se de zero (`ARREDONDAR.PARA.CIMA` / `ROUNDUP`) exatamente em `i128`.
+    pub fn round_up_dp(self, digits: i32) -> Result<Self, DecimalError> {
+        self.round_with_mode(digits, RoundMode::Up)
+    }
+
+    /// Arredonda em direção a zero (`ARREDONDAR.PARA.BAIXO` / `ROUNDDOWN`) exatamente em `i128`.
+    pub fn round_down_dp(self, digits: i32) -> Result<Self, DecimalError> {
+        self.round_with_mode(digits, RoundMode::Truncate)
+    }
+
+    fn round_with_mode(self, digits: i32, mode: RoundMode) -> Result<Self, DecimalError> {
+        let drop = i64::from(self.scale) - i64::from(digits);
+        if drop <= 0 {
+            return Ok(self);
         }
-        let drop = (self.scale - decimals) as u32;
-        let factor = match 10_i128.checked_pow(drop) {
-            Some(f) => f,
-            None => return Self::ZERO,
+        let negative = self.mantissa < 0;
+        let abs_m = self.mantissa.unsigned_abs();
+        let mut q = if let Some(factor) = u32::try_from(drop)
+            .ok()
+            .and_then(|d| 10_u128.checked_pow(d))
+        {
+            let q0 = abs_m / factor;
+            let rem = abs_m % factor;
+            let bump = match mode {
+                RoundMode::Truncate => false,
+                RoundMode::Up => rem != 0,
+                RoundMode::HalfUp => rem >= factor / 2,
+            };
+            if bump {
+                q0.checked_add(1).ok_or(DecimalError::Overflow)?
+            } else {
+                q0
+            }
+        } else {
+            // `factor >= 10^39 > i128::MAX`, então `abs_m < factor / 2`.
+            match mode {
+                RoundMode::Up if abs_m != 0 => 1,
+                _ => 0,
+            }
         };
-        let mut q = self.mantissa / factor;
-        let rem = (self.mantissa % factor).abs();
-        if rem * 2 >= factor {
-            q += self.mantissa.signum();
+
+        let out_scale = if digits >= 0 {
+            (digits as u8).min(MAX_SCALE)
+        } else {
+            if q != 0 {
+                let scale_exp =
+                    u32::try_from(-i64::from(digits)).map_err(|_| DecimalError::Overflow)?;
+                let mult = 10_u128
+                    .checked_pow(scale_exp)
+                    .ok_or(DecimalError::Overflow)?;
+                q = q.checked_mul(mult).ok_or(DecimalError::Overflow)?;
+            }
+            0
+        };
+        let signed = signed_from_abs(q, negative).ok_or(DecimalError::Overflow)?;
+        Ok(Self::normalize(signed, out_scale))
+    }
+
+    /// Resto no padrão Excel (`MOD(a, b) = a - b * FLOOR(a / b)`), com sinal do divisor.
+    pub fn rem_euclid_excel(self, rhs: Self) -> Result<Self, DecimalError> {
+        if rhs.is_zero() {
+            return Err(DecimalError::DivisionByZero);
         }
-        Self::normalize(q, decimals)
+        if self.is_zero() {
+            return Ok(Self::ZERO);
+        }
+        let common_scale = self.scale.max(rhs.scale);
+        let scale_a = 10_i128.checked_pow(u32::from(common_scale - self.scale));
+        let scale_b = 10_i128.checked_pow(u32::from(common_scale - rhs.scale));
+        if let (Some(a), Some(b)) = (
+            scale_a.and_then(|s| self.mantissa.checked_mul(s)),
+            scale_b.and_then(|s| rhs.mantissa.checked_mul(s)),
+        ) {
+            let b_abs = b.abs();
+            let mut r = a.rem_euclid(b_abs);
+            if r != 0 && b < 0 {
+                r -= b_abs;
+            }
+            return Ok(Self::normalize(r, common_scale));
+        }
+
+        // Fallback exato sem f64 para escalas extremas.
+        if self.scale < rhs.scale {
+            // `|self|` grande multiplicado por 10^(sb - sa) módulo `|b|`, na escala `rhs.scale`.
+            let b_abs = rhs.mantissa.unsigned_abs();
+            let diff = rhs.scale - self.scale;
+            let mut rem = self.mantissa.unsigned_abs() % b_abs;
+            for _ in 0..diff {
+                rem = mul10_div_rem(rem, b_abs).1;
+            }
+            let r_pos = if rem == 0 {
+                0
+            } else if self.mantissa < 0 {
+                b_abs - rem
+            } else {
+                rem
+            };
+            let mut signed = i128::try_from(r_pos).map_err(|_| DecimalError::Overflow)?;
+            if signed != 0 && rhs.mantissa < 0 {
+                let b_signed = rhs.mantissa.abs();
+                signed -= b_signed;
+            }
+            Ok(Self::normalize(signed, rhs.scale))
+        } else {
+            // `|rhs| * 10^(sa - sb) > i128::MAX >= |self|`, logo `|self| < |rhs|`.
+            if (self.mantissa < 0) == (rhs.mantissa < 0) {
+                Ok(self)
+            } else {
+                self.checked_add(rhs)
+            }
+        }
     }
 
     /// Interpreta string canônica com `.` decimal (ex.: `"-1234.56"`).
@@ -396,8 +515,61 @@ impl Ord for Decimal {
         }
         let (a_int, a_frac) = split_int_frac(self.mantissa, self.scale);
         let (b_int, b_frac) = split_int_frac(other.mantissa, other.scale);
-        a_int.cmp(&b_int).then_with(|| a_frac.cmp(&b_frac))
+        let frac_ord = if self.mantissa < 0 {
+            cmp_trimmed_frac(&b_frac, &a_frac)
+        } else {
+            cmp_trimmed_frac(&a_frac, &b_frac)
+        };
+        a_int.cmp(&b_int).then(frac_ord)
     }
+}
+
+#[derive(Copy, Clone)]
+enum RoundMode {
+    Truncate,
+    Up,
+    HalfUp,
+}
+
+fn mul10_div_rem(rem: u128, den: u128) -> (u128, u128) {
+    if let Some(scaled) = rem.checked_mul(10) {
+        return (scaled / den, scaled % den);
+    }
+    let mut acc = 0_u128;
+    let mut digit = 0_u128;
+    for _ in 0..10 {
+        let (sum, carry) = acc.overflowing_add(rem);
+        if carry || sum >= den {
+            acc = sum.wrapping_sub(den);
+            digit += 1;
+        } else {
+            acc = sum;
+        }
+    }
+    (digit, acc)
+}
+
+const fn fits_signed_i128(abs_val: u128, negative: bool) -> bool {
+    if negative {
+        abs_val <= (i128::MAX as u128) + 1
+    } else {
+        abs_val <= i128::MAX as u128
+    }
+}
+
+fn signed_from_abs(abs_val: u128, negative: bool) -> Option<i128> {
+    if !negative {
+        return i128::try_from(abs_val).ok();
+    }
+    if abs_val == (i128::MAX as u128) + 1 {
+        Some(i128::MIN)
+    } else {
+        i128::try_from(abs_val).ok().map(|v| -v)
+    }
+}
+
+fn cmp_trimmed_frac(a: &str, b: &str) -> Ordering {
+    a.trim_end_matches('0').cmp(b.trim_end_matches('0'))
 }
 
 fn split_int_frac(mantissa: i128, scale: u8) -> (i128, String) {

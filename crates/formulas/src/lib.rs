@@ -1014,4 +1014,56 @@ mod tests {
             "=IF(NOT(ISBLANK([Qty])), ROUND([Qty] * 1.5, 2), 0)"
         );
     }
+
+    #[test]
+    fn exact_decimal_rounding_mod_and_extreme_date_errors_i03() {
+        let mut doc = Document::new_empty("DecimalTest");
+        let root_tid = doc.schema.root_type;
+        let out_f = FieldDef::scalar("Out", ScalarKind::Number);
+        let out_fid = out_f.id;
+        doc.schema
+            .type_def_mut(root_tid)
+            .unwrap()
+            .fields
+            .push(out_f);
+        let rid = RecordId::new();
+        doc.insert_subtree_at(None, 0, RecordSubtree::new_empty(rid, root_tid));
+
+        let eval_one = |doc: &mut Document, formula: &str| {
+            let dag = DependencyGraph::from_schema(&doc.schema);
+            let compiled = compile_user_formula(
+                formula,
+                root_tid,
+                Some(out_fid),
+                &doc.schema,
+                &dag,
+                FormulaLocale::PtBr,
+            )
+            .unwrap();
+            doc.cell_overrides.insert(
+                CellAddress::new(rid, out_fid),
+                nestor_core::CellOverride::Formula(compiled.canonical),
+            );
+            let cache = EvalCache::new(doc);
+            let scope = AllRecordsScope;
+            cache.eval_cell(doc, &scope, CellAddress::new(rid, out_fid), false)
+        };
+
+        assert_eq!(
+            eval_one(&mut doc, "=ARREDONDAR.PARA.CIMA(0,14; 2)"),
+            EvalValue::Number(Decimal::parse_canonical("0.14").unwrap())
+        );
+        assert_eq!(
+            eval_one(&mut doc, "=ARREDONDAR.PARA.BAIXO(1,15; 2)"),
+            EvalValue::Number(Decimal::parse_canonical("1.15").unwrap())
+        );
+        assert_eq!(
+            eval_one(&mut doc, "=MOD(0,3; 0,1)"),
+            EvalValue::Number(Decimal::ZERO)
+        );
+        assert_eq!(
+            eval_one(&mut doc, "=DATA(1969;1;1) + 9223372036854775807"),
+            EvalValue::Error(FormulaError::Num)
+        );
+    }
 }

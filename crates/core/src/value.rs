@@ -292,8 +292,15 @@ pub fn parse_duration_seconds(raw: &str) -> Option<i64> {
     if h < 0 || !(0..60).contains(&m) || !(0..60).contains(&sec) {
         return None;
     }
-    let total = h * 3600 + m * 60 + sec;
-    Some(if neg { -total } else { total })
+    let total = h
+        .checked_mul(3600)?
+        .checked_add(m.checked_mul(60)?)?
+        .checked_add(sec)?;
+    if neg {
+        total.checked_neg()
+    } else {
+        Some(total)
+    }
 }
 
 /// Interpreta data e hora combinados (`dd/mm/aaaa hh:mm(:ss)` ou `YYYY-MM-DD(T| )hh:mm(:ss)`).

@@ -141,7 +141,8 @@ impl NaiveDate {
 
     /// Reconstrói uma data válida a partir de dias desde 1970-01-01.
     pub fn from_epoch_days(days: i64) -> Result<Self, DateError> {
-        let (year, month, day) = civil_from_days(days);
+        let (year, month, day) = try_civil_from_days(days)
+            .ok_or_else(|| DateError::InvalidDate(format!("days:{days}")))?;
         Self::from_ymd(year, month, day)
     }
 
@@ -221,6 +222,16 @@ pub const fn days_in_month(year: i32, month: u8) -> u8 {
         }
         _ => 0,
     }
+}
+
+/// Versão segura contra overflow de `civil_from_days`, retornando `None` fora da faixa de `i32` ano.
+fn try_civil_from_days(z: i64) -> Option<(i32, u8, u8)> {
+    const MIN_DAYS: i64 = days_from_civil(i32::MIN + 1, 1, 1);
+    const MAX_DAYS: i64 = days_from_civil(i32::MAX - 1, 12, 31);
+    if !(MIN_DAYS..=MAX_DAYS).contains(&z) {
+        return None;
+    }
+    Some(civil_from_days(z))
 }
 
 /// Algoritmo de Howard Hinnant para converter dias desde 1970-01-01 em `(ano, mês, dia)`.

@@ -114,7 +114,7 @@ pub struct EvalCache {
 
 impl Clone for EvalCache {
     fn clone(&self) -> Self {
-        let st = self.inner.read().unwrap().clone();
+        let st = self.inner.read().unwrap_or_else(|e| e.into_inner()).clone();
         Self {
             inner: RwLock::new(st),
         }
@@ -130,7 +130,7 @@ impl EvalCache {
     }
 
     pub fn rebuild_schema(&self, doc: &Document) {
-        let mut st = self.inner.write().unwrap();
+        let mut st = self.inner.write().unwrap_or_else(|e| e.into_inner());
         st.dag = DependencyGraph::from_schema(&doc.schema);
         st.column_exprs.clear();
         for (tid, td) in &doc.schema.types {
@@ -152,7 +152,7 @@ impl EvalCache {
     }
 
     pub fn refresh_volatiles(&self) {
-        let mut st = self.inner.write().unwrap();
+        let mut st = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let (d, s) = NaiveDate::now_utc();
         st.volatile_date = d;
         st.volatile_time_secs = s;
@@ -171,25 +171,29 @@ impl EvalCache {
 
     #[must_use]
     pub fn dag(&self) -> DependencyGraph {
-        self.inner.read().unwrap().dag.clone()
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .dag
+            .clone()
     }
 
     /// Invalida caches seletivamente conforme a operação aplicada e retorna campos calculados afetados.
     pub fn invalidate_on_change(&self, doc: &Document, inv: &ChangeInvalidation) -> Vec<FieldId> {
         if inv.full_rebuild || inv.schema_changed {
             self.rebuild_schema(doc);
-            let st = self.inner.read().unwrap();
+            let st = self.inner.read().unwrap_or_else(|e| e.into_inner());
             return st.column_exprs.keys().copied().collect();
         }
 
-        let mut st = self.inner.write().unwrap();
+        let mut st = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if !st.schema_built {
             drop(st);
             self.rebuild_schema(doc);
             return self
                 .inner
                 .read()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .column_exprs
                 .keys()
                 .copied()
@@ -322,7 +326,7 @@ impl EvalCache {
     }
 
     pub fn invalidate_visible_dependents(&self) {
-        let mut st = self.inner.write().unwrap();
+        let mut st = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let vis_cols = st.dag.visible_scope_columns();
         if vis_cols.is_empty() {
             return;
@@ -345,7 +349,7 @@ impl EvalCache {
     ) -> EvalValue {
         // Fast path com read lock para células simples ou já cacheadas.
         {
-            let st = self.inner.read().unwrap();
+            let st = self.inner.read().unwrap_or_else(|e| e.into_inner());
             if st.schema_built {
                 if let Some(cached) = st.values.get(&addr) {
                     return cached.clone();
@@ -358,11 +362,11 @@ impl EvalCache {
             }
         }
 
-        let mut st = self.inner.write().unwrap();
+        let mut st = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if !st.schema_built {
             drop(st);
             self.rebuild_schema(doc);
-            st = self.inner.write().unwrap();
+            st = self.inner.write().unwrap_or_else(|e| e.into_inner());
         }
         let mut stack = Vec::with_capacity(8);
         eval_cell_inner(&mut st, doc, scope, addr, is_en, &mut stack)
@@ -762,7 +766,9 @@ fn eval_binary(op: BinaryOp, left: EvalValue, right: EvalValue, is_en: bool) -> 
                 .unwrap_or(EvalValue::Error(FormulaError::Num)),
             (EvalValue::Date(d), EvalValue::Number(n))
             | (EvalValue::Number(n), EvalValue::Date(d)) => {
-                let delta = n.to_f64().round() as i64;
+                let Some(delta) = decimal_to_i64_days(n) else {
+                    return EvalValue::Error(FormulaError::Num);
+                };
                 d.to_epoch_days()
                     .checked_add(delta)
                     .and_then(|days| NaiveDate::from_epoch_days(days).ok())
@@ -790,7 +796,9 @@ fn eval_binary(op: BinaryOp, left: EvalValue, right: EvalValue, is_en: bool) -> 
                 EvalValue::Number(Decimal::from_i64(a.to_epoch_days() - b.to_epoch_days()))
             }
             (EvalValue::Date(d), EvalValue::Number(n)) => {
-                let delta = n.to_f64().round() as i64;
+                let Some(delta) = decimal_to_i64_days(n) else {
+                    return EvalValue::Error(FormulaError::Num);
+                };
                 d.to_epoch_days()
                     .checked_sub(delta)
                     .and_then(|days| NaiveDate::from_epoch_days(days).ok())
@@ -807,8 +815,12 @@ fn eval_binary(op: BinaryOp, left: EvalValue, right: EvalValue, is_en: bool) -> 
                     seconds: sb,
                 },
             ) => {
-                let diff = (da.to_epoch_days() - db.to_epoch_days()) * 86_400
-                    + (i64::from(sa) - i64::from(sb));
+                let Some(diff) = (da.to_epoch_days() - db.to_epoch_days())
+                    .checked_mul(86_400)
+                    .and_then(|d| d.checked_add(i64::from(sa) - i64::from(sb)))
+                else {
+                    return EvalValue::Error(FormulaError::Num);
+                };
                 EvalValue::Duration(diff)
             }
             (EvalValue::Duration(a), EvalValue::Duration(b)) => a
@@ -1892,7 +1904,10 @@ fn eval_date_fn(
             let secs = match v {
                 EvalValue::Error(e) => return EvalValue::Error(e),
                 EvalValue::Time(s) | EvalValue::DateTime { seconds: s, .. } => i64::from(s),
-                EvalValue::Duration(d) => d.abs(),
+                EvalValue::Duration(d) => match d.checked_abs() {
+                    Some(a) => a,
+                    None => return EvalValue::Error(FormulaError::Num),
+                },
                 EvalValue::Null => return EvalValue::Null,
                 _ => return EvalValue::Error(FormulaError::Type),
             };
@@ -1953,7 +1968,10 @@ fn eval_math_fn(
         return EvalValue::Error(v0.as_error().unwrap_or(FormulaError::Type));
     };
     match func {
-        FuncId::Abs => Decimal::from_parts(d0.mantissa().abs(), d0.scale())
+        FuncId::Abs => d0
+            .mantissa()
+            .checked_abs()
+            .and_then(|m| Decimal::from_parts(m, d0.scale()).ok())
             .map(EvalValue::Number)
             .unwrap_or(EvalValue::Error(FormulaError::Num)),
         FuncId::Sqrt => {
@@ -1981,41 +1999,27 @@ fn eval_math_fn(
             let Ok(d1) = to_number_strict(&v1) else {
                 return EvalValue::Error(v1.as_error().unwrap_or(FormulaError::Type));
             };
-            if d1.is_zero() {
-                return EvalValue::Error(FormulaError::DivZero);
+            match d0.rem_euclid_excel(d1) {
+                Ok(r) => EvalValue::Number(r),
+                Err(nestor_core::DecimalError::DivisionByZero) => {
+                    EvalValue::Error(FormulaError::DivZero)
+                }
+                Err(_) => EvalValue::Error(FormulaError::Num),
             }
-            let a = d0.to_f64();
-            let b = d1.to_f64();
-            let r = a - b * (a / b).floor();
-            Decimal::from_f64_checked(r)
-                .map(EvalValue::Number)
-                .unwrap_or(EvalValue::Error(FormulaError::Num))
         }
         FuncId::Round | FuncId::RoundUp | FuncId::RoundDown => {
             let v1 = eval_expr(st, doc, scope, record_id, &args[1], is_en, stack);
             let Ok(d1) = to_number_strict(&v1) else {
                 return EvalValue::Error(v1.as_error().unwrap_or(FormulaError::Type));
             };
-            let digits = d1.to_f64().trunc() as i32;
-            if digits >= 0 && func == FuncId::Round {
-                return EvalValue::Number(d0.round_dp(digits.min(18) as u8));
-            }
-            let factor = 10_f64.powi(digits);
-            let x = d0.to_f64() * factor;
-            let rounded = match func {
-                FuncId::Round => x.round(),
-                FuncId::RoundUp => {
-                    if x >= 0.0 {
-                        x.ceil()
-                    } else {
-                        x.floor()
-                    }
-                }
-                FuncId::RoundDown => x.trunc(),
-                _ => x,
+            let digits = decimal_to_i32_digits(d1);
+            let res = match func {
+                FuncId::Round => d0.round_dp_signed(digits),
+                FuncId::RoundUp => d0.round_up_dp(digits),
+                FuncId::RoundDown => d0.round_down_dp(digits),
+                _ => Ok(d0),
             };
-            Decimal::from_f64_checked(rounded / factor)
-                .map(EvalValue::Number)
+            res.map(EvalValue::Number)
                 .unwrap_or(EvalValue::Error(FormulaError::Num))
         }
         _ => EvalValue::Error(FormulaError::Value),
@@ -2333,4 +2337,16 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
         pi += 1;
     }
     pi == p.len()
+}
+
+fn decimal_to_i64_days(n: Decimal) -> Option<i64> {
+    let rounded = n.round_dp_signed(0).ok()?;
+    i64::try_from(rounded.mantissa()).ok()
+}
+
+fn decimal_to_i32_digits(n: Decimal) -> i32 {
+    let trunc = n.round_down_dp(0).unwrap_or(n);
+    trunc
+        .mantissa()
+        .clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32
 }

@@ -77,6 +77,32 @@ mod tests {
     }
 
     #[test]
+    fn decimal_div_cmp_rounding_mod_and_date_limits_i03() {
+        // (3*10^37) / 0.999999999 = 30000000030000000030000000030000000030 (sem perder 10^9)
+        let big = Decimal::parse_canonical("30000000000000000000000000000000000000").unwrap();
+        let near_one = Decimal::parse_canonical("0.999999999").unwrap();
+        let q = big.div_rounded(near_one, 2).unwrap();
+        assert_eq!(
+            q,
+            Decimal::parse_canonical("30000000030000000030000000030000000030").unwrap()
+        );
+
+        // Comparação negativa quando o rescaling de escala estoura i128: -X.8 < -X.5
+        let a_neg = Decimal::parse_canonical("-170141183460469231731.8").unwrap();
+        let b_neg = Decimal::parse_canonical("-170141183460469231731.500000000000000001").unwrap();
+        assert!(
+            a_neg < b_neg,
+            "a_neg ({a_neg}) deveria ser menor que b_neg ({b_neg})"
+        );
+        assert!(b_neg > a_neg);
+
+        // Duração absurda e datas extremas não causam panic
+        assert!(parse_duration_seconds("99999999999999999:00:00").is_none());
+        assert!(NaiveDate::from_epoch_days(i64::MAX - 365).is_err());
+        assert!(NaiveDate::from_epoch_days(i64::MIN + 365).is_err());
+    }
+
+    #[test]
     fn date_leap_year_and_short_pt_br() {
         assert!(NaiveDate::from_ymd(2024, 2, 29).is_ok());
         assert!(NaiveDate::from_ymd(2025, 2, 29).is_err());
