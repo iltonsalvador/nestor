@@ -40,6 +40,22 @@ fn main() {
         .to_path_buf();
     let lock_path = workspace_root.join("Cargo.lock");
     println!("cargo:rerun-if-changed={}", lock_path.display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        manifest_dir.join("Cargo.toml").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        workspace_root.join("Cargo.toml").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        manifest_dir.join("assets").join("fonts").display()
+    );
+    let git_head = workspace_root.join(".git").join("HEAD");
+    if git_head.exists() {
+        println!("cargo:rerun-if-changed={}", git_head.display());
+    }
     let app_icon_path = manifest_dir.join("src").join("app_icon.rs");
     println!("cargo:rerun-if-changed={}", app_icon_path.display());
 
@@ -308,13 +324,32 @@ fn find_crate_license_and_notice(
 }
 
 fn extract_toml_license(toml: &str) -> Option<String> {
-    for line in toml.lines() {
-        let t = line.trim();
-        if let Some(rest) = t.strip_prefix("license") {
-            let after_eq = rest.trim().strip_prefix('=')?;
-            let val = after_eq.trim().trim_matches('"').trim_matches('\'');
-            if !val.is_empty() {
-                return Some(val.to_string());
+    let mut in_package = false;
+    for raw_line in toml.lines() {
+        let t = raw_line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if t.starts_with('[') {
+            in_package = t.starts_with("[package]");
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
+        let Some((key, rhs)) = t.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "license" {
+            continue;
+        }
+        let val_part = rhs.trim();
+        if let Some(quote) = val_part.chars().next().filter(|&c| c == '"' || c == '\'') {
+            if let Some(end) = val_part[1..].find(quote) {
+                let inner = val_part[1..1 + end].trim();
+                if !inner.is_empty() {
+                    return Some(inner.to_string());
+                }
             }
         }
     }

@@ -403,70 +403,75 @@ fn adler32(data: &[u8]) -> u32 {
 #[cfg(all(unix, not(target_os = "macos")))]
 #[allow(dead_code)]
 pub fn ensure_linux_desktop_integration() {
-    let Some(data_dir) = resolve_xdg_data_dir() else {
-        return;
-    };
-    let desktop_dir = data_dir.join("applications");
-    let desktop_file = desktop_dir.join("nestor.desktop");
-    let exe_str = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.into_os_string().into_string().ok())
-        .unwrap_or_else(|| "nestor".to_string());
-    let escaped_exe = exe_str.replace('"', "\\\"");
-    let desired_desktop = format!(
-        "[Desktop Entry]\n\
-         Type=Application\n\
-         Name=Nestor\n\
-         Comment=Nested Data Editor\n\
-         Exec=\"{escaped_exe}\" %f\n\
-         Icon=nestor\n\
-         Terminal=false\n\
-         Categories=Office;Utility;\n\
-         StartupWMClass=nestor\n\
-         X-Nestor-Managed=true\n\
-         # nestor-icon-v1\n"
-    );
+    #[cfg(not(debug_assertions))]
+    {
+        let Some(data_dir) = resolve_xdg_data_dir() else {
+            return;
+        };
+        let desktop_dir = data_dir.join("applications");
+        let desktop_file = desktop_dir.join("nestor.desktop");
+        let exe_str = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.into_os_string().into_string().ok())
+            .unwrap_or_else(|| "nestor".to_string());
+        let escaped_exe = exe_str.replace('"', "\\\"");
+        let desired_desktop = format!(
+            "[Desktop Entry]\n\
+             Type=Application\n\
+             Name=Nestor\n\
+             Comment=Nested Data Editor\n\
+             Exec=\"{escaped_exe}\" %f\n\
+             Icon=nestor\n\
+             Terminal=false\n\
+             Categories=Office;Utility;\n\
+             StartupWMClass=nestor\n\
+             X-Nestor-Managed=true\n\
+             # nestor-icon-v1\n"
+        );
 
-    let icons_ok = [32u32, 48, 64, 128, 256].iter().all(|&sz| {
-        data_dir
-            .join("icons")
-            .join("hicolor")
-            .join(format!("{sz}x{sz}"))
-            .join("apps")
-            .join("nestor.png")
-            .exists()
-    });
-    let existing_desktop = std::fs::read_to_string(&desktop_file).ok();
-    let needs_icon_write = !icons_ok
-        || existing_desktop
-            .as_deref()
-            .is_none_or(|s| !s.contains("# nestor-icon-v1"));
-
-    if needs_icon_write {
-        for sz in [32u32, 48, 64, 128, 256] {
-            let dir = data_dir
+        let icons_ok = [32u32, 48, 64, 128, 256].iter().all(|&sz| {
+            data_dir
                 .join("icons")
                 .join("hicolor")
                 .join(format!("{sz}x{sz}"))
-                .join("apps");
-            if std::fs::create_dir_all(&dir).is_ok() {
-                let _ = std::fs::write(dir.join("nestor.png"), encode_png_rgba(sz));
+                .join("apps")
+                .join("nestor.png")
+                .exists()
+        });
+        let existing_desktop = std::fs::read_to_string(&desktop_file).ok();
+        let needs_icon_write = !icons_ok
+            || existing_desktop
+                .as_deref()
+                .is_none_or(|s| !s.contains("# nestor-icon-v1"));
+
+        if needs_icon_write {
+            for sz in [32u32, 48, 64, 128, 256] {
+                let dir = data_dir
+                    .join("icons")
+                    .join("hicolor")
+                    .join(format!("{sz}x{sz}"))
+                    .join("apps");
+                if std::fs::create_dir_all(&dir).is_ok() {
+                    let _ = std::fs::write(dir.join("nestor.png"), encode_png_rgba(sz));
+                }
+            }
+            // Atualiza mtime de `hicolor` criando/removendo marcador temporário para invalidar cache do desktop.
+            let hicolor_dir = data_dir.join("icons").join("hicolor");
+            let touch_tmp = hicolor_dir.join(".nestor_refresh");
+            if std::fs::write(&touch_tmp, b"").is_ok() {
+                let _ = std::fs::remove_file(&touch_tmp);
             }
         }
-        // Atualiza mtime de `hicolor` criando/removendo marcador temporário para invalidar cache do desktop.
-        let hicolor_dir = data_dir.join("icons").join("hicolor");
-        let touch_tmp = hicolor_dir.join(".nestor_refresh");
-        if std::fs::write(&touch_tmp, b"").is_ok() {
-            let _ = std::fs::remove_file(&touch_tmp);
-        }
-    }
 
-    let should_write_desktop = match existing_desktop.as_deref() {
-        None => true,
-        Some(content) => content.contains("X-Nestor-Managed=true") && content != desired_desktop,
-    };
-    if should_write_desktop && std::fs::create_dir_all(&desktop_dir).is_ok() {
-        let _ = std::fs::write(&desktop_file, desired_desktop);
+        let should_write_desktop = match existing_desktop.as_deref() {
+            None => true,
+            Some(content) => {
+                content.contains("X-Nestor-Managed=true") && content != desired_desktop
+            }
+        };
+        if should_write_desktop && std::fs::create_dir_all(&desktop_dir).is_ok() {
+            let _ = std::fs::write(&desktop_file, desired_desktop);
+        }
     }
 }
 

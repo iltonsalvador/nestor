@@ -967,4 +967,45 @@ mod tests {
             assert_eq!(snapshot_tree(&doc), peak_snap);
         }
     }
+
+    #[test]
+    fn change_field_kind_converts_and_restores_cell_override_literal_l08() {
+        let (mut doc, ids) = build_demo_document();
+        let r0 = doc.root_records[0];
+        let mut hist = UndoHistory::new();
+        let addr = CellAddress::new(r0, ids.ped_cliente);
+
+        hist.apply(
+            &mut doc,
+            Operation::Data(DataOp::SetCellOverride {
+                address: addr,
+                override_val: CellOverride::Literal(Value::Text("42".into())),
+            }),
+            "set-ov",
+        )
+        .unwrap();
+
+        hist.apply(
+            &mut doc,
+            Operation::Schema(SchemaOp::ChangeFieldKind {
+                type_id: ids.root_type,
+                field_id: ids.ped_cliente,
+                new_kind: FieldKind::Scalar(ScalarKind::Number),
+                default_year: 2026,
+            }),
+            "to-num",
+        )
+        .unwrap();
+
+        assert_eq!(
+            doc.cell_overrides.get(&addr),
+            Some(&CellOverride::Literal(Value::Number(Decimal::from_i64(42))))
+        );
+
+        hist.undo(&mut doc).unwrap();
+        assert_eq!(
+            doc.cell_overrides.get(&addr),
+            Some(&CellOverride::Literal(Value::Text("42".into())))
+        );
+    }
 }

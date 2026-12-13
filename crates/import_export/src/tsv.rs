@@ -238,7 +238,14 @@ fn format_cell_for_clipboard(
     let col_fmt = doc.schema.find_field(addr.field_id).map(|(_, f)| &f.format);
     let resolved = resolve_format(doc.cell_formats.get(&addr), col_fmt, kind);
     let val = cache.eval_cell_as_value(doc, addr);
-    format_value_with_locale(&val, &resolved, locale)
+    sanitize_tsv_cell(&format_value_with_locale(&val, &resolved, locale))
+}
+
+fn sanitize_tsv_cell(raw: &str) -> String {
+    if !raw.contains(['\t', '\n', '\r']) {
+        return raw.to_string();
+    }
+    raw.replace("\r\n", " ").replace(['\r', '\n', '\t'], " ")
 }
 
 #[must_use]
@@ -605,5 +612,29 @@ mod tests {
                 panic!("campo itens deveria ser List");
             }
         }
+    }
+
+    #[test]
+    fn tsv_export_sanitizes_tabs_and_newlines_inside_cells_l08() {
+        let (mut doc, ids) = build_demo_document();
+        let r0 = doc.root_records[0];
+        doc.record_mut(r0).unwrap().set_scalar(
+            ids.ped_cliente,
+            nestor_core::Value::Text("Alfa\tBeta\nLinha2\r\nFim".into()),
+        );
+        let cache = ViewCache::build(&doc, &ViewState::new());
+        let mut view = ViewState::new();
+        view.selection = Some(Selection::Records(vec![r0]));
+
+        let tsv = selection_to_tsv(&doc, &view, &cache, &[]);
+        // Deve gerar exatamente 1 linha TSV sem quebrar a coluna por \t ou criar nova linha por \n/\r
+        assert_eq!(tsv.lines().count(), 1, "TSV quebrou linha: {tsv:?}");
+        assert!(
+            !tsv.contains('\n') && !tsv.contains('\r'),
+            "TSV manteve quebra interna: {tsv:?}"
+        );
+        let parsed = parse_tsv_matrix(&tsv);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0][1], "Alfa Beta Linha2 Fim");
     }
 }

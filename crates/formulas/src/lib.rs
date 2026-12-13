@@ -1338,4 +1338,18 @@ mod tests {
             EvalValue::Number(s0.checked_add(Decimal::from_i64(100)).unwrap())
         );
     }
+
+    #[test]
+    fn extract_formula_references_matches_unicode_case_insensitively_l08() {
+        let mut schema = nestor_core::Schema::new_empty_with_root_name("Pedido");
+        let root_tid = schema.root_type;
+        let area_f = nestor_core::FieldDef::scalar("Área", nestor_core::ScalarKind::Number);
+        let area_fid = area_f.id;
+        schema.type_def_mut(root_tid).unwrap().fields.push(area_f);
+
+        let refs =
+            extract_formula_references("=[área] * 2", root_tid, &schema, FormulaLocale::PtBr);
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].field_id, Some(area_fid));
+    }
 }

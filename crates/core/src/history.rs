@@ -114,6 +114,7 @@ enum InverseAction {
         field_id: FieldId,
         old_kind: FieldKind,
         old_values: Vec<(RecordId, Value)>,
+        old_overrides: Vec<(CellAddress, CellOverride)>,
     },
     RestoreFieldOrder {
         type_id: TypeId,
@@ -1064,12 +1065,36 @@ fn apply_schema_forward(
                 }
             }
 
+            let override_targets: Vec<CellAddress> = doc
+                .cell_overrides
+                .keys()
+                .filter(|addr| {
+                    addr.field_id == *field_id
+                        && doc
+                            .record(addr.record_id)
+                            .is_some_and(|r| r.type_id == *type_id)
+                })
+                .copied()
+                .collect();
+            let mut old_overrides = Vec::new();
+            for addr in override_targets {
+                if let Some(CellOverride::Literal(old_v)) = doc.cell_overrides.get(&addr).cloned() {
+                    if !old_v.is_null() {
+                        let converted = old_v.convert_to(new_scalar, *default_year);
+                        old_overrides.push((addr, CellOverride::Literal(old_v)));
+                        doc.cell_overrides
+                            .insert(addr, CellOverride::Literal(converted));
+                    }
+                }
+            }
+
             Ok((
                 InverseAction::RestoreFieldKind {
                     type_id: *type_id,
                     field_id: *field_id,
                     old_kind,
                     old_values,
+                    old_overrides,
                 },
                 ChangeInvalidation::full(),
             ))
@@ -1780,6 +1805,7 @@ fn apply_inverse(
             field_id,
             old_kind,
             old_values,
+            old_overrides,
         } => {
             if let Some(f) = doc
                 .schema
@@ -1797,6 +1823,9 @@ fn apply_inverse(
                 if let Some(rec) = doc.record_mut(*rid) {
                     rec.set_scalar(*field_id, val.clone());
                 }
+            }
+            for (addr, ov) in old_overrides {
+                doc.cell_overrides.insert(*addr, ov.clone());
             }
             Ok(ChangeInvalidation::full())
         }

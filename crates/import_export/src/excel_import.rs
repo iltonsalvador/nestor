@@ -2501,7 +2501,7 @@ pub fn import_excel_multi_new_document(
                             OrphanPolicy::Error => {
                                 return Err(ImportExportError::Excel(fmt3(
                                     &ex.err_orphan_row_key,
-                                    rr + 1,
+                                    grid.sr + rr + 1,
                                     &sp.block_name,
                                     &raw_link_val,
                                 )));
@@ -2867,7 +2867,7 @@ pub fn build_multi_append_import_plan(
                             OrphanPolicy::Error => {
                                 return Err(ImportExportError::Excel(fmt2(
                                     &ex.err_orphan_row,
-                                    rr + 1,
+                                    grid.sr + rr + 1,
                                     &sp.block_name,
                                 )));
                             }
@@ -3354,6 +3354,91 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reset_workbook_open_calls(), 1);
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn multi_source_orphan_error_reports_real_excel_row_including_grid_sr_l08() {
+        use rust_xlsxwriter::Workbook;
+        let path =
+            std::env::temp_dir().join(format!("nestor_l08_orphan_sr_{}.xlsx", std::process::id()));
+        let mut wb = Workbook::new();
+        {
+            let ws1 = wb.add_worksheet().set_name("Pedidos").unwrap();
+            ws1.write_string(0, 0, "Codigo").unwrap();
+            ws1.write_string(1, 0, "P1").unwrap();
+        }
+        {
+            // Deixa 4 linhas vazias acima (sr = 4 -> cabeçalho na linha 5 do Excel, órfão na linha 6).
+            let ws2 = wb.add_worksheet().set_name("Itens").unwrap();
+            ws2.write_string(4, 0, "PedRef").unwrap();
+            ws2.write_string(4, 1, "Produto").unwrap();
+            ws2.write_string(5, 0, "P999").unwrap();
+            ws2.write_string(5, 1, "Mouse").unwrap();
+        }
+        wb.save(&path).unwrap();
+
+        let sources = inspect_excel_sources(&path).unwrap();
+        let ped_src = sources
+            .iter()
+            .find(|s| s.source.sheet_name == "Pedidos")
+            .unwrap();
+        let item_src = sources
+            .iter()
+            .find(|s| s.source.sheet_name == "Itens")
+            .unwrap();
+        let ped_prev = preview_excel_source(&path, &ped_src.source, true, None, "Col").unwrap();
+        let item_prev = preview_excel_source(&path, &item_src.source, true, None, "Col").unwrap();
+
+        let specs = vec![
+            MultiSourceSpec {
+                source: ped_src.source.clone(),
+                block_name: "Pedidos".into(),
+                has_header: true,
+                header_row_1based: None,
+                role: MultiSourceRole::Root,
+                link_source_col_idx: None,
+                parent_key_col_idx: None,
+                orphan_policy: OrphanPolicy::Error,
+                columns: ped_prev.columns,
+                existing_target_type: None,
+                append_columns: Vec::new(),
+                keep_unmatched_link_as_data: false,
+            },
+            MultiSourceSpec {
+                source: item_src.source.clone(),
+                block_name: "Itens".into(),
+                has_header: true,
+                header_row_1based: None,
+                role: MultiSourceRole::ChildOfImported {
+                    parent_source_idx: 0,
+                },
+                link_source_col_idx: Some(0),
+                parent_key_col_idx: Some(0),
+                orphan_policy: OrphanPolicy::Error,
+                columns: item_prev.columns,
+                existing_target_type: None,
+                append_columns: Vec::new(),
+                keep_unmatched_link_as_data: false,
+            },
+        ];
+        let cancel = AtomicBool::new(false);
+        let err = import_excel_multi_new_document(
+            &path,
+            "OrphanSr",
+            &specs,
+            "R$",
+            false,
+            &|_, _| {},
+            &cancel,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains(" 6 "),
+            "número de linha órfã deveria incluir grid.sr (linha real 6), veio: {err}"
+        );
 
         let _ = std::fs::remove_file(path);
     }

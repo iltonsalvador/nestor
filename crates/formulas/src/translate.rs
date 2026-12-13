@@ -1189,9 +1189,10 @@ pub fn extract_formula_references(
     while i < tokens.len() {
         match &tokens[i].kind {
             TokenKind::BracketRef(col) => {
+                let col_low = col.trim().to_lowercase();
                 let fid = schema.type_def(context_type).and_then(|td| {
                     td.scalar_fields()
-                        .find(|f| f.name.trim().eq_ignore_ascii_case(col.trim()))
+                        .find(|f| f.name.trim().to_lowercase() == col_low)
                         .map(|f| f.id)
                 });
                 let cidx = alloc_color(fid, context_type);
@@ -1241,9 +1242,10 @@ pub fn extract_formula_references(
                             span,
                             FormulaLocale::PtBr,
                         ) {
+                            let col_low = col.trim().to_lowercase();
                             let fid = schema.type_def(tid).and_then(|td| {
                                 td.scalar_fields()
-                                    .find(|f| f.name.trim().eq_ignore_ascii_case(col.trim()))
+                                    .find(|f| f.name.trim().to_lowercase() == col_low)
                                     .map(|f| f.id)
                             });
                             let cidx = alloc_color(fid, tid);
