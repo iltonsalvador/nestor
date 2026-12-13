@@ -213,8 +213,8 @@ fn run_scale_benchmark(root_count: usize) {
                 "Edição bench",
             )
             .expect("edit ok");
-        cache.apply_invalidation(&doc, &view, &inv);
-        layout.apply_invalidation(&doc, &view, &cache, &inv);
+        let report = cache.apply_invalidation(&doc, &view, &inv);
+        layout.apply_invalidation(&doc, &view, &cache, &inv, &report);
     }
     println!(
         "{tag} 100 edições com filtro+sort+agregação ativos: {:?} (média {:?}/edição)",

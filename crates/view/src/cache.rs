@@ -29,6 +29,13 @@ use nestor_core::{CellAddress, ChangeInvalidation, Document, FieldId, RecordId, 
 use nestor_formulas::{EvalCache, EvalValue, FormulaError, VisibilityScope};
 use std::collections::{HashMap, HashSet};
 
+/// Resultado incremental de `ViewCache::apply_invalidation` para sincronizar `LayoutEngine`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ViewChangeReport {
+    pub roots_changed: bool,
+    pub affected_roots: Vec<RecordId>,
+}
+
 /// Cache derivado de exibição em memória (não persistido no `.eda`).
 ///
 /// Recalculado de forma completa em mudanças de schema/filtro/ordenação e de forma
@@ -270,11 +277,16 @@ impl ViewCache {
         doc: &Document,
         view: &ViewState,
         inv: &ChangeInvalidation,
-    ) {
+    ) -> ViewChangeReport {
         if inv.full_rebuild || inv.schema_changed {
             self.rebuild(doc, view);
-            return;
+            return ViewChangeReport {
+                roots_changed: true,
+                affected_roots: Vec::new(),
+            };
         }
+
+        let mut report = ViewChangeReport::default();
 
         let calc_affected = self.eval_cache.invalidate_on_change(doc, inv);
         let mut all_touched_fields = inv.touched_fields.clone();
@@ -308,7 +320,10 @@ impl ViewCache {
 
             if roots_to_refresh.is_empty() {
                 self.rebuild(doc, view);
-                return;
+                return ViewChangeReport {
+                    roots_changed: true,
+                    affected_roots: Vec::new(),
+                };
             }
 
             for root_id in &roots_to_refresh {
@@ -318,10 +333,16 @@ impl ViewCache {
                 if visible && !currently_in_roots {
                     // Recoloca em ordem canônica quando volta a ficar visível.
                     self.rebuild(doc, view);
-                    return;
+                    return ViewChangeReport {
+                        roots_changed: true,
+                        affected_roots: Vec::new(),
+                    };
                 } else if !visible && currently_in_roots {
                     self.visible_roots.retain(|id| id != root_id);
                     *self.hidden_counts.entry(doc.schema.root_type).or_insert(0) += 1;
+                    report.roots_changed = true;
+                } else if visible {
+                    report.affected_roots.push(*root_id);
                 }
             }
             if let Some(sort) = view.sorts.get(&doc.schema.root_type).copied() {
@@ -341,7 +362,10 @@ impl ViewCache {
                             )
                         });
                     }
-                    self.visible_roots = tmp;
+                    if self.visible_roots != tmp {
+                        self.visible_roots = tmp;
+                        report.roots_changed = true;
+                    }
                 }
             }
         }
@@ -366,6 +390,8 @@ impl ViewCache {
                 self.recompute_grand_totals(doc, view);
             }
         }
+
+        report
     }
 
     fn clear_subtree_entries(&mut self, doc: &Document, record_id: RecordId) {

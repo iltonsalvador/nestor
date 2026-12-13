@@ -42,7 +42,7 @@ pub use viewport::{
 };
 
 use nestor_core::{ChangeInvalidation, Document, RecordId};
-use nestor_view::{ViewCache, ViewState};
+use nestor_view::{ViewCache, ViewChangeReport, ViewState};
 
 /// Fachada de layout combinando colunas, métricas incrementais e viewport.
 #[derive(Clone, Debug)]
@@ -110,22 +110,36 @@ impl LayoutEngine {
         view: &ViewState,
         cache: &ViewCache,
         inv: &ChangeInvalidation,
+        report: &ViewChangeReport,
     ) {
         if inv.full_rebuild || inv.schema_changed {
             self.rebuild(doc, view, cache);
             return;
         }
+        if report.roots_changed
+            || cache.has_root_subtotals(doc, view) != self.metrics.has_root_subtotals
+        {
+            self.metrics.rebuild(doc, view, cache);
+            return;
+        }
+        for &root_id in &report.affected_roots {
+            self.metrics
+                .update_record_ancestors(doc, view, cache, root_id);
+        }
         if !inv.touched_collections.is_empty() {
             for (pid_opt, _) in &inv.touched_collections {
                 if let Some(pid) = pid_opt {
-                    self.metrics.update_record_ancestors(doc, view, cache, *pid);
+                    let already = doc
+                        .root_ancestor(*pid)
+                        .is_some_and(|r| report.affected_roots.contains(&r));
+                    if !already {
+                        self.metrics.update_record_ancestors(doc, view, cache, *pid);
+                    }
                 } else {
                     self.metrics.rebuild(doc, view, cache);
                     return;
                 }
             }
-        } else if cache.has_root_subtotals(doc, view) != self.metrics.has_root_subtotals {
-            self.metrics.rebuild(doc, view, cache);
         }
     }
 
@@ -413,5 +427,129 @@ mod tests {
         )
         .expect("move left back across collapsed block");
         assert_eq!(back, start);
+    }
+
+    #[test]
+    fn layout_syncs_after_filter_visibility_change() {
+        use nestor_core::{DataOp, Decimal, Operation, UndoHistory, Value};
+        use nestor_view::{ColumnFilter, FilterCondition, FilterOp};
+
+        let (mut doc, ids) = build_demo_document();
+        let mut view = ViewState::new();
+        // Apenas pedidos >= 502 visíveis inicialmente (501 oculto).
+        view.filters.insert(
+            ids.ped_num,
+            ColumnFilter {
+                condition: Some(FilterCondition {
+                    op: FilterOp::Ge,
+                    operand: "502".into(),
+                }),
+                show_empty_parents: true,
+                ..Default::default()
+            },
+        );
+        let mut cache = ViewCache::build(&doc, &view);
+        let mut engine = LayoutEngine::build(&doc, &view, &cache);
+        let mut history = UndoHistory::new();
+
+        // Editar Pedido 501 para 999 faz uma nova raiz entrar em visible_roots.
+        let hidden_root = doc.root_records[0];
+        let inv = history
+            .apply(
+                &mut doc,
+                Operation::Data(DataOp::SetCellValue {
+                    address: CellAddress::new(hidden_root, ids.ped_num),
+                    value: Value::Number(Decimal::from_i64(999)),
+                }),
+                "Re-enter filter",
+            )
+            .unwrap();
+        let report = cache.apply_invalidation(&doc, &view, &inv);
+        engine.apply_invalidation(&doc, &view, &cache, &inv, &report);
+
+        let expected = LayoutEngine::build(&doc, &view, &cache);
+        let plan = engine.viewport(&doc, &view, &cache, 0.0, 0.0, 2000.0, 5000.0);
+        assert_eq!(plan.bands.len(), cache.visible_roots.len());
+        assert_eq!(engine.total_height(), expected.total_height());
+    }
+
+    #[test]
+    fn layout_syncs_after_child_filter_and_root_sort_change() {
+        use nestor_core::{DataOp, Decimal, Operation, UndoHistory, Value};
+        use nestor_view::{BlockSort, ColumnFilter, FilterCondition, FilterOp, SortDirection};
+
+        let (mut doc, ids) = build_demo_document();
+        let mut view = ViewState::new();
+        view.sorts.insert(
+            ids.root_type,
+            BlockSort {
+                field_id: ids.ped_cliente,
+                direction: SortDirection::Asc,
+            },
+        );
+        view.filters.insert(
+            ids.item_qtde,
+            ColumnFilter {
+                condition: Some(FilterCondition {
+                    op: FilterOp::Ge,
+                    operand: "2".into(),
+                }),
+                show_empty_parents: true,
+                ..Default::default()
+            },
+        );
+        let mut cache = ViewCache::build(&doc, &view);
+        let mut engine = LayoutEngine::build(&doc, &view, &cache);
+        let mut history = UndoHistory::new();
+
+        // 1. Reordena faixas raiz com alturas diferentes alterando Cliente da raiz mais alta.
+        let first_root = cache.visible_roots[0];
+        let inv1 = history
+            .apply(
+                &mut doc,
+                Operation::Data(DataOp::SetCellValue {
+                    address: CellAddress::new(first_root, ids.ped_cliente),
+                    value: Value::Text("ZZZ Último Cliente".into()),
+                }),
+                "Sort root reorder",
+            )
+            .unwrap();
+        let report1 = cache.apply_invalidation(&doc, &view, &inv1);
+        engine.apply_invalidation(&doc, &view, &cache, &inv1, &report1);
+
+        let expected1 = LayoutEngine::build(&doc, &view, &cache);
+        let plan1 = engine.viewport(&doc, &view, &cache, 0.0, 0.0, 2000.0, 5000.0);
+        assert_eq!(engine.metrics.root_heights, expected1.metrics.root_heights);
+        assert_eq!(plan1.bands.len(), expected1.metrics.root_heights.len());
+
+        // 2. Edita Qtde de um item para sair do filtro sem mudar visible_roots, mudando altura da faixa.
+        let target_item = doc
+            .record(first_root)
+            .unwrap()
+            .children(ids.ped_itens)
+            .iter()
+            .copied()
+            .find(|&cid| {
+                cache
+                    .children_for(&doc, first_root, ids.ped_itens)
+                    .contains(&cid)
+            })
+            .unwrap();
+        let inv2 = history
+            .apply(
+                &mut doc,
+                Operation::Data(DataOp::SetCellValue {
+                    address: CellAddress::new(target_item, ids.item_qtde),
+                    value: Value::Number(Decimal::from_i64(0)),
+                }),
+                "Child exits filter",
+            )
+            .unwrap();
+        let report2 = cache.apply_invalidation(&doc, &view, &inv2);
+        engine.apply_invalidation(&doc, &view, &cache, &inv2, &report2);
+
+        let expected2 = LayoutEngine::build(&doc, &view, &cache);
+        assert_eq!(engine.total_height(), expected2.total_height());
+        assert_eq!(engine.metrics.root_heights, expected2.metrics.root_heights);
     }
 }

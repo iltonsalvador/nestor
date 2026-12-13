@@ -27,7 +27,7 @@ pub mod filter;
 pub mod sort;
 
 pub use aggregate::{AggKind, AggResult};
-pub use cache::ViewCache;
+pub use cache::{ViewCache, ViewChangeReport};
 pub use filter::{ColumnFilter, FilterCondition, FilterOp};
 pub use sort::{sort_record_ids, sort_record_ids_with, BlockSort, SortDirection};
 

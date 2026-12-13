@@ -1333,10 +1333,16 @@ impl EditorApp {
     pub fn apply_op(&mut self, op: Operation, label: &str) {
         match self.history.apply(&mut self.document, op, label) {
             Ok(inv) => {
-                self.view_cache
+                let report = self
+                    .view_cache
                     .apply_invalidation(&self.document, &self.view, &inv);
-                self.layout
-                    .apply_invalidation(&self.document, &self.view, &self.view_cache, &inv);
+                self.layout.apply_invalidation(
+                    &self.document,
+                    &self.view,
+                    &self.view_cache,
+                    &inv,
+                    &report,
+                );
                 self.error_banner = None;
                 self.status_message = label.to_string();
                 if let Some(GridTarget::Cell(addr)) = self.active_target {
@@ -1360,10 +1366,16 @@ impl EditorApp {
         self.undo_toast = None;
         match self.history.undo(&mut self.document) {
             Ok(Some(inv)) => {
-                self.view_cache
+                let report = self
+                    .view_cache
                     .apply_invalidation(&self.document, &self.view, &inv);
-                self.layout
-                    .apply_invalidation(&self.document, &self.view, &self.view_cache, &inv);
+                self.layout.apply_invalidation(
+                    &self.document,
+                    &self.view,
+                    &self.view_cache,
+                    &inv,
+                    &report,
+                );
                 self.status_message = self.t().messages.undone.clone();
                 self.error_banner = None;
                 if let Some(GridTarget::Cell(addr)) = self.active_target {
@@ -1384,10 +1396,16 @@ impl EditorApp {
         self.edit_session = None;
         match self.history.redo(&mut self.document) {
             Ok(Some(inv)) => {
-                self.view_cache
+                let report = self
+                    .view_cache
                     .apply_invalidation(&self.document, &self.view, &inv);
-                self.layout
-                    .apply_invalidation(&self.document, &self.view, &self.view_cache, &inv);
+                self.layout.apply_invalidation(
+                    &self.document,
+                    &self.view,
+                    &self.view_cache,
+                    &inv,
+                    &report,
+                );
                 self.status_message = self.t().messages.redone.clone();
                 self.error_banner = None;
                 if let Some(GridTarget::Cell(addr)) = self.active_target {
