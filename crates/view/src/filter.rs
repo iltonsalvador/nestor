@@ -103,6 +103,56 @@ impl ColumnFilter {
     }
 }
 
+/// Filtro de coluna pré-compilado uma única vez por passagem de `ViewCache` (`[D03]`),
+/// evitando `parse_raw_for_kind`, `current_system_year()` e `.to_lowercase()` por registro.
+#[derive(Clone, Debug)]
+pub struct CompiledColumnFilter<'a> {
+    condition: Option<(FilterOp, String, Value)>,
+    allowed_distinct: Option<&'a HashSet<String>>,
+    include_empty_in_distinct: bool,
+    pub show_empty_parents: bool,
+}
+
+impl<'a> CompiledColumnFilter<'a> {
+    #[must_use]
+    pub fn compile(cf: &'a ColumnFilter, kind: ScalarKind, default_year: i32) -> Self {
+        let condition = cf.condition.as_ref().map(|cond| {
+            let rhs_lower = cond.operand.trim().to_lowercase();
+            let parsed_rhs = if cond.op.needs_operand() && cond.op != FilterOp::Contains {
+                parse_raw_for_kind(&cond.operand, kind, default_year)
+            } else {
+                Value::Null
+            };
+            (cond.op, rhs_lower, parsed_rhs)
+        });
+        Self {
+            condition,
+            allowed_distinct: cf.allowed_distinct.as_ref(),
+            include_empty_in_distinct: cf.include_empty_in_distinct,
+            show_empty_parents: cf.show_empty_parents,
+        }
+    }
+
+    #[must_use]
+    pub fn matches_value(&self, val: &Value) -> bool {
+        if let Some((op, rhs_lower, parsed_rhs)) = &self.condition {
+            if !eval_condition_parts(val, *op, rhs_lower, parsed_rhs) {
+                return false;
+            }
+        }
+        if let Some(allowed) = self.allowed_distinct {
+            if val.is_null() {
+                return self.include_empty_in_distinct;
+            }
+            let key = distinct_key(val);
+            if !allowed.contains(&key) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 #[must_use]
 pub fn distinct_key(val: &Value) -> String {
     val.to_raw_string()
@@ -121,25 +171,41 @@ fn eval_condition(val: &Value, kind: ScalarKind, cond: &FilterCondition) -> bool
                 .contains(&cond.operand.trim().to_lowercase())
         }
         op => {
+            let rhs_lower = cond.operand.trim().to_lowercase();
+            let default_year = NaiveDate::current_system_year();
+            let parsed_rhs = parse_raw_for_kind(&cond.operand, kind, default_year);
+            eval_condition_parts(val, op, &rhs_lower, &parsed_rhs)
+        }
+    }
+}
+
+fn eval_condition_parts(val: &Value, op: FilterOp, rhs_lower: &str, parsed_rhs: &Value) -> bool {
+    match op {
+        FilterOp::IsEmpty => val.is_null(),
+        FilterOp::NotEmpty => !val.is_null(),
+        FilterOp::Contains => {
+            if val.is_null() {
+                return false;
+            }
+            val.to_raw_string().to_lowercase().contains(rhs_lower)
+        }
+        op => {
             if val.is_null() {
                 return op == FilterOp::Ne;
             }
-            let default_year = NaiveDate::current_system_year();
-            let parsed_rhs = parse_raw_for_kind(&cond.operand, kind, default_year);
             if parsed_rhs.is_invalid() {
                 let lhs_s = val.to_raw_string().to_lowercase();
-                let rhs_s = cond.operand.trim().to_lowercase();
                 return match op {
-                    FilterOp::Eq => lhs_s == rhs_s,
-                    FilterOp::Ne => lhs_s != rhs_s,
-                    FilterOp::Gt => lhs_s > rhs_s,
-                    FilterOp::Ge => lhs_s >= rhs_s,
-                    FilterOp::Lt => lhs_s < rhs_s,
-                    FilterOp::Le => lhs_s <= rhs_s,
+                    FilterOp::Eq => lhs_s == rhs_lower,
+                    FilterOp::Ne => lhs_s != rhs_lower,
+                    FilterOp::Gt => lhs_s.as_str() > rhs_lower,
+                    FilterOp::Ge => lhs_s.as_str() >= rhs_lower,
+                    FilterOp::Lt => lhs_s.as_str() < rhs_lower,
+                    FilterOp::Le => lhs_s.as_str() <= rhs_lower,
                     _ => false,
                 };
             }
-            match (val, &parsed_rhs) {
+            match (val, parsed_rhs) {
                 (Value::Number(a), Value::Number(b)) => compare_ord(a.cmp(b), op),
                 (Value::Date(a), Value::Date(b)) => compare_ord(a.cmp(b), op),
                 (Value::Time(a), Value::Time(b)) => compare_ord(a.cmp(b), op),

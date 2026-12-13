@@ -21,13 +21,120 @@
 //! ordenadas (economizando RAM em 100k+ registros) e acopla `eval_cache` para que
 //! fórmulas `*VISÍVEIS` respeitem os filtros ativos (`docs/04-grade-layout-e-desempenho.md`).
 
-use crate::aggregate::{compute_aggregations, AggResult};
-use crate::filter::distinct_key;
+use crate::aggregate::{compute_aggregations, AggKind, AggResult};
+use crate::filter::{distinct_key, CompiledColumnFilter};
 use crate::sort::sort_record_ids_with;
 use crate::ViewState;
-use nestor_core::{CellAddress, ChangeInvalidation, Document, FieldId, RecordId, TypeId, Value};
+use nestor_core::{
+    CellAddress, ChangeInvalidation, Document, FieldId, NaiveDate, RecordId, TypeId, Value,
+};
 use nestor_formulas::{EvalCache, EvalValue, FormulaError, VisibilityScope};
 use std::collections::{HashMap, HashSet};
+
+/// Contexto pré-compilado uma única vez por reconstrução/atualização do `ViewCache` (`[D03]`),
+/// evitando clonar `DependencyGraph`, recalcular `subtree_types` e recompilar filtros por registro.
+struct FilterContext<'a> {
+    direct_filters: HashMap<TypeId, Vec<(FieldId, CompiledColumnFilter<'a>)>>,
+    vis_filters: HashMap<TypeId, Vec<(FieldId, CompiledColumnFilter<'a>)>>,
+    subtree_has_filter: HashSet<TypeId>,
+    subtree_allows_empty_parents: HashSet<TypeId>,
+}
+
+impl<'a> FilterContext<'a> {
+    fn build(
+        doc: &Document,
+        view: &'a ViewState,
+        eval_cache: &EvalCache,
+        skip_field: Option<FieldId>,
+    ) -> Self {
+        let default_year = NaiveDate::current_system_year();
+        let dag = eval_cache.dag();
+        let vis_cols: HashSet<FieldId> = dag.visible_scope_columns().into_iter().collect();
+
+        let mut direct_filters: HashMap<TypeId, Vec<(FieldId, CompiledColumnFilter<'a>)>> =
+            HashMap::new();
+        let mut vis_filters: HashMap<TypeId, Vec<(FieldId, CompiledColumnFilter<'a>)>> =
+            HashMap::new();
+
+        for (fid, cf) in &view.filters {
+            if Some(*fid) == skip_field || cf.is_noop() {
+                continue;
+            }
+            let Some((tid, field)) = doc.schema.find_field(*fid) else {
+                continue;
+            };
+            let Some(sk) = field.scalar_kind() else {
+                continue;
+            };
+            let compiled = CompiledColumnFilter::compile(cf, sk, default_year);
+            if vis_cols.contains(fid) {
+                vis_filters.entry(tid).or_default().push((*fid, compiled));
+            } else {
+                direct_filters
+                    .entry(tid)
+                    .or_default()
+                    .push((*fid, compiled));
+            }
+        }
+
+        let mut subtree_has_filter = HashSet::new();
+        let mut subtree_allows_empty_parents = HashSet::new();
+        for &tid in doc.schema.types.keys() {
+            let mut any_filter = false;
+            let mut allows_empty = true;
+            for sub_tid in doc.schema.subtree_types(tid) {
+                for map in [&direct_filters, &vis_filters] {
+                    if let Some(list) = map.get(&sub_tid) {
+                        for (_, cf) in list {
+                            any_filter = true;
+                            if !cf.show_empty_parents {
+                                allows_empty = false;
+                            }
+                        }
+                    }
+                }
+            }
+            if any_filter {
+                subtree_has_filter.insert(tid);
+                if allows_empty {
+                    subtree_allows_empty_parents.insert(tid);
+                }
+            }
+        }
+
+        Self {
+            direct_filters,
+            vis_filters,
+            subtree_has_filter,
+            subtree_allows_empty_parents,
+        }
+    }
+}
+
+/// Pré-calcula o único caminho de campos `List` do tipo `from_tid` até `target_tid` na árvore estrita.
+fn compute_collection_path(
+    doc: &Document,
+    from_tid: TypeId,
+    target_tid: TypeId,
+) -> Option<Vec<FieldId>> {
+    if from_tid == target_tid {
+        return Some(Vec::new());
+    }
+    let mut rev_fields = Vec::new();
+    let mut cur = target_tid;
+    let mut guard = 0usize;
+    while cur != from_tid {
+        let (parent_tid, coll_fid) = doc.schema.parent_of_type(cur)?;
+        rev_fields.push(coll_fid);
+        cur = parent_tid;
+        guard += 1;
+        if guard > 64 {
+            return None;
+        }
+    }
+    rev_fields.reverse();
+    Some(rev_fields)
+}
 
 /// Resultado incremental de `ViewCache::apply_invalidation` para sincronizar `LayoutEngine`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -52,6 +159,9 @@ pub struct ViewCache {
     active_filter_types: HashSet<TypeId>,
     /// Cache incremental de avaliação de fórmulas e índice hash O(1).
     pub eval_cache: EvalCache,
+    /// Contador de recálculos do total geral (instrumentação para testes `[D03]`).
+    #[cfg(test)]
+    pub grand_total_recompute_count: usize,
 }
 
 impl VisibilityScope for ViewCache {
@@ -231,9 +341,10 @@ impl ViewCache {
         {
             self.visible_roots = doc.root_records.clone();
         } else {
+            let filter_ctx = FilterContext::build(doc, view, &self.eval_cache, None);
             self.visible_roots.reserve(doc.root_records.len());
             for &root_id in &doc.root_records {
-                if self.eval_record_and_descendants(doc, view, root_id, None) {
+                if self.eval_record_and_descendants(doc, view, root_id, &filter_ctx) {
                     self.visible_roots.push(root_id);
                 } else {
                     *self.hidden_counts.entry(doc.schema.root_type).or_insert(0) += 1;
@@ -326,9 +437,10 @@ impl ViewCache {
                 };
             }
 
+            let filter_ctx = FilterContext::build(doc, view, &self.eval_cache, None);
             for root_id in &roots_to_refresh {
-                self.clear_subtree_entries(doc, *root_id);
-                let visible = self.eval_record_and_descendants(doc, view, *root_id, None);
+                self.clear_subtree_entries(doc, *root_id, &view.aggregations);
+                let visible = self.eval_record_and_descendants(doc, view, *root_id, &filter_ctx);
                 let currently_in_roots = self.visible_roots.contains(root_id);
                 if visible && !currently_in_roots {
                     // Recoloca em ordem canônica quando volta a ficar visível.
@@ -375,17 +487,30 @@ impl ViewCache {
                 .iter()
                 .any(|fid| view.aggregations.get(fid).is_some_and(|v| !v.is_empty()))
                 || !inv.touched_collections.is_empty()
-                || !inv.touched_records.is_empty();
+                || report.roots_changed
+                || !report.affected_roots.is_empty();
             if agg_touched {
-                // Atualiza subtotais apenas dos raízes tocados e total geral das colunas tocadas.
+                // Atualiza subtotais apenas dos raízes tocados e total geral quando agregação muda.
                 let mut touched_roots = HashSet::new();
                 for &rid in &inv.touched_records {
                     if let Some(root_id) = doc.root_ancestor(rid) {
                         touched_roots.insert(root_id);
                     }
                 }
+                for (pid_opt, _) in &inv.touched_collections {
+                    if let Some(pid) = pid_opt {
+                        if let Some(root_id) = doc.root_ancestor(*pid) {
+                            touched_roots.insert(root_id);
+                        }
+                    }
+                }
+                for &root_id in &report.affected_roots {
+                    touched_roots.insert(root_id);
+                }
                 for root_id in touched_roots {
-                    self.recompute_root_subtotals(doc, view, root_id);
+                    if self.visible_roots.contains(&root_id) {
+                        self.recompute_root_subtotals(doc, view, root_id);
+                    }
                 }
                 self.recompute_grand_totals(doc, view);
             }
@@ -394,13 +519,20 @@ impl ViewCache {
         report
     }
 
-    fn clear_subtree_entries(&mut self, doc: &Document, record_id: RecordId) {
+    fn clear_subtree_entries(
+        &mut self,
+        doc: &Document,
+        record_id: RecordId,
+        agg_fields: &HashMap<FieldId, Vec<AggKind>>,
+    ) {
+        for agg_fid in agg_fields.keys() {
+            self.subtotals.remove(&(record_id, *agg_fid));
+        }
         if let Some(rec) = doc.record(record_id) {
             for (fid, children) in &rec.child_lists {
                 self.visible_children.remove(&(record_id, *fid));
-                self.subtotals.remove(&(record_id, *fid));
                 for &cid in children {
-                    self.clear_subtree_entries(doc, cid);
+                    self.clear_subtree_entries(doc, cid, agg_fields);
                 }
             }
         }
@@ -412,7 +544,7 @@ impl ViewCache {
         doc: &Document,
         view: &ViewState,
         record_id: RecordId,
-        skip_field: Option<FieldId>,
+        ctx: &FilterContext<'_>,
     ) -> bool {
         let Some(rec) = doc.record(record_id) else {
             return false;
@@ -425,20 +557,11 @@ impl ViewCache {
         };
 
         // 1a. Filtros nos campos escalares do próprio registro que não dependem de `_VISÍVEIS`.
-        let dag = self.eval_cache.dag();
-        let vis_cols: HashSet<FieldId> = dag.visible_scope_columns().into_iter().collect();
-        for f in td.scalar_fields() {
-            if Some(f.id) == skip_field || vis_cols.contains(&f.id) {
-                continue;
-            }
-            if let Some(cf) = view.filters.get(&f.id) {
-                if !cf.is_noop() {
-                    if let Some(sk) = f.scalar_kind() {
-                        let val = self.eval_cell_as_value(doc, CellAddress::new(record_id, f.id));
-                        if !cf.matches_value(&val, sk) {
-                            return false;
-                        }
-                    }
+        if let Some(filters) = ctx.direct_filters.get(&rec.type_id) {
+            for (fid, cf) in filters {
+                let val = self.eval_cell_as_value(doc, CellAddress::new(record_id, *fid));
+                if !cf.matches_value(&val) {
+                    return false;
                 }
             }
         }
@@ -460,7 +583,7 @@ impl ViewCache {
             let mut visible_list = Vec::with_capacity(child_ids.len());
             let mut hidden = 0usize;
             for &cid in child_ids {
-                if self.eval_record_and_descendants(doc, view, cid, skip_field) {
+                if self.eval_record_and_descendants(doc, view, cid, ctx) {
                     visible_list.push(cid);
                 } else {
                     hidden += 1;
@@ -473,18 +596,9 @@ impl ViewCache {
 
             // Política de "Exibir pais sem filhos correspondentes":
             // só oculta o pai quando há filtro ativo na subárvore de `child_tid` e `visible_list` ficou vazio.
-            let subtree_has_filter =
-                self.type_or_descendant_has_filter(doc, view, child_tid, skip_field);
-            if subtree_has_filter && visible_list.is_empty() && !child_ids.is_empty() {
-                let show_empty =
-                    self.subtree_allows_empty_parents(doc, view, child_tid, skip_field);
-                if !show_empty {
-                    return false;
-                }
-            } else if subtree_has_filter && child_ids.is_empty() {
-                // Pai originalmente sem filhos: se filtro ativo na coleção e show_empty_parents = false, oculta.
-                let show_empty =
-                    self.subtree_allows_empty_parents(doc, view, child_tid, skip_field);
+            let subtree_has_filter = ctx.subtree_has_filter.contains(&child_tid);
+            if subtree_has_filter && (visible_list.is_empty() || child_ids.is_empty()) {
+                let show_empty = ctx.subtree_allows_empty_parents.contains(&child_tid);
                 if !show_empty {
                     return false;
                 }
@@ -510,76 +624,16 @@ impl ViewCache {
         }
 
         // 1b. Filtros em colunas calculadas que dependem de `_VISÍVEIS`.
-        if !vis_cols.is_empty() {
-            for f in td.scalar_fields() {
-                if Some(f.id) == skip_field || !vis_cols.contains(&f.id) {
-                    continue;
-                }
-                if let Some(cf) = view.filters.get(&f.id) {
-                    if !cf.is_noop() {
-                        if let Some(sk) = f.scalar_kind() {
-                            let val =
-                                self.eval_cell_as_value(doc, CellAddress::new(record_id, f.id));
-                            if !cf.matches_value(&val, sk) {
-                                return false;
-                            }
-                        }
-                    }
+        if let Some(filters) = ctx.vis_filters.get(&rec.type_id) {
+            for (fid, cf) in filters {
+                let val = self.eval_cell_as_value(doc, CellAddress::new(record_id, *fid));
+                if !cf.matches_value(&val) {
+                    return false;
                 }
             }
         }
 
         true
-    }
-
-    fn type_or_descendant_has_filter(
-        &self,
-        doc: &Document,
-        view: &ViewState,
-        type_id: TypeId,
-        skip_field: Option<FieldId>,
-    ) -> bool {
-        for tid in doc.schema.subtree_types(type_id) {
-            if let Some(td) = doc.schema.type_def(tid) {
-                for f in td.scalar_fields() {
-                    if Some(f.id) == skip_field {
-                        continue;
-                    }
-                    if view.filters.get(&f.id).is_some_and(|cf| !cf.is_noop()) {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    fn subtree_allows_empty_parents(
-        &self,
-        doc: &Document,
-        view: &ViewState,
-        type_id: TypeId,
-        skip_field: Option<FieldId>,
-    ) -> bool {
-        let mut any_filter = false;
-        for tid in doc.schema.subtree_types(type_id) {
-            if let Some(td) = doc.schema.type_def(tid) {
-                for f in td.scalar_fields() {
-                    if Some(f.id) == skip_field {
-                        continue;
-                    }
-                    if let Some(cf) = view.filters.get(&f.id) {
-                        if !cf.is_noop() {
-                            any_filter = true;
-                            if !cf.show_empty_parents {
-                                return false;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        any_filter
     }
 
     /// Retorna os IDs visíveis de uma coleção filha (O(1) sem cópia quando não filtrada/ordenada).
@@ -616,23 +670,27 @@ impl ViewCache {
             eval_cache: self.eval_cache.clone(),
             ..Default::default()
         };
+        let filter_ctx =
+            FilterContext::build(doc, view, &temp_cache.eval_cache, Some(target_field_id));
 
         let mut visible_roots = Vec::new();
         for &root_id in &doc.root_records {
-            if temp_cache.eval_record_and_descendants(doc, view, root_id, Some(target_field_id)) {
+            if temp_cache.eval_record_and_descendants(doc, view, root_id, &filter_ctx) {
                 visible_roots.push(root_id);
             }
         }
 
         let mut counts: HashMap<String, usize> = HashMap::new();
         let mut empty_count = 0usize;
+        let path =
+            compute_collection_path(doc, doc.schema.root_type, target_type_id).unwrap_or_default();
         for &root_id in &visible_roots {
-            collect_field_values_in_subtree(
+            collect_field_values_along_path(
                 doc,
                 &temp_cache,
                 root_id,
-                target_type_id,
                 target_field_id,
+                &path,
                 &mut counts,
                 &mut empty_count,
             );
@@ -655,36 +713,34 @@ impl ViewCache {
 
     fn recompute_root_subtotals(&mut self, doc: &Document, view: &ViewState, root_id: RecordId) {
         // Subtotais por registro raiz, agrupando por campos com agregação ativa.
-        let Some(root_td) = doc.schema.type_def(doc.schema.root_type) else {
-            return;
-        };
-        let list_fields: Vec<(FieldId, TypeId)> = root_td
-            .list_fields()
-            .filter_map(|f| f.list_item_type().map(|tid| (f.id, tid)))
-            .collect();
-
-        for (coll_fid, _) in list_fields {
-            self.subtotals.remove(&(root_id, coll_fid));
-        }
-
         for (&fid, kinds) in &view.aggregations {
             if kinds.is_empty() {
+                self.subtotals.remove(&(root_id, fid));
                 continue;
             }
             let Some((owner_tid, _)) = doc.schema.find_field(fid) else {
+                self.subtotals.remove(&(root_id, fid));
                 continue;
             };
             if owner_tid == doc.schema.root_type {
                 continue;
             }
+            let Some(path) = compute_collection_path(doc, doc.schema.root_type, owner_tid) else {
+                self.subtotals.remove(&(root_id, fid));
+                continue;
+            };
             let mut vals = Vec::new();
-            self.collect_values_for_record_scope(doc, view, root_id, owner_tid, fid, &mut vals);
+            self.collect_values_along_path(doc, root_id, fid, &path, &mut vals);
             let res = compute_aggregations(kinds, vals.iter());
             self.subtotals.insert((root_id, fid), res);
         }
     }
 
     fn recompute_grand_totals(&mut self, doc: &Document, view: &ViewState) {
+        #[cfg(test)]
+        {
+            self.grand_total_recompute_count += 1;
+        }
         self.grand_totals.clear();
         for (&fid, kinds) in &view.aggregations {
             if kinds.is_empty() {
@@ -694,17 +750,21 @@ impl ViewCache {
                 continue;
             };
             let mut vals = Vec::new();
-            if view.include_filtered_in_totals {
+            if let Some(path) = compute_collection_path(doc, doc.schema.root_type, owner_tid) {
+                if view.include_filtered_in_totals {
+                    for &root_id in &doc.root_records {
+                        self.collect_raw_values_along_path(doc, root_id, fid, &path, &mut vals);
+                    }
+                } else {
+                    for &root_id in &self.visible_roots {
+                        self.collect_values_along_path(doc, root_id, fid, &path, &mut vals);
+                    }
+                }
+            } else if view.include_filtered_in_totals {
                 for rec in doc.iter_records() {
                     if rec.type_id == owner_tid {
                         vals.push(self.eval_cell_as_value(doc, CellAddress::new(rec.id, fid)));
                     }
-                }
-            } else {
-                for &root_id in &self.visible_roots {
-                    self.collect_values_for_record_scope(
-                        doc, view, root_id, owner_tid, fid, &mut vals,
-                    );
                 }
             }
             let res = compute_aggregations(kinds, vals.iter());
@@ -712,36 +772,39 @@ impl ViewCache {
         }
     }
 
-    fn collect_values_for_record_scope(
+    fn collect_values_along_path(
         &self,
         doc: &Document,
-        _view: &ViewState,
         record_id: RecordId,
-        target_type_id: TypeId,
         target_field_id: FieldId,
+        path: &[FieldId],
         out: &mut Vec<Value>,
     ) {
-        let Some(rec) = doc.record(record_id) else {
-            return;
-        };
-        if rec.type_id == target_type_id {
-            out.push(self.eval_cell_as_value(doc, CellAddress::new(record_id, target_field_id)));
-            return;
-        }
-        let Some(td) = doc.schema.type_def(rec.type_id) else {
-            return;
-        };
-        for f in td.list_fields() {
-            for &cid in self.children_for(doc, record_id, f.id) {
-                self.collect_values_for_record_scope(
-                    doc,
-                    _view,
-                    cid,
-                    target_type_id,
-                    target_field_id,
-                    out,
-                );
+        if let Some((&coll_fid, rest)) = path.split_first() {
+            for &cid in self.children_for(doc, record_id, coll_fid) {
+                self.collect_values_along_path(doc, cid, target_field_id, rest, out);
             }
+        } else {
+            out.push(self.eval_cell_as_value(doc, CellAddress::new(record_id, target_field_id)));
+        }
+    }
+
+    fn collect_raw_values_along_path(
+        &self,
+        doc: &Document,
+        record_id: RecordId,
+        target_field_id: FieldId,
+        path: &[FieldId],
+        out: &mut Vec<Value>,
+    ) {
+        if let Some((&coll_fid, rest)) = path.split_first() {
+            if let Some(rec) = doc.record(record_id) {
+                for &cid in rec.children(coll_fid) {
+                    self.collect_raw_values_along_path(doc, cid, target_field_id, rest, out);
+                }
+            }
+        } else {
+            out.push(self.eval_cell_as_value(doc, CellAddress::new(record_id, target_field_id)));
         }
     }
 
@@ -757,41 +820,33 @@ impl ViewCache {
     }
 }
 
-fn collect_field_values_in_subtree(
+fn collect_field_values_along_path(
     doc: &Document,
     cache: &ViewCache,
     record_id: RecordId,
-    target_type_id: TypeId,
     target_field_id: FieldId,
+    path: &[FieldId],
     counts: &mut HashMap<String, usize>,
     empty_count: &mut usize,
 ) {
-    let Some(rec) = doc.record(record_id) else {
-        return;
-    };
-    if rec.type_id == target_type_id {
+    if let Some((&coll_fid, rest)) = path.split_first() {
+        for &cid in cache.children_for(doc, record_id, coll_fid) {
+            collect_field_values_along_path(
+                doc,
+                cache,
+                cid,
+                target_field_id,
+                rest,
+                counts,
+                empty_count,
+            );
+        }
+    } else {
         let val = cache.eval_cell_as_value(doc, CellAddress::new(record_id, target_field_id));
         if val.is_null() {
             *empty_count += 1;
         } else {
             *counts.entry(distinct_key(&val)).or_insert(0) += 1;
-        }
-        return;
-    }
-    let Some(td) = doc.schema.type_def(rec.type_id) else {
-        return;
-    };
-    for f in td.list_fields() {
-        for &cid in cache.children_for(doc, record_id, f.id) {
-            collect_field_values_in_subtree(
-                doc,
-                cache,
-                cid,
-                target_type_id,
-                target_field_id,
-                counts,
-                empty_count,
-            );
         }
     }
 }
@@ -1043,6 +1098,78 @@ mod tests {
         assert_eq!(
             cache.subtotals[&(r0, total_fid)][0].value,
             Value::Number(Decimal::from_i64(1470))
+        );
+    }
+
+    #[test]
+    fn subtotal_keys_cleared_when_root_filtered_out_and_unrelated_edits_skip_grand_totals_d03() {
+        use nestor_core::{DataOp, Operation, UndoHistory};
+
+        let (mut doc, ids) = build_demo_document();
+        let mut history = UndoHistory::default();
+        let mut view = ViewState::new();
+        view.aggregations.insert(ids.item_qtde, vec![AggKind::Sum]);
+        view.aggregations.insert(ids.lote_val, vec![AggKind::Sum]);
+        view.filters.insert(
+            ids.item_qtde,
+            ColumnFilter {
+                condition: Some(FilterCondition {
+                    op: FilterOp::Ge,
+                    operand: "2".into(),
+                }),
+                show_empty_parents: false,
+                ..Default::default()
+            },
+        );
+        let mut cache = ViewCache::build(&doc, &view);
+        let r0 = doc.root_records[0];
+        assert!(cache.subtotals.contains_key(&(r0, ids.item_qtde)));
+        let base_recomputes = cache.grand_total_recompute_count;
+
+        // 1. Edição em campo não agregado/não filtrado não deve recalcular grand_totals
+        let inv_unrelated = history
+            .apply(
+                &mut doc,
+                Operation::Data(DataOp::SetCellValue {
+                    address: CellAddress::new(r0, ids.ped_cliente),
+                    value: Value::Text("Cliente Atualizado".into()),
+                }),
+                "Edit unrelated",
+            )
+            .unwrap();
+        let rep1 = cache.apply_invalidation(&doc, &view, &inv_unrelated);
+        assert!(rep1.affected_roots.is_empty());
+        assert_eq!(
+            cache.grand_total_recompute_count, base_recomputes,
+            "edição em campo não agregado/não filtrado não deve recalcular total geral"
+        );
+
+        // 2. Zerar item_qtde de todos os itens de r0 faz r0 sair do filtro e deve limpar subtotals de r0
+        let r0_items = doc.record(r0).unwrap().children(ids.ped_itens).to_vec();
+        for item_id in r0_items {
+            let inv = history
+                .apply(
+                    &mut doc,
+                    Operation::Data(DataOp::SetCellValue {
+                        address: CellAddress::new(item_id, ids.item_qtde),
+                        value: Value::Number(Decimal::from_i64(0)),
+                    }),
+                    "Zero qtde",
+                )
+                .unwrap();
+            cache.apply_invalidation(&doc, &view, &inv);
+        }
+        assert!(
+            !cache.visible_roots.contains(&r0),
+            "r0 deve sair da visão quando todos os itens falham o filtro"
+        );
+        assert!(
+            !cache.subtotals.contains_key(&(r0, ids.item_qtde)),
+            "chave de subtotal (r0, item_qtde) deve ser removida quando r0 sai da visão"
+        );
+        assert!(
+            !cache.subtotals.contains_key(&(r0, ids.lote_val)),
+            "chave de subtotal (r0, lote_val) de nível 3 também deve ser removida"
         );
     }
 }
