@@ -1066,4 +1066,104 @@ mod tests {
             EvalValue::Error(FormulaError::Num)
         );
     }
+
+    #[test]
+    fn cell_override_formula_updates_dag_dependents_and_locale_cache_i04() {
+        use nestor_core::{CellOverride, DataOp, Operation, UndoHistory};
+
+        let mut doc = Document::new_empty("OverrideDagTest");
+        let root_tid = doc.schema.root_type;
+        let in_f = FieldDef::scalar("Entrada", ScalarKind::Number);
+        let in_fid = in_f.id;
+        let a_f = FieldDef::scalar("A", ScalarKind::Number);
+        let a_fid = a_f.id;
+        let mut b_f = FieldDef::scalar("B", ScalarKind::Number);
+        let b_fid = b_f.id;
+        let mut c_f = FieldDef::scalar("C", ScalarKind::Text);
+        let c_fid = c_f.id;
+
+        {
+            let td = doc.schema.type_def_mut(root_tid).unwrap();
+            td.fields.push(in_f);
+            td.fields.push(a_f);
+            b_f.formula = Some(format!("=@F({}) + 10", a_fid.0));
+            c_f.formula = Some(format!("=(@F({}) / 4) & \"\"", a_fid.0));
+            td.fields.push(b_f);
+            td.fields.push(c_f);
+        }
+
+        let mut sub = RecordSubtree::new_empty(RecordId::new(), root_tid);
+        let r0 = sub.id;
+        sub.scalar_values
+            .insert(in_fid, Value::Number(Decimal::from_i64(5)));
+        doc.insert_subtree_at(None, 0, sub);
+
+        let mut hist = UndoHistory::new();
+        let cache = EvalCache::new(&doc);
+        let scope = AllRecordsScope;
+
+        // Define fórmula por célula em (r0, A) = Entrada * 2
+        let dag0 = cache.dag();
+        let comp = compile_user_formula(
+            "=[Entrada] * 2",
+            root_tid,
+            Some(a_fid),
+            &doc.schema,
+            &dag0,
+            FormulaLocale::PtBr,
+        )
+        .unwrap();
+        let inv1 = hist
+            .apply(
+                &mut doc,
+                Operation::Data(DataOp::SetCellOverride {
+                    address: CellAddress::new(r0, a_fid),
+                    override_val: CellOverride::Formula(comp.canonical),
+                }),
+                "Override A",
+            )
+            .unwrap();
+        cache.invalidate_on_change(&doc, &inv1);
+
+        assert_eq!(
+            cache.eval_cell(&doc, &scope, CellAddress::new(r0, a_fid), false),
+            EvalValue::Number(Decimal::from_i64(10))
+        );
+        assert_eq!(
+            cache.eval_cell(&doc, &scope, CellAddress::new(r0, b_fid), false),
+            EvalValue::Number(Decimal::from_i64(20))
+        );
+
+        // Edita [Entrada] de 5 -> 25; tanto (r0, A) quanto (r0, B) precisam atualizar!
+        let inv2 = hist
+            .apply(
+                &mut doc,
+                Operation::Data(DataOp::SetCellValue {
+                    address: CellAddress::new(r0, in_fid),
+                    value: Value::Number(Decimal::from_i64(25)),
+                }),
+                "Editar Entrada",
+            )
+            .unwrap();
+        cache.invalidate_on_change(&doc, &inv2);
+
+        assert_eq!(
+            cache.eval_cell(&doc, &scope, CellAddress::new(r0, a_fid), false),
+            EvalValue::Number(Decimal::from_i64(50))
+        );
+        assert_eq!(
+            cache.eval_cell(&doc, &scope, CellAddress::new(r0, b_fid), false),
+            EvalValue::Number(Decimal::from_i64(60))
+        );
+
+        // Troca de idioma (is_en false -> true) invalida cache de valores formatados/concatenados
+        assert_eq!(
+            cache.eval_cell(&doc, &scope, CellAddress::new(r0, c_fid), false),
+            EvalValue::Text("12,5".to_string())
+        );
+        assert_eq!(
+            cache.eval_cell(&doc, &scope, CellAddress::new(r0, c_fid), true),
+            EvalValue::Text("12.5".to_string())
+        );
+    }
 }

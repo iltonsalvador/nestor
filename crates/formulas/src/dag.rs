@@ -24,7 +24,7 @@ use crate::ast::{CompiledExpr, FieldRef, FormulaLocale};
 use crate::catalog::func_meta;
 use crate::parser::parse_formula;
 use crate::translate::compile_parsed_expr;
-use nestor_core::{FieldId, Schema, TypeId};
+use nestor_core::{CellOverride, Document, FieldId, Schema, TypeId};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Clone, Debug, Default)]
@@ -68,6 +68,45 @@ impl DependencyGraph {
                             graph.meta.insert(f.id, m);
                         }
                     }
+                }
+            }
+        }
+        graph
+    }
+
+    /// Constrói o grafo incluindo dependências originadas em fórmulas por célula (`doc.cell_overrides`).
+    #[must_use]
+    pub fn from_document(doc: &Document) -> Self {
+        let mut graph = Self::from_schema(&doc.schema);
+        for (addr, ovr) in &doc.cell_overrides {
+            let CellOverride::Formula(canon) = ovr else {
+                continue;
+            };
+            let Some(rec) = doc.record(addr.record_id) else {
+                continue;
+            };
+            if let Ok(parsed) = parse_formula(canon, FormulaLocale::Canonical) {
+                if let Ok(expr) = compile_parsed_expr(&parsed, rec.type_id, &doc.schema) {
+                    let m = analyze_expr(&expr, rec.type_id, &doc.schema);
+                    for &dep in &m.deps {
+                        graph
+                            .dependencies
+                            .entry(addr.field_id)
+                            .or_default()
+                            .insert(dep);
+                        graph
+                            .dependents
+                            .entry(dep)
+                            .or_default()
+                            .insert(addr.field_id);
+                    }
+                    let entry = graph.meta.entry(addr.field_id).or_default();
+                    entry.deps.extend(m.deps);
+                    entry.uses_visible_scope |= m.uses_visible_scope;
+                    entry.uses_sibling_position |= m.uses_sibling_position;
+                    entry.is_volatile |= m.is_volatile;
+                    entry.all_blocks.extend(m.all_blocks);
+                    entry.same_parent_blocks.extend(m.same_parent_blocks);
                 }
             }
         }

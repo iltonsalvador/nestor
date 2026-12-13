@@ -77,8 +77,10 @@ impl VisibilityScope for AllRecordsScope {
 struct EvalCacheState {
     dag: DependencyGraph,
     schema_built: bool,
+    last_is_en: Option<bool>,
     column_exprs: HashMap<FieldId, (TypeId, String, CompiledExpr)>,
     override_exprs: HashMap<CellAddress, (TypeId, String, CompiledExpr)>,
+    override_addrs: HashSet<CellAddress>,
     values: HashMap<CellAddress, EvalValue>,
     records_by_type: HashMap<TypeId, Vec<RecordId>>,
     lookup_indexes: HashMap<(TypeId, FieldId), HashMap<LookupKey, Vec<usize>>>,
@@ -92,8 +94,10 @@ impl Default for EvalCacheState {
         Self {
             dag: DependencyGraph::default(),
             schema_built: false,
+            last_is_en: None,
             column_exprs: HashMap::new(),
             override_exprs: HashMap::new(),
+            override_addrs: HashSet::new(),
             values: HashMap::new(),
             records_by_type: HashMap::new(),
             lookup_indexes: HashMap::new(),
@@ -131,7 +135,7 @@ impl EvalCache {
 
     pub fn rebuild_schema(&self, doc: &Document) {
         let mut st = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        st.dag = DependencyGraph::from_schema(&doc.schema);
+        st.dag = DependencyGraph::from_document(doc);
         st.column_exprs.clear();
         for (tid, td) in &doc.schema.types {
             for f in td.scalar_fields() {
@@ -145,6 +149,11 @@ impl EvalCache {
             }
         }
         st.override_exprs.clear();
+        st.override_addrs = doc
+            .cell_overrides
+            .iter()
+            .filter_map(|(a, o)| matches!(o, CellOverride::Formula(_)).then_some(*a))
+            .collect();
         st.values.clear();
         st.records_by_type.clear();
         st.lookup_indexes.clear();
@@ -207,6 +216,30 @@ impl EvalCache {
             for &fid in &inv.touched_fields {
                 st.lookup_indexes.retain(|(_, kfid), _| *kfid != fid);
             }
+        }
+
+        // Se alguma célula com fórmula por célula (`cell_overrides`) foi criada, alterada ou removida, atualiza o DAG.
+        let overrides_touched = if inv.touched_fields.is_empty() {
+            !inv.touched_records.is_empty()
+                && st
+                    .override_addrs
+                    .iter()
+                    .any(|a| inv.touched_records.contains(&a.record_id))
+        } else {
+            inv.touched_records.iter().any(|&rid| {
+                inv.touched_fields.iter().any(|&fid| {
+                    let addr = CellAddress::new(rid, fid);
+                    doc.cell_overrides.contains_key(&addr) || st.override_addrs.contains(&addr)
+                })
+            })
+        };
+        if overrides_touched {
+            st.dag = DependencyGraph::from_document(doc);
+            st.override_addrs = doc
+                .cell_overrides
+                .iter()
+                .filter_map(|(a, o)| matches!(o, CellOverride::Formula(_)).then_some(*a))
+                .collect();
         }
 
         let mut all_affected_fields: Vec<FieldId> = inv.touched_fields.clone();
@@ -350,7 +383,7 @@ impl EvalCache {
         // Fast path com read lock para células simples ou já cacheadas.
         {
             let st = self.inner.read().unwrap_or_else(|e| e.into_inner());
-            if st.schema_built {
+            if st.schema_built && st.last_is_en == Some(is_en) {
                 if let Some(cached) = st.values.get(&addr) {
                     return cached.clone();
                 }
@@ -367,6 +400,11 @@ impl EvalCache {
             drop(st);
             self.rebuild_schema(doc);
             st = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        }
+        if st.last_is_en != Some(is_en) {
+            st.values.clear();
+            st.lookup_indexes.clear();
+            st.last_is_en = Some(is_en);
         }
         let mut stack = Vec::with_capacity(8);
         eval_cell_inner(&mut st, doc, scope, addr, is_en, &mut stack)
@@ -392,9 +430,22 @@ fn eval_cell_inner(
                     .record(addr.record_id)
                     .map(|r| r.type_id)
                     .unwrap_or(doc.schema.root_type);
-                let expr = if let Some((_, cached_canon, ex)) = st.override_exprs.get(&addr) {
-                    if cached_canon == canon {
-                        ex.clone()
+                let expr =
+                    if let Some((cached_tid, cached_canon, ex)) = st.override_exprs.get(&addr) {
+                        if *cached_tid == rec_tid && cached_canon == canon {
+                            if let Some(cached) = st.values.get(&addr) {
+                                return cached.clone();
+                            }
+                            ex.clone()
+                        } else {
+                            let compiled = parse_formula(canon, FormulaLocale::Canonical)
+                                .ok()
+                                .and_then(|p| compile_parsed_expr(&p, rec_tid, &doc.schema).ok())
+                                .unwrap_or(CompiledExpr::Error(FormulaError::Value));
+                            st.override_exprs
+                                .insert(addr, (rec_tid, canon.clone(), compiled.clone()));
+                            compiled
+                        }
                     } else {
                         let compiled = parse_formula(canon, FormulaLocale::Canonical)
                             .ok()
@@ -403,19 +454,11 @@ fn eval_cell_inner(
                         st.override_exprs
                             .insert(addr, (rec_tid, canon.clone(), compiled.clone()));
                         compiled
-                    }
-                } else {
-                    let compiled = parse_formula(canon, FormulaLocale::Canonical)
-                        .ok()
-                        .and_then(|p| compile_parsed_expr(&p, rec_tid, &doc.schema).ok())
-                        .unwrap_or(CompiledExpr::Error(FormulaError::Value));
-                    st.override_exprs
-                        .insert(addr, (rec_tid, canon.clone(), compiled.clone()));
-                    compiled
-                };
+                    };
                 stack.push(addr);
                 let val = eval_expr(st, doc, scope, addr.record_id, &expr, is_en, stack);
                 stack.pop();
+                st.values.insert(addr, val.clone());
                 return val;
             }
         }
