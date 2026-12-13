@@ -4218,10 +4218,14 @@ fn draw_undo_toast(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette, body
     let Some(toast) = app.undo_toast.clone() else {
         return;
     };
-    if toast.created_at.elapsed().as_secs_f32() > 6.5 {
+    let elapsed = toast.created_at.elapsed().as_secs_f32();
+    if elapsed > 6.5 {
         app.undo_toast = None;
         return;
     }
+    ctx.request_repaint_after(std::time::Duration::from_secs_f32(
+        (6.5 - elapsed).max(0.01),
+    ));
     let anchor = egui::pos2(
         body_rect.center().x - 170.0,
         (body_rect.bottom() - 48.0).max(body_rect.top() + 8.0),

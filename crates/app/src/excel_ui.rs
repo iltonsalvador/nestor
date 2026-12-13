@@ -116,7 +116,9 @@ pub struct ExcelImportWizardState {
     pub merge_dup_doc: MergeDuplicateDocPolicy,
     pub merge_delete_confirmed: bool,
     pub merge_keys_seeded: bool,
-    pub merge_preview_cache: Option<MergeOutcome>,
+    pub merge_preview_cache: Option<Result<MergeOutcome, String>>,
+    pub merge_preview_loading: bool,
+    pub merge_preview_rx: Option<mpsc::Receiver<Result<MergeOutcome, String>>>,
     pub highlight_merge_changes: bool,
     pub error_policy: ImportErrorPolicy,
     pub create_backup: bool,
@@ -224,6 +226,8 @@ impl ExcelImportWizardState {
             merge_delete_confirmed: false,
             merge_keys_seeded: false,
             merge_preview_cache: None,
+            merge_preview_loading: false,
+            merge_preview_rx: None,
             highlight_merge_changes: true,
             error_policy: ImportErrorPolicy::AbortAll,
             create_backup: true,
@@ -281,7 +285,7 @@ impl ExcelImportWizardState {
         self.merge_cols.clear();
         self.merge_keys.clear();
         self.merge_keys_seeded = false;
-        self.merge_preview_cache = None;
+        self.clear_merge_preview();
         self.multi_specs.clear();
         self.multi_previews.clear();
         self.active_multi_col_tab = 0;
@@ -289,6 +293,12 @@ impl ExcelImportWizardState {
         self.multi_link_index.clear();
         self.multi_link_summaries.clear();
         self.multi_col_options.clear();
+    }
+
+    fn clear_merge_preview(&mut self) {
+        self.merge_preview_cache = None;
+        self.merge_preview_loading = false;
+        self.merge_preview_rx = None;
     }
 
     fn refresh_doc_caches(&mut self, doc: &Document) {
@@ -492,6 +502,11 @@ fn draw_import_wizard(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
     };
     wiz.refresh_doc_caches(&app.document);
 
+    poll_merge_preview(&mut wiz);
+    if wiz.merge_preview_loading {
+        ctx.request_repaint_after(std::time::Duration::from_millis(80));
+    }
+
     let mut origin_loaded: Option<Result<PreparedOriginData, String>> = None;
     let mut finished_new: Option<Result<ExcelImportReport, ImportExportError>> = None;
     let mut finished_append: Option<Result<AppendImportOutcome, ImportExportError>> = None;
@@ -653,15 +668,16 @@ fn draw_import_wizard(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
     if wiz.step == ExcelImportStep::Preview
         && wiz.mode == ExcelImportMode::Merge
         && wiz.merge_preview_cache.is_none()
+        && !wiz.merge_preview_loading
     {
-        wiz.merge_preview_cache = build_single_merge_outcome(
-            &wiz,
+        start_merge_preview_worker(
+            &mut wiz,
             &app.document,
             &currency_sym,
             is_en,
             &ex.invalid_source,
-        )
-        .ok();
+            ctx,
+        );
     }
 
     let wt = WizardTheme::from_palette(pal);
@@ -985,7 +1001,7 @@ fn draw_import_wizard(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
                             );
                         }
                     }
-                    wiz.merge_preview_cache = None;
+                    wiz.clear_merge_preview();
                 } else if wiz.is_multi() && wiz.mode == ExcelImportMode::AppendCurrent {
                     for sp in &mut wiz.multi_specs {
                         if sp.append_columns.is_empty() {
@@ -1161,15 +1177,18 @@ fn compute_import_footer_state<'a>(
                 && !wiz.merge_delete_confirmed;
             let block_abort_errors = wiz.mode == ExcelImportMode::Merge
                 && wiz.error_policy == ImportErrorPolicy::AbortAll
-                && wiz
-                    .merge_preview_cache
-                    .as_ref()
-                    .is_some_and(|m| m.error_count > 0);
+                && matches!(
+                    wiz.merge_preview_cache.as_ref(),
+                    Some(Ok(m)) if m.error_count > 0
+                );
+            let waiting_merge_preview = wiz.mode == ExcelImportMode::Merge
+                && (wiz.merge_preview_loading
+                    || matches!(wiz.merge_preview_cache.as_ref(), Some(Err(_))));
             (
                 Some(ex.back.as_str()),
                 Some(ex.cancel.as_str()),
                 Some(ex.finish_import.as_str()),
-                can_start && !block_merge_delete && !block_abort_errors,
+                can_start && !block_merge_delete && !block_abort_errors && !waiting_merge_preview,
             )
         }
         ExcelImportStep::Running => (None, Some(ex.cancel.as_str()), None, false),
@@ -4164,8 +4183,8 @@ fn draw_destination_step_body(
                     .doc_block_options
                     .iter()
                     .find(|(tid, _)| *tid == wiz.target_type)
-                    .map(|(_, l)| l.as_str())
-                    .unwrap_or("-");
+                    .map(|(_, l)| l.clone())
+                    .unwrap_or_else(|| "-".to_string());
                 ui.horizontal_wrapped(|ui| {
                     draw_source_mono_badge(ui, &badge, wt, pal);
                     let mut next_tid: Option<TypeId> = None;
@@ -4173,7 +4192,7 @@ fn draw_destination_step_body(
                         ui,
                         "xl_merge_target_block",
                         Some(&ex.card_block_prefix),
-                        cur_label,
+                        &cur_label,
                         280.0,
                         wt,
                         pal,
@@ -4194,7 +4213,7 @@ fn draw_destination_step_body(
                         wiz.merge_cols.clear();
                         wiz.merge_keys.clear();
                         wiz.merge_keys_seeded = false;
-                        wiz.merge_preview_cache = None;
+                        wiz.clear_merge_preview();
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let key_cnt = wiz.merge_keys.len();
@@ -4210,6 +4229,7 @@ fn draw_destination_step_body(
                 wiz.refresh_doc_caches(doc);
 
                 // Camada 2: Chaves de correspondência como pílulas estilizadas
+                let mut clear_preview = false;
                 if let Some(prev) = &wiz.preview {
                     let target_fields = wiz
                         .cached_target_fields
@@ -4227,7 +4247,7 @@ fn draw_destination_step_body(
                             if wiz_checkbox_pill(ui, &mut checked, &c.source_name, wt, pal)
                                 .changed()
                             {
-                                wiz.merge_preview_cache = None;
+                                clear_preview = true;
                                 if checked {
                                     let matched_fid =
                                         if c.source_name.trim().eq_ignore_ascii_case("uid") {
@@ -4295,12 +4315,15 @@ fn draw_destination_step_body(
                                     );
                                     if next_tf != wiz.merge_keys[pi].target_field {
                                         wiz.merge_keys[pi].target_field = next_tf;
-                                        wiz.merge_preview_cache = None;
+                                        clear_preview = true;
                                     }
                                 }
                             }
                         }
                     });
+                }
+                if clear_preview {
+                    wiz.clear_merge_preview();
                 }
 
                 // Camada 3: 4 dropdowns de política alinhados em grade
@@ -4357,7 +4380,7 @@ fn draw_destination_step_body(
                         );
                         if next_pol != wiz.merge_existing_policy {
                             wiz.merge_existing_policy = next_pol;
-                            wiz.merge_preview_cache = None;
+                            wiz.clear_merge_preview();
                         }
                     });
 
@@ -4387,7 +4410,7 @@ fn draw_destination_step_body(
                         });
                         if next_pol != wiz.merge_new_policy {
                             wiz.merge_new_policy = next_pol;
-                            wiz.merge_preview_cache = None;
+                            wiz.clear_merge_preview();
                         }
                     });
 
@@ -4421,7 +4444,7 @@ fn draw_destination_step_body(
                                 wiz.create_backup = true;
                                 wiz.merge_delete_confirmed = false;
                             }
-                            wiz.merge_preview_cache = None;
+                            wiz.clear_merge_preview();
                         }
                     });
 
@@ -5588,7 +5611,18 @@ fn draw_preview_step_body(
             });
         }
     } else if wiz.mode == ExcelImportMode::Merge {
-        if let Some(m) = wiz.merge_preview_cache.clone() {
+        if wiz.merge_preview_loading {
+            draw_wizard_card(ui, wt, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(&ex.loading_sources);
+                });
+            });
+        } else if let Some(Err(err_msg)) = &wiz.merge_preview_cache {
+            draw_wizard_card(ui, wt, |ui| {
+                draw_info_banner(ui, err_msg, true, wt, pal);
+            });
+        } else if let Some(Ok(m)) = wiz.merge_preview_cache.clone() {
             draw_wizard_card(ui, wt, |ui| {
                 let summary_txt = fmt3(&ex.merge_summary_fmt, m.inserted, m.updated, m.deleted)
                     .replace("{3}", &m.error_count.to_string());
@@ -6428,7 +6462,7 @@ fn open_parent_folder(path: &Path) {
 
 fn switch_append_to_merge(wiz: &mut ExcelImportWizardState, doc: &Document) {
     wiz.mode = ExcelImportMode::Merge;
-    wiz.merge_preview_cache = None;
+    wiz.clear_merge_preview();
     if let Some(prev) = &wiz.preview {
         wiz.merge_cols = build_merge_column_configs(doc, wiz.target_type, &prev.columns, None);
         if let Some(mi) = wiz.dup_check_col_idx {
@@ -6446,6 +6480,62 @@ fn switch_append_to_merge(wiz: &mut ExcelImportWizardState, doc: &Document) {
         }
     }
     wiz.step = ExcelImportStep::Destination;
+}
+
+fn poll_merge_preview(wiz: &mut ExcelImportWizardState) {
+    let mut ready = None;
+    if let Some(rx) = &wiz.merge_preview_rx {
+        while let Ok(res) = rx.try_recv() {
+            ready = Some(res);
+        }
+    }
+    if let Some(res) = ready {
+        wiz.merge_preview_cache = Some(res);
+        wiz.merge_preview_loading = false;
+        wiz.merge_preview_rx = None;
+    }
+}
+
+fn start_merge_preview_worker(
+    wiz: &mut ExcelImportWizardState,
+    doc: &Document,
+    currency_sym: &str,
+    is_en: bool,
+    invalid_source_msg: &str,
+    ctx: &egui::Context,
+) {
+    let Some(spec) = build_single_merge_spec(wiz) else {
+        wiz.merge_preview_cache = Some(Err(invalid_source_msg.to_string()));
+        wiz.merge_preview_loading = false;
+        wiz.merge_preview_rx = None;
+        return;
+    };
+    let (tx, rx) = mpsc::channel();
+    wiz.merge_preview_rx = Some(rx);
+    wiz.merge_preview_loading = true;
+
+    let doc_clone = doc.clone();
+    let path = wiz.file_path.clone();
+    let err_pol = wiz.error_policy;
+    let curr = currency_sym.to_string();
+    let ctx_clone = ctx.clone();
+
+    std::thread::spawn(move || {
+        let cancel = AtomicBool::new(false);
+        let res = build_merge_import_plan(
+            &doc_clone,
+            &path,
+            &[spec],
+            err_pol,
+            &curr,
+            is_en,
+            &|_, _| {},
+            &cancel,
+        )
+        .map_err(|e| e.to_string());
+        let _ = tx.send(res);
+        ctx_clone.request_repaint();
+    });
 }
 
 fn build_single_merge_spec(wiz: &ExcelImportWizardState) -> Option<MergeSourceSpec> {
@@ -6469,29 +6559,6 @@ fn build_single_merge_spec(wiz: &ExcelImportWizardState) -> Option<MergeSourceSp
         replace_all_formulas: wiz.replace_all_formulas,
         columns: wiz.merge_cols.clone(),
     })
-}
-
-fn build_single_merge_outcome(
-    wiz: &ExcelImportWizardState,
-    doc: &Document,
-    currency_sym: &str,
-    is_en: bool,
-    invalid_source_msg: &str,
-) -> Result<MergeOutcome, ImportExportError> {
-    let Some(spec) = build_single_merge_spec(wiz) else {
-        return Err(ImportExportError::Excel(invalid_source_msg.to_string()));
-    };
-    let cancel = AtomicBool::new(false);
-    build_merge_import_plan(
-        doc,
-        &wiz.file_path,
-        &[spec],
-        wiz.error_policy,
-        currency_sym,
-        is_en,
-        &|_, _| {},
-        &cancel,
-    )
 }
 
 fn start_merge_worker(
@@ -6834,5 +6901,55 @@ mod tests {
         assert!(!app.status_message.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_preview_caches_error_without_retrying_and_loads_in_background_d05() {
+        let app = EditorApp::new_with_prefs(
+            Locale::PtBr,
+            crate::prefs::UserPrefs::default(),
+            crate::prefs::AppSessionState::default(),
+            None,
+        );
+        let root_tid = app.document.schema.root_type;
+        let dummy_source = ExcelSourceInfo {
+            source: ExcelSourceRef {
+                kind: nestor_import_export::ExcelSourceKind::Sheet,
+                sheet_name: "Plan1".to_string(),
+                table_name: None,
+                display_name: "Plan1".to_string(),
+            },
+            used_rows: 1,
+            used_cols: 1,
+            first_row_1based: 1,
+            first_col_1based: 1,
+        };
+        let mut wiz = ExcelImportWizardState::new(
+            PathBuf::from("/tmp/nao_existe_d05_test.xlsx"),
+            vec![dummy_source],
+            root_tid,
+            None,
+        );
+        wiz.mode = ExcelImportMode::Merge;
+        wiz.step = ExcelImportStep::Preview;
+
+        let ctx = egui::Context::default();
+        start_merge_preview_worker(&mut wiz, &app.document, "R$", false, "Fonte inválida", &ctx);
+        assert!(wiz.merge_preview_loading);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while wiz.merge_preview_loading && std::time::Instant::now() < deadline {
+            poll_merge_preview(&mut wiz);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        assert!(!wiz.merge_preview_loading);
+        assert!(
+            matches!(wiz.merge_preview_cache, Some(Err(_))),
+            "falha de prévia deve ficar cacheada em Some(Err(_)) em vez de None"
+        );
+        wiz.clear_merge_preview();
+        assert!(wiz.merge_preview_cache.is_none());
+        assert!(!wiz.merge_preview_loading);
     }
 }

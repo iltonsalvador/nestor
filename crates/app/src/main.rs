@@ -130,6 +130,13 @@ impl eframe::App for NestorApplication {
                 self.pending_state_save_at = Some(std::time::Instant::now());
             }
         }
+        self.app.poll_background_tasks();
+        if self.app.has_background_tasks() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        }
+        if close_requested {
+            self.app.flush_background_tasks();
+        }
         if close_requested
             || self
                 .pending_state_save_at
@@ -137,6 +144,9 @@ impl eframe::App for NestorApplication {
         {
             self.app.save_session_state();
             self.pending_state_save_at = None;
+        } else if let Some(t) = self.pending_state_save_at {
+            let rem = std::time::Duration::from_millis(500).saturating_sub(t.elapsed());
+            ctx.request_repaint_after(rem.max(std::time::Duration::from_millis(16)));
         }
         ctx.input(|i| {
             if let Some(file) = i.raw.dropped_files.first() {

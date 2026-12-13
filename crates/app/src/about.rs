@@ -295,12 +295,18 @@ pub fn draw_about_window(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette
                         });
 
                         if let Some(ts) = app.about_copied_flash {
-                            if ts.elapsed().as_secs_f32() < 2.5 {
+                            let elapsed = ts.elapsed().as_secs_f32();
+                            if elapsed < 2.5 {
+                                ctx.request_repaint_after(std::time::Duration::from_secs_f32(
+                                    (2.5 - elapsed).max(0.01),
+                                ));
                                 ui.label(
                                     egui::RichText::new(&t.dialogs.about_copied_msg)
                                         .size(pal.fonts.small)
                                         .color(pal.text_accent),
                                 );
+                            } else {
+                                app.about_copied_flash = None;
                             }
                         }
 
