@@ -217,7 +217,7 @@ pub fn draw_title_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
             &t.title_bar.about_tooltip,
             about_normal,
             hover_fill,
-            false,
+            true,
         )
         .clicked()
         {
@@ -269,7 +269,12 @@ fn title_icon_btn(
     hover_fill: egui::Color32,
     enabled: bool,
 ) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
     let fill = if !enabled {
         egui::Color32::from_rgba_unmultiplied(255, 255, 255, 14)
     } else if resp.hovered() || resp.is_pointer_button_down_on() {

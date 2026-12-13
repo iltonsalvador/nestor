@@ -2825,6 +2825,9 @@ impl EditorApp {
             || self.formula_help.is_some()
             || self.dialog.is_some()
             || self.show_about
+            || self.excel_import.is_some()
+            || self.excel_export.is_some()
+            || self.show_import_history
     }
 
     pub fn close_all_popovers(&mut self) {
@@ -5128,5 +5131,100 @@ mod tests {
             .expect_err("mandatory backup failure must return Err, not None");
         assert!(!app.format_store_error(&err).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wizard_and_history_block_grid_shortcuts_via_has_open_overlay_i08() {
+        let mut app = EditorApp::new_with_prefs(
+            Locale::PtBr,
+            UserPrefs::default(),
+            AppSessionState::default(),
+            None,
+        );
+        let (demo_doc, ids) = build_demo_document();
+        app.document = demo_doc;
+        app.rebuild_view_and_layout();
+        app.select_first_cell();
+        let initial_target = app.active_target.clone();
+        let r0 = app.document.root_records[0];
+        let before_val = app
+            .document
+            .record(r0)
+            .unwrap()
+            .get_scalar(ids.ped_cliente)
+            .clone();
+        assert!(!before_val.is_null());
+
+        // Simula uma edição anterior na pilha de undo
+        app.apply_op(
+            Operation::Data(DataOp::SetCellValue {
+                address: CellAddress::new(r0, ids.ped_cliente),
+                value: Value::Text("EditadoAntes".into()),
+            }),
+            "Edit",
+        );
+        assert!(app.history.can_undo());
+
+        // Abre o assistente de importação Excel -> has_open_overlay precisa ser true
+        app.excel_import = Some(crate::excel_ui::ExcelImportWizardState::new(
+            PathBuf::from("dummy.xlsx"),
+            Vec::new(),
+            ids.root_type,
+            None,
+        ));
+        assert!(app.has_open_overlay());
+
+        // Dispara Delete, Ctrl+Z e ArrowDown em quadro headless sobre draw_grid
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1000.0, 600.0),
+            )),
+            events: vec![
+                egui::Event::Key {
+                    key: egui::Key::Delete,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Key {
+                    key: egui::Key::Z,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::CTRL,
+                },
+                egui::Event::Key {
+                    key: egui::Key::ArrowDown,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let pal = app.palette(&ctx);
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::grid_widget::draw_grid(ui, &mut app, &pal);
+            });
+        });
+
+        assert_eq!(
+            app.document.record(r0).unwrap().get_scalar(ids.ped_cliente),
+            &Value::Text("EditadoAntes".into()),
+            "Delete/Ctrl+Z não devem alterar a grade quando assistente estiver aberto"
+        );
+        assert_eq!(
+            app.active_target, initial_target,
+            "ArrowDown não deve mover a seleção da grade quando assistente estiver aberto"
+        );
+
+        app.excel_import = None;
+        app.show_import_history = true;
+        assert!(app.has_open_overlay());
     }
 }

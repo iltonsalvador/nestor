@@ -5663,7 +5663,12 @@ fn draw_preview_step_body(
                                     sep,
                                     app.locale,
                                 );
-                                let _ = std::fs::write(sp, csv);
+                                if let Err(err) = std::fs::write(sp, csv) {
+                                    let msg =
+                                        app.format_store_error(&nestor_store::StoreError::Io(err));
+                                    wiz.error = Some(msg.clone());
+                                    app.error_banner = Some(msg);
+                                }
                             }
                         }
                     });
@@ -5804,7 +5809,12 @@ fn draw_done_step_body(
                                     ','
                                 };
                                 let csv = merge_diffs_to_csv_localized(&m.diffs, sep, app.locale);
-                                let _ = std::fs::write(sp, csv);
+                                if let Err(err) = std::fs::write(sp, csv) {
+                                    let msg =
+                                        app.format_store_error(&nestor_store::StoreError::Io(err));
+                                    wiz.error = Some(msg.clone());
+                                    app.error_banner = Some(msg);
+                                }
                             }
                         }
                         if !m.validation_errors.is_empty()
@@ -5826,7 +5836,12 @@ fn draw_done_step_body(
                                     sep,
                                     app.locale,
                                 );
-                                let _ = std::fs::write(sp, csv);
+                                if let Err(err) = std::fs::write(sp, csv) {
+                                    let msg =
+                                        app.format_store_error(&nestor_store::StoreError::Io(err));
+                                    wiz.error = Some(msg.clone());
+                                    app.error_banner = Some(msg);
+                                }
                             }
                         }
                         if app.history.can_undo()
@@ -5889,7 +5904,11 @@ fn draw_done_step_body(
                         .add_filter("JSON", &["json"])
                         .save_file()
                     {
-                        let _ = std::fs::write(jp, raw);
+                        if let Err(err) = std::fs::write(jp, raw) {
+                            let msg = app.format_store_error(&nestor_store::StoreError::Io(err));
+                            wiz.error = Some(msg.clone());
+                            app.error_banner = Some(msg);
+                        }
                     }
                 }
             }
