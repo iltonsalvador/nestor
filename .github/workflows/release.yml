@@ -112,6 +112,17 @@ jobs:
       - name: Test workspace
         run: cargo test --workspace --locked
 
+      - name: Install audit tools
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,cargo-audit
+
+      - name: Cargo Deny
+        run: cargo deny check
+
+      - name: Cargo Audit
+        run: cargo audit
+
   build:
     needs: verify
     strategy:
