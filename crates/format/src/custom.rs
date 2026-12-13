@@ -111,31 +111,35 @@ pub fn validate_custom_format(canonical: &str) -> Result<(), CustomFormatError> 
 ///
 /// Literais entre aspas ficam intactos; apenas tokens fora de aspas (`aaaa`, cores,
 /// separadores vizinhos a `0`/`#`/`?`) são normalizados.
+fn uses_a_year_token(locale: Locale) -> bool {
+    matches!(locale, Locale::PtBr | Locale::Es | Locale::Fr)
+}
+
 #[must_use]
 pub fn localized_to_canonical(localized: &str, locale: NumberLocale) -> String {
-    let is_pt = locale.decimal_sep == ',';
-    if !is_pt {
+    let swap_sep = locale.decimal_sep == ',';
+    if !swap_sep && !uses_a_year_token(locale.locale) {
         return localized.to_string();
     }
-    // Transforma tokens fora de aspas: ',' <-> '.', [Vermelho] -> [Red], aaaa -> yyyy.
-    transform_tokens(localized, true)
+    transform_tokens(localized, true, swap_sep, locale.locale)
 }
 
 /// Converte código canônico (salvo no .eda) para exibição/edição no idioma atual.
 #[must_use]
 pub fn canonical_to_localized(canonical: &str, locale: NumberLocale) -> String {
-    let is_pt = locale.decimal_sep == ',';
-    if !is_pt {
+    let swap_sep = locale.decimal_sep == ',';
+    if !swap_sep && !uses_a_year_token(locale.locale) {
         return canonical.to_string();
     }
-    transform_tokens(canonical, false)
+    transform_tokens(canonical, false, swap_sep, locale.locale)
 }
 
-fn transform_tokens(src: &str, to_canonical: bool) -> String {
+fn transform_tokens(src: &str, to_canonical: bool, swap_sep: bool, locale: Locale) -> String {
     let mut out = String::with_capacity(src.len() + 8);
     let chars: Vec<char> = src.chars().collect();
     let mut i = 0usize;
     let mut in_quotes = false;
+    let year_uses_a = uses_a_year_token(locale);
     while i < chars.len() {
         let ch = chars[i];
         if ch == '"' {
@@ -152,7 +156,7 @@ fn transform_tokens(src: &str, to_canonical: bool) -> String {
         if ch == '[' {
             if let Some(end_rel) = chars[i..].iter().position(|&c| c == ']') {
                 let inner: String = chars[i + 1..i + end_rel].iter().collect();
-                let mapped = map_bracket_token(&inner, to_canonical);
+                let mapped = map_bracket_token(&inner, to_canonical, swap_sep, locale);
                 out.push('[');
                 out.push_str(&mapped);
                 out.push(']');
@@ -160,20 +164,24 @@ fn transform_tokens(src: &str, to_canonical: bool) -> String {
                 continue;
             }
         }
-        // Em datas: aaaa <-> yyyy, aa <-> yy fora de aspas.
-        if to_canonical && (ch == 'a' || ch == 'A') {
-            out.push(if ch == 'A' { 'Y' } else { 'y' });
-            i += 1;
-            continue;
-        }
-        if !to_canonical && (ch == 'y' || ch == 'Y') {
-            out.push(if ch == 'Y' { 'A' } else { 'a' });
-            i += 1;
-            continue;
+        // Em datas (PT/ES/FR): aaaa <-> yyyy, aa <-> yy fora de aspas (preservando am/pm).
+        if year_uses_a {
+            let next_ampm = chars
+                .get(i + 1)
+                .is_some_and(|c| matches!(c.to_ascii_lowercase(), 'm' | 'p'));
+            if to_canonical && (ch == 'a' || ch == 'A') && !next_ampm {
+                out.push(if ch == 'A' { 'Y' } else { 'y' });
+                i += 1;
+                continue;
+            }
+            if !to_canonical && (ch == 'y' || ch == 'Y') {
+                out.push(if ch == 'Y' { 'A' } else { 'a' });
+                i += 1;
+                continue;
+            }
         }
         // Separadores numéricos entre marcadores #, 0, ? (ou dentro de números).
-        let is_num_neighbor = prev_is_num_token(&chars, i) || next_is_num_token(&chars, i);
-        if is_num_neighbor {
+        if swap_sep && (prev_is_num_token(&chars, i) || next_is_num_token(&chars, i)) {
             if ch == ',' {
                 out.push('.');
                 i += 1;
@@ -199,45 +207,101 @@ fn next_is_num_token(chars: &[char], idx: usize) -> bool {
     idx + 1 < chars.len() && matches!(chars[idx + 1], '0' | '#' | '?')
 }
 
-fn map_bracket_token(inner: &str, to_canonical: bool) -> String {
+fn localized_color_name(canon_lower: &str, locale: Locale) -> Option<&'static str> {
+    Some(match (locale, canon_lower) {
+        (Locale::PtBr, "red") => "Vermelho",
+        (Locale::PtBr, "green") => "Verde",
+        (Locale::PtBr, "blue") => "Azul",
+        (Locale::PtBr, "gray" | "grey") => "Cinza",
+        (Locale::PtBr, "yellow") => "Amarelo",
+        (Locale::PtBr, "black") => "Preto",
+        (Locale::PtBr, "white") => "Branco",
+        (Locale::PtBr, "cyan") => "Ciano",
+        (Locale::Es, "red") => "Rojo",
+        (Locale::Es, "green") => "Verde",
+        (Locale::Es, "blue") => "Azul",
+        (Locale::Es, "gray" | "grey") => "Gris",
+        (Locale::Es, "yellow") => "Amarillo",
+        (Locale::Es, "black") => "Negro",
+        (Locale::Es, "white") => "Blanco",
+        (Locale::Es, "cyan") => "Cian",
+        (Locale::Fr, "red") => "Rouge",
+        (Locale::Fr, "green") => "Vert",
+        (Locale::Fr, "blue") => "Bleu",
+        (Locale::Fr, "gray" | "grey") => "Gris",
+        (Locale::Fr, "yellow") => "Jaune",
+        (Locale::Fr, "black") => "Noir",
+        (Locale::Fr, "white") => "Blanc",
+        (Locale::Fr, "cyan") => "Cyan",
+        (_, "red") => "Red",
+        (_, "green") => "Green",
+        (_, "blue") => "Blue",
+        (_, "gray" | "grey") => "Gray",
+        (_, "yellow") => "Yellow",
+        (_, "black") => "Black",
+        (_, "white") => "White",
+        (_, "cyan") => "Cyan",
+        _ => return None,
+    })
+}
+
+fn canonical_color_from_localized(low: &str, locale: Locale) -> Option<&'static str> {
+    match locale {
+        Locale::PtBr => match low {
+            "vermelho" => Some("Red"),
+            "verde" => Some("Green"),
+            "azul" => Some("Blue"),
+            "cinza" => Some("Gray"),
+            "amarelo" => Some("Yellow"),
+            "preto" => Some("Black"),
+            "branco" => Some("White"),
+            "ciano" => Some("Cyan"),
+            _ => None,
+        },
+        Locale::Es => match low {
+            "rojo" => Some("Red"),
+            "verde" => Some("Green"),
+            "azul" => Some("Blue"),
+            "gris" => Some("Gray"),
+            "amarillo" => Some("Yellow"),
+            "negro" => Some("Black"),
+            "blanco" => Some("White"),
+            "cian" => Some("Cyan"),
+            _ => None,
+        },
+        Locale::Fr => match low {
+            "rouge" => Some("Red"),
+            "vert" => Some("Green"),
+            "bleu" => Some("Blue"),
+            "gris" => Some("Gray"),
+            "jaune" => Some("Yellow"),
+            "noir" => Some("Black"),
+            "blanc" => Some("White"),
+            "cyan" => Some("Cyan"),
+            _ => None,
+        },
+        Locale::En | Locale::ZhCn => None,
+    }
+}
+
+fn map_bracket_token(inner: &str, to_canonical: bool, swap_sep: bool, locale: Locale) -> String {
     let low = inner.trim().to_ascii_lowercase();
     if to_canonical {
-        match low.as_str() {
-            "vermelho" => "Red".to_string(),
-            "verde" => "Green".to_string(),
-            "azul" => "Blue".to_string(),
-            "cinza" => "Gray".to_string(),
-            "amarelo" => "Yellow".to_string(),
-            "preto" => "Black".to_string(),
-            "branco" => "White".to_string(),
-            "ciano" => "Cyan".to_string(),
-            _ => {
-                // Se for condição tipo [>1000,5], normaliza vírgula para ponto.
-                if low.starts_with('>') || low.starts_with('<') || low.starts_with('=') {
-                    inner.replace(',', ".")
-                } else {
-                    inner.to_string()
-                }
-            }
+        if let Some(canon) = canonical_color_from_localized(&low, locale) {
+            return canon.to_string();
         }
+        if swap_sep && (low.starts_with('>') || low.starts_with('<') || low.starts_with('=')) {
+            return inner.replace(',', ".");
+        }
+        inner.to_string()
     } else {
-        match low.as_str() {
-            "red" => "Vermelho".to_string(),
-            "green" => "Verde".to_string(),
-            "blue" => "Azul".to_string(),
-            "gray" | "grey" => "Cinza".to_string(),
-            "yellow" => "Amarelo".to_string(),
-            "black" => "Preto".to_string(),
-            "white" => "Branco".to_string(),
-            "cyan" => "Ciano".to_string(),
-            _ => {
-                if low.starts_with('>') || low.starts_with('<') || low.starts_with('=') {
-                    inner.replace('.', ",")
-                } else {
-                    inner.to_string()
-                }
-            }
+        if let Some(loc_name) = localized_color_name(&low, locale) {
+            return loc_name.to_string();
         }
+        if swap_sep && (low.starts_with('>') || low.starts_with('<') || low.starts_with('=')) {
+            return inner.replace('.', ",");
+        }
+        inner.to_string()
     }
 }
 
@@ -969,5 +1033,40 @@ mod tests {
 
         let zero = apply_custom_format(&Value::Number(Decimal::ZERO), canon, NumberLocale::PT_BR);
         assert_eq!(zero.text, "Zero");
+    }
+
+    #[test]
+    fn custom_format_token_localization_depends_on_locale_not_decimal_sep_l05() {
+        // Locale::En com decimal_sep = ',' deve trocar separadores numéricos, mas manter [Red] e yyyy em inglês.
+        let en_comma = NumberLocale {
+            decimal_sep: ',',
+            thousands_sep: '.',
+            locale: Locale::En,
+        };
+        assert_eq!(
+            canonical_to_localized("[Red]#,##0.00;yyyy-mm-dd", en_comma),
+            "[Red]#.##0,00;yyyy-mm-dd"
+        );
+        assert_eq!(
+            localized_to_canonical("[Red]#.##0,00;yyyy-mm-dd", en_comma),
+            "[Red]#,##0.00;yyyy-mm-dd"
+        );
+
+        // Locale::Es e Locale::Fr localizam nomes de cores e ano conforme seu próprio idioma.
+        let es = NumberLocale::from_locale(Locale::Es);
+        let loc_es = canonical_to_localized("[Red]#,##0.00;yyyy-mm-dd", es);
+        assert_eq!(loc_es, "[Rojo]#.##0,00;aaaa-mm-dd");
+        assert_eq!(
+            localized_to_canonical(&loc_es, es),
+            "[Red]#,##0.00;yyyy-mm-dd"
+        );
+
+        let fr = NumberLocale::from_locale(Locale::Fr);
+        let loc_fr = canonical_to_localized("[Red]#,##0.00;yyyy-mm-dd", fr);
+        assert_eq!(loc_fr, "[Rouge]#.##0,00;aaaa-mm-dd");
+        assert_eq!(
+            localized_to_canonical(&loc_fr, fr),
+            "[Red]#,##0.00;yyyy-mm-dd"
+        );
     }
 }

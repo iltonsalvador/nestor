@@ -889,6 +889,15 @@ pub struct ErrorStrings {
     pub op_schema: String,
     pub op_unique_violation: String,
     pub op_invalid: String,
+    pub schema_type_not_found: String,
+    pub schema_field_not_found: String,
+    pub schema_global_field_not_found: String,
+    pub schema_cannot_remove_root: String,
+    pub schema_cycle_detected: String,
+    pub schema_shared_type_not_allowed: String,
+    pub schema_empty_name: String,
+    pub schema_duplicate_field_name: String,
+    pub schema_incompatible_field_kind: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1249,6 +1258,11 @@ pub struct ExcelStrings {
     pub history_col_updated: String,
     pub history_col_deleted: String,
     pub history_col_backup: String,
+    pub history_mode_new: String,
+    pub history_mode_append: String,
+    pub history_mode_merge: String,
+    pub history_mode_cli_append: String,
+    pub history_mode_cli_merge: String,
     pub warn_excel_error_cells: String,
     pub warn_invalid_conversion_cells: String,
     pub err_select_parent_first: String,

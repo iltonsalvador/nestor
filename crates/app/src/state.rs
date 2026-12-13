@@ -1311,7 +1311,18 @@ impl EditorApp {
 
     #[must_use]
     pub fn format_schema_error(&self, err: &SchemaError) -> String {
-        err.to_string()
+        let e = &self.t().errors;
+        match err {
+            SchemaError::TypeNotFound(tid) => fmt1(&e.schema_type_not_found, tid),
+            SchemaError::FieldNotFound(fid, tid) => fmt2(&e.schema_field_not_found, fid, tid),
+            SchemaError::GlobalFieldNotFound(fid) => fmt1(&e.schema_global_field_not_found, fid),
+            SchemaError::CannotRemoveRootType => e.schema_cannot_remove_root.clone(),
+            SchemaError::CycleDetected(tid) => fmt1(&e.schema_cycle_detected, tid),
+            SchemaError::SharedTypeNotAllowed(tid) => fmt1(&e.schema_shared_type_not_allowed, tid),
+            SchemaError::EmptyName => e.schema_empty_name.clone(),
+            SchemaError::DuplicateFieldName(name) => fmt1(&e.schema_duplicate_field_name, name),
+            SchemaError::IncompatibleFieldKind => e.schema_incompatible_field_kind.clone(),
+        }
     }
 
     #[must_use]
@@ -5640,5 +5651,38 @@ mod tests {
         let &(min_x, max_x, min_y, max_y) = &vis.range_boxes[0];
         assert!(max_x - min_x > 20.0);
         assert!(max_y - min_y >= 3 * nestor_layout::ROW_HEIGHT);
+    }
+
+    #[test]
+    fn schema_error_and_history_modes_are_localized_l05() {
+        let app_en = EditorApp::new_with_prefs(
+            Locale::En,
+            UserPrefs::default(),
+            AppSessionState::default(),
+            None,
+        );
+        let msg = app_en.format_schema_error(&nestor_core::SchemaError::CannotRemoveRootType);
+        assert!(
+            !msg.contains("não é possível") && msg.to_ascii_lowercase().contains("root"),
+            "SchemaError não foi traduzido em EN: {msg}"
+        );
+        let dup = app_en
+            .format_schema_error(&nestor_core::SchemaError::DuplicateFieldName("Qtde".into()));
+        assert!(
+            !dup.contains("já existe") && dup.contains("Qtde"),
+            "DuplicateFieldName não foi traduzido em EN: {dup}"
+        );
+        assert_eq!(
+            crate::popovers::localized_import_history_mode("mesclar", &app_en.t().excel),
+            "Merge"
+        );
+        assert_eq!(
+            crate::popovers::localized_import_history_mode("cli-incrementar", &app_en.t().excel),
+            "CLI · Append"
+        );
+        assert_eq!(
+            crate::popovers::localized_import_history_mode("mesclar", &Locale::Fr.strings().excel),
+            "Fusionner"
+        );
     }
 }

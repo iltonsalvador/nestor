@@ -2781,8 +2781,12 @@ fn draw_custom_format_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &Pa
 
                 menu_separator(ui, pal);
                 ui.label(egui::RichText::new(&t.dialogs.custom_fmt_examples).size(pal.fonts.small));
+                let currency_sample = format!(
+                    "\"{}\" #,##0.00;[Red](#,##0.00);\"—\";@",
+                    t.ribbon.currency_symbol
+                );
                 let samples = [
-                    "\"R$\" #,##0.00;[Red](#,##0.00);\"—\";@",
+                    currency_sample.as_str(),
                     "#,##0.00;[Red]-#,##0.00",
                     "0.00%",
                     "dd/mm/yyyy",
@@ -3234,14 +3238,16 @@ fn draw_import_history_window(ctx: &egui::Context, app: &mut EditorApp, pal: &Pa
                         ui.strong(&t.excel.history_col_backup);
                         ui.end_row();
                         for entry in &app.document.import_history {
+                            let mode_label = localized_import_history_mode(&entry.mode, &t.excel);
                             if !filter_q.is_empty()
                                 && !entry.source_file.to_lowercase().contains(&filter_q)
                                 && !entry.mode.to_lowercase().contains(&filter_q)
+                                && !mode_label.to_lowercase().contains(&filter_q)
                             {
                                 continue;
                             }
                             ui.label(&entry.source_file);
-                            ui.label(&entry.mode);
+                            ui.label(mode_label);
                             ui.label(entry.target_blocks.join(", "));
                             ui.label(entry.inserted.to_string());
                             ui.label(entry.updated.to_string());
@@ -3254,6 +3260,20 @@ fn draw_import_history_window(ctx: &egui::Context, app: &mut EditorApp, pal: &Pa
         });
     if !open {
         app.show_import_history = false;
+    }
+}
+
+pub(crate) fn localized_import_history_mode<'a>(
+    mode: &'a str,
+    ex: &'a nestor_i18n::ExcelStrings,
+) -> &'a str {
+    match mode {
+        "novo" | "new" => &ex.history_mode_new,
+        "incrementar" | "append" => &ex.history_mode_append,
+        "mesclar" | "merge" => &ex.history_mode_merge,
+        "cli-incrementar" | "cli-append" => &ex.history_mode_cli_append,
+        "cli-mesclar" | "cli-merge" => &ex.history_mode_cli_merge,
+        _ => mode,
     }
 }
 
