@@ -61,6 +61,7 @@ pub fn draw_popovers_and_dialogs(ctx: &egui::Context, app: &mut EditorApp, pal: 
     draw_fx_browser_popover(ctx, app, pal);
     draw_formula_help_popover(ctx, app, pal);
     draw_active_dialog(ctx, app, pal);
+    draw_import_history_window(ctx, app, pal);
     draw_excel_wizards(ctx, app, pal);
 }
 
@@ -3158,75 +3159,79 @@ fn draw_active_dialog(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
     if keep {
         app.dialog = Some(dlg);
     }
+}
 
-    if app.show_import_history {
-        let mut open = true;
-        let hist_title = t.excel.history_title.clone();
-        egui::Window::new(hist_title)
-            .id(egui::Id::new("import_history_viewer_win"))
-            .open(&mut open)
-            .resizable(true)
-            .default_size([720.0, 380.0])
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if secondary_button(ui, &t.excel.open_backups_folder, pal).clicked() {
-                        let bdir = app.backup_folder_path();
-                        let _ = std::fs::create_dir_all(&bdir);
-                        #[cfg(target_os = "windows")]
-                        let _ = std::process::Command::new("explorer").arg(&bdir).spawn();
-                        #[cfg(target_os = "macos")]
-                        let _ = std::process::Command::new("open").arg(&bdir).spawn();
-                        #[cfg(all(unix, not(target_os = "macos")))]
-                        let _ = std::process::Command::new("xdg-open").arg(&bdir).spawn();
-                    }
-                    ui.checkbox(
-                        &mut app.prefs.auto_backup_on_import,
-                        &t.excel.auto_backup_check,
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut app.import_history_filter)
-                            .desired_width(140.0)
-                            .hint_text(&t.excel.history_filter_hint),
-                    );
-                });
-                ui.separator();
-                let filter_q = app.import_history_filter.trim().to_lowercase();
-                egui::ScrollArea::both().show(ui, |ui| {
-                    egui::Grid::new("import_hist_grid")
-                        .num_columns(7)
-                        .striped(true)
-                        .spacing([12.0, 6.0])
-                        .show(ui, |ui| {
-                            ui.strong(&t.excel.history_col_file);
-                            ui.strong(&t.excel.history_col_mode);
-                            ui.strong(&t.excel.history_col_blocks);
-                            ui.strong(&t.excel.history_col_new);
-                            ui.strong(&t.excel.history_col_updated);
-                            ui.strong(&t.excel.history_col_deleted);
-                            ui.strong(&t.excel.history_col_backup);
-                            ui.end_row();
-                            for entry in &app.document.import_history {
-                                if !filter_q.is_empty()
-                                    && !entry.source_file.to_lowercase().contains(&filter_q)
-                                    && !entry.mode.to_lowercase().contains(&filter_q)
-                                {
-                                    continue;
-                                }
-                                ui.label(&entry.source_file);
-                                ui.label(&entry.mode);
-                                ui.label(entry.target_blocks.join(", "));
-                                ui.label(entry.inserted.to_string());
-                                ui.label(entry.updated.to_string());
-                                ui.label(entry.deleted.to_string());
-                                ui.label(entry.backup_file.as_deref().unwrap_or("-"));
-                                ui.end_row();
-                            }
-                        });
-                });
+fn draw_import_history_window(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
+    if !app.show_import_history {
+        return;
+    }
+    let t = app.t();
+    let mut open = true;
+    let hist_title = t.excel.history_title.clone();
+    egui::Window::new(hist_title)
+        .id(egui::Id::new("import_history_viewer_win"))
+        .open(&mut open)
+        .resizable(true)
+        .default_size([720.0, 380.0])
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if secondary_button(ui, &t.excel.open_backups_folder, pal).clicked() {
+                    let bdir = app.backup_folder_path();
+                    let _ = std::fs::create_dir_all(&bdir);
+                    #[cfg(target_os = "windows")]
+                    let _ = std::process::Command::new("explorer").arg(&bdir).spawn();
+                    #[cfg(target_os = "macos")]
+                    let _ = std::process::Command::new("open").arg(&bdir).spawn();
+                    #[cfg(all(unix, not(target_os = "macos")))]
+                    let _ = std::process::Command::new("xdg-open").arg(&bdir).spawn();
+                }
+                ui.checkbox(
+                    &mut app.prefs.auto_backup_on_import,
+                    &t.excel.auto_backup_check,
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.import_history_filter)
+                        .desired_width(140.0)
+                        .hint_text(&t.excel.history_filter_hint),
+                );
             });
-        if !open {
-            app.show_import_history = false;
-        }
+            ui.separator();
+            let filter_q = app.import_history_filter.trim().to_lowercase();
+            egui::ScrollArea::both().show(ui, |ui| {
+                egui::Grid::new("import_hist_grid")
+                    .num_columns(7)
+                    .striped(true)
+                    .spacing([12.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.strong(&t.excel.history_col_file);
+                        ui.strong(&t.excel.history_col_mode);
+                        ui.strong(&t.excel.history_col_blocks);
+                        ui.strong(&t.excel.history_col_new);
+                        ui.strong(&t.excel.history_col_updated);
+                        ui.strong(&t.excel.history_col_deleted);
+                        ui.strong(&t.excel.history_col_backup);
+                        ui.end_row();
+                        for entry in &app.document.import_history {
+                            if !filter_q.is_empty()
+                                && !entry.source_file.to_lowercase().contains(&filter_q)
+                                && !entry.mode.to_lowercase().contains(&filter_q)
+                            {
+                                continue;
+                            }
+                            ui.label(&entry.source_file);
+                            ui.label(&entry.mode);
+                            ui.label(entry.target_blocks.join(", "));
+                            ui.label(entry.inserted.to_string());
+                            ui.label(entry.updated.to_string());
+                            ui.label(entry.deleted.to_string());
+                            ui.label(entry.backup_file.as_deref().unwrap_or("-"));
+                            ui.end_row();
+                        }
+                    });
+            });
+        });
+    if !open {
+        app.show_import_history = false;
     }
 }
 
@@ -3242,6 +3247,30 @@ mod tests {
         assert_eq!(
             parse_hex_color("#112233"),
             Some(ColorRgba::new(0x11, 0x22, 0x33, 255))
+        );
+    }
+
+    #[test]
+    fn import_history_window_renders_without_active_dialog() {
+        let mut app = EditorApp::new_with_prefs(
+            nestor_i18n::Locale::PtBr,
+            crate::prefs::UserSettings::default(),
+            crate::prefs::AppSessionState::default(),
+            None,
+        );
+        let pal = Palette::from_dark_with_fonts(false, app.fonts);
+        app.dialog = None;
+        app.show_import_history = true;
+
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            draw_popovers_and_dialogs(ctx, &mut app, &pal);
+        });
+        assert!(
+            ctx.memory(|m| m
+                .area_rect(egui::Id::new("import_history_viewer_win"))
+                .is_some()),
+            "import history window must render even when app.dialog is None"
         );
     }
 }
