@@ -3113,7 +3113,29 @@ fn draw_active_dialog(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
                             keep = false;
                         }
                         if ui.button(&t.dialogs.discard_recovery_btn).clicked() {
-                            let _ = app.store.clear_recovery(path);
+                            if let Err(err) = app.store.clear_recovery(path) {
+                                app.error_banner = Some(app.format_store_error(&err));
+                            }
+                            keep = false;
+                        }
+                    });
+                });
+        }
+        ActiveDialog::StaleLockPrompt { path, detail, pid } => {
+            let path_cloned = path.clone();
+            let detail_cloned = detail.clone();
+            let pid_val = *pid;
+            egui::Window::new(&t.dialogs.stale_lock_title)
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label(fmt2(&t.dialogs.stale_lock_prompt, &detail_cloned, pid_val));
+                    ui.horizontal(|ui| {
+                        if ui.button(&t.dialogs.take_lock_btn).clicked() {
+                            app.open_path_replacing_stale_lock(path_cloned);
+                            keep = false;
+                        }
+                        if ui.button(&t.dialogs.cancel_btn).clicked() {
                             keep = false;
                         }
                     });

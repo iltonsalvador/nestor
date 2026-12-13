@@ -23,46 +23,109 @@
 //! (`docs/05-persistencia-e-intercambio.md`).
 
 use crate::StoreError;
+use nestor_core::RecordId;
+use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Metadados gravados em JSON no arquivo `<doc>.lock`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockMetadata {
+    pub token: String,
+    pub pid: u32,
+    pub hostname: String,
+    pub started_at: u64,
+}
 
 #[derive(Debug)]
 pub struct DocumentLock {
     lock_path: PathBuf,
+    token: String,
 }
 
 impl DocumentLock {
     /// Adquire trava exclusiva criando `<arquivo>.lock` atomicamente.
     ///
     /// Usa `create_new(true)` (`O_EXCL`) para evitar condição de corrida entre duas
-    /// instâncias locais; a remoção ocorre automaticamente no `Drop`.
+    /// instâncias locais; a remoção no `Drop` valida se o token ainda pertence a esta trava.
     pub fn acquire(doc_path: &Path) -> Result<Self, StoreError> {
         let lock_path = lock_path_for(doc_path);
+        let meta = LockMetadata {
+            token: RecordId::new().to_string(),
+            pid: std::process::id(),
+            hostname: current_hostname(),
+            started_at: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        };
         match OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&lock_path)
         {
             Ok(mut file) => {
-                let _ = writeln!(file, "pid={}", std::process::id());
-                Ok(Self { lock_path })
+                if let Ok(json) = serde_json::to_string(&meta) {
+                    let _ = file.write_all(json.as_bytes());
+                } else {
+                    let _ = writeln!(file, "pid={}", meta.pid);
+                }
+                Ok(Self {
+                    lock_path,
+                    token: meta.token,
+                })
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let detail = fs::read_to_string(&lock_path)
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "lock ativo".to_string());
+                let detail = match read_lock_metadata(&lock_path) {
+                    Some(existing) => format!("pid={}, host={}", existing.pid, existing.hostname),
+                    None => fs::read_to_string(&lock_path)
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "lock ativo".to_string()),
+                };
                 Err(StoreError::LockedByAnotherInstance { detail })
             }
             Err(e) => Err(StoreError::Io(e)),
         }
     }
 
+    /// Verifica se há uma trava obsoleta (de processo já encerrado no mesmo host).
+    #[must_use]
+    pub fn inspect_stale_lock(doc_path: &Path) -> Option<LockMetadata> {
+        let lock_path = lock_path_for(doc_path);
+        let meta = read_lock_metadata(&lock_path)?;
+        if meta.hostname != current_hostname() || meta.pid == 0 {
+            return None;
+        }
+        match is_process_alive(meta.pid) {
+            Some(false) => Some(meta),
+            _ => None,
+        }
+    }
+
+    /// Assume uma trava obsoleta validando que o token em disco não mudou antes de removê-la.
+    pub fn acquire_replacing_stale(doc_path: &Path) -> Result<Self, StoreError> {
+        let Some(stale) = Self::inspect_stale_lock(doc_path) else {
+            return Self::acquire(doc_path);
+        };
+        let lock_path = lock_path_for(doc_path);
+        if read_lock_metadata(&lock_path).is_some_and(|cur| cur.token == stale.token) {
+            let _ = fs::remove_file(&lock_path);
+        }
+        Self::acquire(doc_path)
+    }
+
     #[must_use]
     pub fn lock_path(&self) -> &Path {
         &self.lock_path
+    }
+
+    #[must_use]
+    pub fn token(&self) -> &str {
+        &self.token
     }
 
     pub fn release(self) {
@@ -72,7 +135,45 @@ impl DocumentLock {
 
 impl Drop for DocumentLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.lock_path);
+        let matches_token =
+            read_lock_metadata(&self.lock_path).is_some_and(|meta| meta.token == self.token);
+        if matches_token {
+            let _ = fs::remove_file(&self.lock_path);
+        }
+    }
+}
+
+fn read_lock_metadata(lock_path: &Path) -> Option<LockMetadata> {
+    let raw = fs::read_to_string(lock_path).ok()?;
+    serde_json::from_str::<LockMetadata>(raw.trim()).ok()
+}
+
+fn current_hostname() -> String {
+    if let Ok(h) = std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")) {
+        let t = h.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    #[cfg(unix)]
+    if let Ok(h) = fs::read_to_string("/etc/hostname") {
+        let t = h.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    "unknown".to_string()
+}
+
+fn is_process_alive(pid: u32) -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        Some(Path::new(&format!("/proc/{pid}")).exists())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
     }
 }
 
@@ -117,4 +218,65 @@ pub fn detect_sync_or_network_path(path: &Path) -> Option<SyncWarningKind> {
         return Some(SyncWarningKind::RemoteMount);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_doc(name: &str) -> PathBuf {
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("nestor_lock_test_{name}_{ns}.eda"))
+    }
+
+    #[test]
+    fn drop_does_not_remove_foreign_token_lock() {
+        let doc = temp_doc("foreign_token");
+        let lock_a = DocumentLock::acquire(&doc).unwrap();
+        let lp = lock_a.lock_path().to_path_buf();
+
+        // Sobrescreve o arquivo com token pertencente a outra instância
+        let foreign = LockMetadata {
+            token: "foreign-owner-token".to_string(),
+            pid: std::process::id(),
+            hostname: current_hostname(),
+            started_at: 1,
+        };
+        fs::write(&lp, serde_json::to_string(&foreign).unwrap()).unwrap();
+
+        drop(lock_a);
+        assert!(
+            lp.exists(),
+            "Drop de lock antigo não deve remover trava de outro token"
+        );
+        let _ = fs::remove_file(&lp);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stale_lock_from_dead_pid_is_detected_and_assumed() {
+        let doc = temp_doc("stale_dead");
+        let lp = lock_path_for(&doc);
+        let stale = LockMetadata {
+            token: "dead-proc-token".to_string(),
+            pid: u32::MAX - 1,
+            hostname: current_hostname(),
+            started_at: 1,
+        };
+        fs::write(&lp, serde_json::to_string(&stale).unwrap()).unwrap();
+
+        assert!(matches!(
+            DocumentLock::acquire(&doc),
+            Err(StoreError::LockedByAnotherInstance { .. })
+        ));
+        assert!(DocumentLock::inspect_stale_lock(&doc).is_some());
+
+        let new_lock = DocumentLock::acquire_replacing_stale(&doc).unwrap();
+        assert_ne!(new_lock.token(), "dead-proc-token");
+        new_lock.release();
+        assert!(!lp.exists());
+    }
 }

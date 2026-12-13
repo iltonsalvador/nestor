@@ -526,11 +526,12 @@ fn run_headless_import_profile(
         MergeExistingPolicy, MergeKeyColumn, MergeMissingPolicy, MergeNewPolicy, MergeSourceSpec,
         OrphanPolicy,
     };
-    use nestor_store::{SqliteStore, Store};
+    use nestor_store::{DocumentLock, SqliteStore, Store};
     use std::sync::atomic::AtomicBool;
 
     let t = locale.strings();
     let is_en = !locale.uses_decimal_comma();
+    let _doc_lock = DocumentLock::acquire(doc_path).map_err(|e| e.to_string())?;
     let store = SqliteStore::new();
     let (mut doc, view) = store.load(doc_path).map_err(|e| e.to_string())?;
     let prof_rec = doc
@@ -858,6 +859,16 @@ mod tests {
         let (reloaded, _) = SqliteStore::new().load(&doc_path).unwrap();
         assert_eq!(reloaded.import_history.len(), 1);
         assert_eq!(reloaded.import_history[0].mode, "cli-mesclar");
+
+        // Com trava ativa em doc_path, CLI deve falhar respeitando o DocumentLock
+        let held_lock = nestor_store::DocumentLock::acquire(&doc_path).unwrap();
+        let locked_res =
+            run_headless_import_profile(&doc_path, "reimportcli", &xl_path, Locale::En);
+        assert!(
+            locked_res.is_err(),
+            "CLI deveria respeitar DocumentLock ativo"
+        );
+        held_lock.release();
 
         let _ = std::fs::remove_file(doc_path);
         let _ = std::fs::remove_file(xl_path);

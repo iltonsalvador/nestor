@@ -260,6 +260,11 @@ pub enum ActiveDialog {
     RecoveryPrompt {
         path: PathBuf,
     },
+    StaleLockPrompt {
+        path: PathBuf,
+        detail: String,
+        pid: u32,
+    },
     SetRowHeight {
         record_id: RecordId,
         height_text: String,
@@ -1469,42 +1474,71 @@ impl EditorApp {
 
     pub fn open_path(&mut self, path: PathBuf) {
         match DocumentLock::acquire(&path) {
-            Ok(lock) => {
-                let has_recovery = SqliteStore::recovery_path_for(&path).exists();
-                match self.store.load(&path) {
-                    Ok((doc, view)) => {
-                        self.release_current_lock();
-                        self.doc_lock = Some(lock);
-                        self.sync_warning = detect_sync_or_network_path(&path);
-                        self.document = doc;
-                        self.view = view;
-                        self.history.clear();
-                        self.view_dirty = false;
-                        self.current_path = Some(path.clone());
-                        self.edit_session = None;
-                        self.scroll_x = 0.0;
-                        self.scroll_y = 0.0;
-                        self.session_state.record_recent_file(&path);
+            Ok(lock) => self.finish_open_path(path, lock),
+            Err(StoreError::LockedByAnotherInstance { detail }) => {
+                if let Some(stale) = DocumentLock::inspect_stale_lock(&path) {
+                    self.dialog = Some(ActiveDialog::StaleLockPrompt {
+                        path,
+                        detail,
+                        pid: stale.pid,
+                    });
+                    self.error_banner = None;
+                } else {
+                    if !path.exists() {
+                        self.session_state.remove_recent_file(&path);
                         self.save_session_state();
-                        self.rebuild_view_and_layout();
-                        self.select_first_cell();
-                        self.status_message = fmt1(&self.t().messages.opened_path, path.display());
-                        self.error_banner = None;
-                        if has_recovery {
-                            self.dialog = Some(ActiveDialog::RecoveryPrompt { path });
-                        }
                     }
-                    Err(e) => {
-                        lock.release();
-                        if !path.exists() {
-                            self.session_state.remove_recent_file(&path);
-                            self.save_session_state();
-                        }
-                        self.error_banner = Some(self.format_store_error(&e));
-                    }
+                    self.error_banner = Some(
+                        self.format_store_error(&StoreError::LockedByAnotherInstance { detail }),
+                    );
                 }
             }
             Err(e) => {
+                if !path.exists() {
+                    self.session_state.remove_recent_file(&path);
+                    self.save_session_state();
+                }
+                self.error_banner = Some(self.format_store_error(&e));
+            }
+        }
+    }
+
+    pub fn open_path_replacing_stale_lock(&mut self, path: PathBuf) {
+        match DocumentLock::acquire_replacing_stale(&path) {
+            Ok(lock) => self.finish_open_path(path, lock),
+            Err(e) => {
+                self.error_banner = Some(self.format_store_error(&e));
+            }
+        }
+    }
+
+    fn finish_open_path(&mut self, path: PathBuf, lock: DocumentLock) {
+        let has_recovery = SqliteStore::recovery_path_for(&path).exists();
+        match self.store.load(&path) {
+            Ok((doc, view)) => {
+                self.release_current_lock();
+                self.doc_lock = Some(lock);
+                self.sync_warning = detect_sync_or_network_path(&path);
+                self.document = doc;
+                self.view = view;
+                self.history.clear();
+                self.view_dirty = false;
+                self.current_path = Some(path.clone());
+                self.edit_session = None;
+                self.scroll_x = 0.0;
+                self.scroll_y = 0.0;
+                self.session_state.record_recent_file(&path);
+                self.save_session_state();
+                self.rebuild_view_and_layout();
+                self.select_first_cell();
+                self.status_message = fmt1(&self.t().messages.opened_path, path.display());
+                self.error_banner = None;
+                if has_recovery {
+                    self.dialog = Some(ActiveDialog::RecoveryPrompt { path });
+                }
+            }
+            Err(e) => {
+                lock.release();
                 if !path.exists() {
                     self.session_state.remove_recent_file(&path);
                     self.save_session_state();
@@ -1518,11 +1552,11 @@ impl EditorApp {
         if let Some(path) = self.current_path.clone() {
             match self.store.save(&path, &self.document, &self.view) {
                 Ok(()) => {
-                    let _ = self.store.clear_recovery(&path);
+                    let rec_err = self.store.clear_recovery(&path).err();
                     self.history.mark_saved();
                     self.view_dirty = false;
                     self.status_message = fmt1(&self.t().messages.saved_path, path.display());
-                    self.error_banner = None;
+                    self.error_banner = rec_err.map(|e| self.format_store_error(&e));
                 }
                 Err(e) => self.error_banner = Some(self.format_store_error(&e)),
             }
@@ -1561,7 +1595,7 @@ impl EditorApp {
             }
             match self.store.save(&path, &self.document, &self.view) {
                 Ok(()) => {
-                    let _ = self.store.clear_recovery(&path);
+                    let rec_err = self.store.clear_recovery(&path).err();
                     if let Some(l) = new_lock {
                         self.release_current_lock();
                         self.doc_lock = Some(l);
@@ -1573,7 +1607,11 @@ impl EditorApp {
                     self.session_state.record_recent_file(&path);
                     self.save_session_state();
                     self.status_message = fmt1(&self.t().messages.saved_as_path, path.display());
-                    self.error_banner = None;
+                    if let Some(err) = rec_err {
+                        self.error_banner = Some(self.format_store_error(&err));
+                    } else {
+                        self.error_banner = None;
+                    }
                 }
                 Err(e) => {
                     if let Some(l) = new_lock {
@@ -1586,8 +1624,10 @@ impl EditorApp {
     }
 
     pub(crate) fn release_current_lock(&mut self) {
-        if let Some(path) = &self.current_path {
-            let _ = self.store.clear_recovery(path);
+        if let Some(path) = self.current_path.clone() {
+            if let Err(err) = self.store.clear_recovery(&path) {
+                self.error_banner = Some(self.format_store_error(&err));
+            }
         }
         if let Some(lock) = self.doc_lock.take() {
             lock.release();
