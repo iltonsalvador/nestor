@@ -1400,7 +1400,9 @@
     "err_json_root_must_be_obj": "el JSON raíz debe ser un objeto o arreglo de objetos",
     "warn_json_scalar_array": "El campo '{0}' en '{1}' contiene un arreglo de valores escalares; no se convirtió en colección.",
     "warn_json_type_conflict": "Conflicto de tipo en '{0} › {1}' ({2} vs {3}); ajustado a Texto.",
-    "warn_json_struct_conflict": "Conflicto estructural en '{0} › {1}'; ajustado a Texto."
+    "warn_json_struct_conflict": "Conflicto estructural en '{0} › {1}'; ajustado a Texto.",
+    "err_mandatory_backup_failed": "No se pudo crear la copia de seguridad obligatoria antes de combinar: {0}",
+    "warn_optional_backup_failed": "Aviso: error al crear copia de seguridad antes de importar ({0})."
   },
   "format": {
     "yes_label": "Sí",

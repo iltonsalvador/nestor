@@ -1400,7 +1400,9 @@
     "err_json_root_must_be_obj": "JSON raiz deve ser um objeto ou array de objetos",
     "warn_json_scalar_array": "Campo '{0}' em '{1}' contém array de valores simples; não foi convertido em coleção.",
     "warn_json_type_conflict": "Conflito de tipo em '{0} › {1}' ({2} vs {3}); ajustado para Texto.",
-    "warn_json_struct_conflict": "Conflito estrutural em '{0} › {1}'; ajustado para Texto."
+    "warn_json_struct_conflict": "Conflito estrutural em '{0} › {1}'; ajustado para Texto.",
+    "err_mandatory_backup_failed": "Não foi possível criar o backup obrigatório antes da mesclagem destrutiva: {0}",
+    "warn_optional_backup_failed": "Aviso: falha ao criar backup antes da importação ({0})."
   },
   "format": {
     "yes_label": "Sim",

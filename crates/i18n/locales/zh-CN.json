@@ -1400,7 +1400,9 @@
     "err_json_root_must_be_obj": "根 JSON 必须是对象或对象数组",
     "warn_json_scalar_array": "'{1}' 中的字段 '{0}' 包含标量值数组；未转换为集合。",
     "warn_json_type_conflict": "'{0} › {1}' 中存在类型冲突（{2} 与 {3}）；已调整为文本。",
-    "warn_json_struct_conflict": "'{0} › {1}' 中存在结构冲突；已调整为文本。"
+    "warn_json_struct_conflict": "'{0} › {1}' 中存在结构冲突；已调整为文本。",
+    "err_mandatory_backup_failed": "无法在破坏性合并前创建强制备份：{0}",
+    "warn_optional_backup_failed": "警告：导入前创建备份失败（{0}）。"
   },
   "format": {
     "yes_label": "是",

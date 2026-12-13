@@ -1006,12 +1006,22 @@ fn draw_import_wizard(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
             ExcelImportStep::Preview => match (wiz.is_multi(), wiz.mode) {
                 (_, ExcelImportMode::Merge) => {
                     let mandatory_bak = wiz.merge_missing_policy == MergeMissingPolicy::Delete;
-                    wiz.pending_backup_path = if wiz.create_backup || mandatory_bak {
-                        app.create_auto_backup(mandatory_bak)
+                    if (wiz.create_backup || mandatory_bak)
+                        && !prepare_import_backup(&mut wiz, app, ex, mandatory_bak)
+                    {
+                        wiz.step = ExcelImportStep::Preview;
                     } else {
-                        None
-                    };
-                    start_merge_worker(&mut wiz, &app.document, &currency_sym, is_en, ctx.clone());
+                        if !wiz.create_backup && !mandatory_bak {
+                            wiz.pending_backup_path = None;
+                        }
+                        start_merge_worker(
+                            &mut wiz,
+                            &app.document,
+                            &currency_sym,
+                            is_en,
+                            ctx.clone(),
+                        );
+                    }
                 }
                 (true, ExcelImportMode::NewFile) => {
                     start_multi_import_worker(
@@ -1023,11 +1033,11 @@ fn draw_import_wizard(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
                     );
                 }
                 (true, ExcelImportMode::AppendCurrent) => {
-                    wiz.pending_backup_path = if wiz.create_backup {
-                        app.create_auto_backup(false)
+                    if wiz.create_backup {
+                        prepare_import_backup(&mut wiz, app, ex, false);
                     } else {
-                        None
-                    };
+                        wiz.pending_backup_path = None;
+                    }
                     start_multi_append_worker(
                         &mut wiz,
                         &app.document,
@@ -1040,11 +1050,11 @@ fn draw_import_wizard(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
                     start_import_worker(&mut wiz, &currency_sym, is_en, ctx.clone());
                 }
                 (false, ExcelImportMode::AppendCurrent) => {
-                    wiz.pending_backup_path = if wiz.create_backup {
-                        app.create_auto_backup(false)
+                    if wiz.create_backup {
+                        prepare_import_backup(&mut wiz, app, ex, false);
                     } else {
-                        None
-                    };
+                        wiz.pending_backup_path = None;
+                    }
                     start_append_worker(&mut wiz, &app.document, &currency_sym, is_en, ctx.clone());
                 }
             },
@@ -1057,6 +1067,36 @@ fn draw_import_wizard(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
 
     if keep_open {
         app.excel_import = Some(wiz);
+    }
+}
+
+fn prepare_import_backup(
+    wiz: &mut ExcelImportWizardState,
+    app: &mut EditorApp,
+    ex: &ExcelStrings,
+    mandatory: bool,
+) -> bool {
+    match app.create_auto_backup(mandatory) {
+        Ok(path_opt) => {
+            wiz.pending_backup_path = path_opt;
+            if mandatory {
+                wiz.error = None;
+            }
+            true
+        }
+        Err(err) => {
+            let detail = app.format_store_error(&err);
+            wiz.pending_backup_path = None;
+            if mandatory {
+                wiz.error = Some(fmt1(&ex.err_mandatory_backup_failed, &detail));
+                false
+            } else {
+                let warn = fmt1(&ex.warn_optional_backup_failed, &detail);
+                wiz.warnings.push(warn.clone());
+                app.status_message = warn;
+                true
+            }
+        }
     }
 }
 
@@ -6738,5 +6778,42 @@ mod tests {
         assert_eq!(order[3], (3, 1, Some(1)));
         assert_eq!(order[4].0, 4);
         assert_eq!(order[5].0, 5);
+    }
+
+    #[test]
+    fn destructive_merge_aborts_when_mandatory_backup_fails() {
+        let dir = std::env::temp_dir().join(format!("nestor_c07_wiz_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_as_dir = dir.join("not_a_dir");
+        std::fs::write(&file_as_dir, b"blocking").unwrap();
+
+        let prefs = crate::prefs::UserPrefs {
+            backup_dir: Some(file_as_dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let mut app = EditorApp::new_with_prefs(
+            Locale::PtBr,
+            prefs,
+            crate::prefs::AppSessionState::default(),
+            None,
+        );
+        let root_tid = app.document.schema.root_type;
+        let mut wiz =
+            ExcelImportWizardState::new(dir.join("dummy.xlsx"), Vec::new(), root_tid, None);
+        wiz.merge_missing_policy = MergeMissingPolicy::Delete;
+        let ex = app.locale.strings().excel.clone();
+
+        // Mandatory backup failure aborts destructive merge cleanly with visible error.
+        assert!(!prepare_import_backup(&mut wiz, &mut app, &ex, true));
+        assert!(wiz.error.is_some());
+        assert!(wiz.pending_backup_path.is_none());
+
+        // Optional backup failure emits warning and allows continuing.
+        assert!(prepare_import_backup(&mut wiz, &mut app, &ex, false));
+        assert!(!wiz.warnings.is_empty());
+        assert!(!app.status_message.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

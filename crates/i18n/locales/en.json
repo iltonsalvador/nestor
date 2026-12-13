@@ -1400,7 +1400,9 @@
     "err_json_root_must_be_obj": "root JSON must be an object or array of objects",
     "warn_json_scalar_array": "Field '{0}' in '{1}' contains an array of scalar values; not converted to a collection.",
     "warn_json_type_conflict": "Type conflict in '{0} › {1}' ({2} vs {3}); adjusted to Text.",
-    "warn_json_struct_conflict": "Structural conflict in '{0} › {1}'; adjusted to Text."
+    "warn_json_struct_conflict": "Structural conflict in '{0} › {1}'; adjusted to Text.",
+    "err_mandatory_backup_failed": "Could not create mandatory backup before destructive merge: {0}",
+    "warn_optional_backup_failed": "Warning: failed to create backup before import ({0})."
   },
   "format": {
     "yes_label": "Yes",

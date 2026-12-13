@@ -1040,14 +1040,12 @@ impl EditorApp {
             .unwrap_or_else(std::env::temp_dir)
     }
 
-    pub fn create_auto_backup(&self, mandatory: bool) -> Option<PathBuf> {
+    pub fn create_auto_backup(&self, mandatory: bool) -> Result<Option<PathBuf>, StoreError> {
         if !mandatory && !self.prefs.auto_backup_on_import {
-            return None;
+            return Ok(None);
         }
         let dir = self.backup_folder_path();
-        if std::fs::create_dir_all(&dir).is_err() {
-            return None;
-        }
+        std::fs::create_dir_all(&dir)?;
         let stem = self
             .current_path
             .as_ref()
@@ -1065,20 +1063,13 @@ impl EditorApp {
                 }
             })
             .collect();
-        let secs = std::time::SystemTime::now()
+        let millis = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
+            .map(|d| d.as_millis())
             .unwrap_or(0);
-        let bak_path = dir.join(format!("{safe_stem}.backup-{secs}.eda"));
-        if self
-            .store
-            .save(&bak_path, &self.document, &self.view)
-            .is_ok()
-        {
-            Some(bak_path)
-        } else {
-            None
-        }
+        let bak_path = dir.join(format!("{safe_stem}.backup-{millis}.eda"));
+        self.store.save(&bak_path, &self.document, &self.view)?;
+        Ok(Some(bak_path))
     }
 
     pub(crate) fn save_import_profile(
@@ -5063,5 +5054,25 @@ mod tests {
         app.prefs.set_theme_mode(ThemeMode::Dark);
         app.save_prefs();
         assert!(!app.prefs.native_decorations);
+    }
+
+    #[test]
+    fn mandatory_backup_returns_error_when_backup_dir_unwritable() {
+        let dir = std::env::temp_dir().join(format!("nestor_c07_bak_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_as_dir = dir.join("not_a_dir");
+        std::fs::write(&file_as_dir, b"blocking").unwrap();
+
+        let prefs = UserPrefs {
+            backup_dir: Some(file_as_dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let app = EditorApp::new_with_prefs(Locale::PtBr, prefs, AppSessionState::default(), None);
+        let err = app
+            .create_auto_backup(true)
+            .expect_err("mandatory backup failure must return Err, not None");
+        assert!(!app.format_store_error(&err).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

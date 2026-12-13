@@ -1400,7 +1400,9 @@
     "err_json_root_must_be_obj": "le JSON racine doit être un objet ou un tableau d'objets",
     "warn_json_scalar_array": "Le champ '{0}' dans '{1}' contient un tableau de valeurs scalaires ; non converti en collection.",
     "warn_json_type_conflict": "Conflit de type dans '{0} › {1}' ({2} vs {3}) ; ajusté en Texte.",
-    "warn_json_struct_conflict": "Conflit structurel dans '{0} › {1}' ; ajusté en Texte."
+    "warn_json_struct_conflict": "Conflit structurel dans '{0} › {1}' ; ajusté en Texte.",
+    "err_mandatory_backup_failed": "Impossible de créer la sauvegarde obligatoire avant la fusion destructive : {0}",
+    "warn_optional_backup_failed": "Avertissement : échec de la création de sauvegarde avant l'importation ({0})."
   },
   "format": {
     "yes_label": "Oui",

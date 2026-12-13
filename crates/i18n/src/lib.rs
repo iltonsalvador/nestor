@@ -1294,6 +1294,8 @@ pub struct ExcelStrings {
     pub warn_json_scalar_array: String,
     pub warn_json_type_conflict: String,
     pub warn_json_struct_conflict: String,
+    pub err_mandatory_backup_failed: String,
+    pub warn_optional_backup_failed: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
