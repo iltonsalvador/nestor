@@ -19,9 +19,9 @@
 //! `I117`, `I120`–`I123`, `I126`, `E43`).
 
 use crate::excel_import::{
-    convert_calamine_cell, load_source_grid, normalize_match_name, normalized_link_key_from_cell,
-    reject_legacy_xls_if_needed, row_is_empty, AppendColumnAction, ExcelColumnMapping,
-    ExcelColumnTypeChoice, ExcelSourceRef, FormulaImportPolicy, OrphanPolicy,
+    cell_to_preview_string, convert_calamine_cell, load_source_grid, normalize_match_name,
+    normalized_link_key_from_cell, reject_legacy_xls_if_needed, row_is_empty, AppendColumnAction,
+    ExcelColumnMapping, ExcelColumnTypeChoice, ExcelSourceRef, FormulaImportPolicy, OrphanPolicy,
 };
 use crate::excel_validation::{
     check_uniqueness_violations, csv_cell, ImportErrorPolicy, ImportValidationError,
@@ -30,8 +30,8 @@ use crate::excel_validation::{
 use crate::ImportExportError;
 use calamine::{Data, DataType};
 use nestor_core::{
-    CellAddress, CellOverride, DataOp, Document, FieldDef, FieldId, NaiveDate, Operation, RecordId,
-    RecordSubtree, SchemaOp, TypeId, UniquePolicy, Value,
+    parse_raw_for_kind, CellAddress, CellOverride, DataOp, Document, FieldDef, FieldId, NaiveDate,
+    Operation, RecordId, RecordSubtree, ScalarKind, SchemaOp, TypeId, UniquePolicy, Value,
 };
 use nestor_formulas::{AllRecordsScope, EvalCache};
 use nestor_i18n::{fmt1, fmt2, Locale};
@@ -449,9 +449,13 @@ pub fn build_merge_import_plan(
     let default_year = NaiveDate::current_system_year();
     let total_sources = order.len().max(1);
 
-    // Mapa para resolver filhos na hierarquia (`source_idx` -> chave do registro pai -> RecordId).
-    let mut resolved_parent_lookup: Vec<HashMap<String, RecordId>> =
+    // Registros planejados (inseridos ou atualizados) por origem em ordem topológica para resolver filhos.
+    let mut planned_inserted_by_source: Vec<Vec<(RecordId, HashMap<FieldId, Value>)>> =
+        vec![Vec::new(); specs.len()];
+    let mut planned_updated_by_source: Vec<HashMap<RecordId, HashMap<FieldId, Value>>> =
         vec![HashMap::new(); specs.len()];
+    let mut global_root_insert_pos = doc.root_records.len();
+    let mut child_insert_pos: HashMap<RecordId, usize> = HashMap::new();
     // Subconjunto de pais que apareceram na planilha (necessário para I121 ao excluir filhos ausentes).
     let mut touched_parents_by_source: Vec<HashSet<RecordId>> = vec![HashSet::new(); specs.len()];
     // Subárvores já marcadas para exclusão em etapas anteriores da mesclagem (pais excluídos).
@@ -538,11 +542,13 @@ pub fn build_merge_import_plan(
                 AppendColumnAction::Ignore => {}
                 AppendColumnAction::MapToExisting(fid) => {
                     if let Some(f) = td.field(fid) {
+                        let effective_choice =
+                            align_choice_to_scalar_kind(mc.choice, f.scalar_kind());
                         mapped_cols.push(MappedCol {
                             source_index: mc.source_index,
                             col_name: f.name.clone(),
                             field_id: fid,
-                            choice: mc.choice,
+                            choice: effective_choice,
                             allow_update: mc.allow_update,
                             is_col_calc: f.is_calculated(),
                             replace_formula: sp.replace_all_formulas
@@ -651,34 +657,52 @@ pub fn build_merge_import_plan(
             }
         }
 
-        // Indexa também todos os possíveis registros pais no documento para resolução de filhos (I57).
+        // Indexa também todos os possíveis registros pais no documento e pais planejados para resolução de filhos (I57/I07).
+        let mut parent_lookup: HashMap<String, RecordId> = HashMap::new();
         if let Some(p_src_idx) = sp.parent_source_idx {
             let p_type = specs[p_src_idx].target_type;
             for prec in doc
                 .iter_records()
                 .filter(|r| r.type_id == p_type && !deleted_rids.contains(&r.id))
             {
-                resolved_parent_lookup[p_src_idx]
+                parent_lookup
                     .entry(prec.id.0.to_string().to_lowercase())
                     .or_insert(prec.id);
                 if let Some(p_fid) = sp.parent_link_target_field {
-                    let is_calc = doc
-                        .schema
-                        .find_field(p_fid)
-                        .is_some_and(|(_, f)| f.is_calculated());
-                    let v = eval_existing_record_value(
-                        doc,
-                        &eval_cache,
-                        prec.id,
-                        p_fid,
-                        is_calc,
-                        is_en,
-                    );
-                    let pk = normalize_value_key_part(&v, true);
+                    let v = planned_updated_by_source[p_src_idx]
+                        .get(&prec.id)
+                        .and_then(|upd| upd.get(&p_fid))
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            let is_calc = doc
+                                .schema
+                                .find_field(p_fid)
+                                .is_some_and(|(_, f)| f.is_calculated());
+                            eval_existing_record_value(
+                                doc,
+                                &eval_cache,
+                                prec.id,
+                                p_fid,
+                                is_calc,
+                                is_en,
+                            )
+                        });
+                    let pk = normalize_value_key_part(&v, sp.case_insensitive_keys);
                     if !pk.is_empty() {
-                        resolved_parent_lookup[p_src_idx]
-                            .entry(pk)
-                            .or_insert(prec.id);
+                        parent_lookup.entry(pk).or_insert(prec.id);
+                    }
+                }
+            }
+            for (new_pid, new_vals) in &planned_inserted_by_source[p_src_idx] {
+                parent_lookup
+                    .entry(new_pid.0.to_string().to_lowercase())
+                    .or_insert(*new_pid);
+                if let Some(p_fid) = sp.parent_link_target_field {
+                    if let Some(v) = new_vals.get(&p_fid) {
+                        let pk = normalize_value_key_part(v, sp.case_insensitive_keys);
+                        if !pk.is_empty() {
+                            parent_lookup.entry(pk).or_insert(*new_pid);
+                        }
                     }
                 }
             }
@@ -702,21 +726,79 @@ pub fn build_merge_import_plan(
             }
             let row_1based = grid.sr + rr + 1;
 
-            // Resolve pai se for filho (I57, I58).
+            // Resolve pai se for filho (I57, I58, I07).
             let parent_id = if let Some(p_src_idx) = sp.parent_source_idx {
-                let pkey = sp
+                let link_case_insensitive =
+                    sp.parent_link_target_field.is_none() || sp.case_insensitive_keys;
+                let (raw_link_val, pkey) = sp
                     .link_source_col_idx
                     .and_then(|lci| grid.range.get((rr, rel_c0 + lci)))
-                    .map(normalized_link_key_from_cell)
+                    .map(|c| {
+                        (
+                            cell_to_preview_string(c),
+                            normalized_link_key_with_case(c, link_case_insensitive),
+                        )
+                    })
                     .unwrap_or_default();
                 if let Some(&pid) = (!pkey.is_empty())
-                    .then(|| resolved_parent_lookup[p_src_idx].get(&pkey))
+                    .then(|| parent_lookup.get(&pkey))
                     .flatten()
                 {
                     touched_parents_by_source[p_src_idx].insert(pid);
                     Some(pid)
                 } else {
+                    let p_type = specs[p_src_idx].target_type;
                     match sp.orphan_policy {
+                        OrphanPolicy::CreateEmptyParent
+                            if !pkey.is_empty() && p_type == doc.schema.root_type =>
+                        {
+                            let new_pid = RecordId::new();
+                            let mut p_sub = RecordSubtree::new_empty(new_pid, p_type);
+                            let mut p_vals = HashMap::new();
+                            if let Some(p_fid) = sp.parent_link_target_field {
+                                if !raw_link_val.trim().is_empty() {
+                                    let kind = doc
+                                        .schema
+                                        .find_field(p_fid)
+                                        .and_then(|(_, f)| f.scalar_kind())
+                                        .unwrap_or(ScalarKind::Text);
+                                    let parsed =
+                                        parse_raw_for_kind(raw_link_val.trim(), kind, default_year);
+                                    if !parsed.is_null() && !parsed.is_invalid() {
+                                        p_sub.scalar_values.insert(p_fid, parsed.clone());
+                                        p_vals.insert(p_fid, parsed);
+                                    }
+                                }
+                            }
+                            let p_block_name = doc
+                                .schema
+                                .type_def(p_type)
+                                .map(|t| t.name.clone())
+                                .unwrap_or_else(|| sp.source.display_name.clone());
+                            outcome
+                                .operations
+                                .push(Operation::Data(DataOp::InsertRecord {
+                                    record: p_sub,
+                                    index: global_root_insert_pos,
+                                }));
+                            global_root_insert_pos += 1;
+                            outcome.inserted += 1;
+                            outcome.inserted_record_ids.push(new_pid);
+                            outcome.diffs.push(MergeDiffItem {
+                                record_id: Some(new_pid),
+                                block_name: p_block_name,
+                                row_1based,
+                                col_name: "*".to_string(),
+                                old_value: String::new(),
+                                new_value: "+1".to_string(),
+                                kind: MergeDiffKind::Insert,
+                            });
+                            planned_inserted_by_source[p_src_idx].push((new_pid, p_vals));
+                            parent_lookup.insert(pkey, new_pid);
+                            parent_lookup.insert(new_pid.0.to_string().to_lowercase(), new_pid);
+                            touched_parents_by_source[p_src_idx].insert(new_pid);
+                            Some(new_pid)
+                        }
                         OrphanPolicy::Error | OrphanPolicy::CreateEmptyParent => {
                             outcome.error_count += 1;
                             outcome.validation_errors.push(ImportValidationError {
@@ -727,9 +809,6 @@ pub fn build_merge_import_plan(
                                 reason: ex.err_merge_parent_missing.clone(),
                                 severity: ValidationSeverity::Error,
                             });
-                            if error_policy == ImportErrorPolicy::AbortAll {
-                                continue;
-                            }
                             continue;
                         }
                         OrphanPolicy::Ignore => {
@@ -787,7 +866,10 @@ pub fn build_merge_import_plan(
                 }
                 row_vals.push((mi, val));
             }
-            if row_has_type_error && error_policy == ImportErrorPolicy::AbortAll {
+            if row_has_type_error {
+                if error_policy == ImportErrorPolicy::ImportValidOnly {
+                    outcome.ignored += 1;
+                }
                 continue;
             }
 
@@ -878,8 +960,6 @@ pub fn build_merge_import_plan(
 
         let parent_cfid = doc.schema.parent_of_type(sp.target_type).map(|(_, cf)| cf);
         let mut matched_doc_rids: HashSet<RecordId> = HashSet::new();
-        let mut root_insert_pos = doc.root_records.len();
-        let mut child_insert_pos: HashMap<RecordId, usize> = HashMap::new();
 
         for row in raw_rows {
             let matched_rids: Vec<RecordId> = row
@@ -910,6 +990,7 @@ pub fn build_merge_import_plan(
                 }
                 let new_rid = RecordId::new();
                 let mut sub = RecordSubtree::new_empty(new_rid, sp.target_type);
+                let mut inserted_vals_map = HashMap::new();
                 let mut pending_override_ops = Vec::new();
                 for (mi, val) in &row.values {
                     let mc = &mapped_cols[*mi];
@@ -919,12 +1000,14 @@ pub fn build_merge_import_plan(
                     if mc.is_col_calc {
                         if mc.replace_formula {
                             outcome.replaced_formula_cells += 1;
+                            inserted_vals_map.insert(mc.field_id, val.clone());
                             pending_override_ops.push(Operation::Data(DataOp::SetCellOverride {
                                 address: CellAddress::new(new_rid, mc.field_id),
                                 override_val: CellOverride::Literal(val.clone()),
                             }));
                         }
                     } else {
+                        inserted_vals_map.insert(mc.field_id, val.clone());
                         sub.scalar_values.insert(mc.field_id, val.clone());
                     }
                 }
@@ -947,16 +1030,12 @@ pub fn build_merge_import_plan(
                         .operations
                         .push(Operation::Data(DataOp::InsertRecord {
                             record: sub,
-                            index: root_insert_pos,
+                            index: global_root_insert_pos,
                         }));
-                    root_insert_pos += 1;
+                    global_root_insert_pos += 1;
                 }
                 outcome.operations.extend(pending_override_ops);
-                if let Some(k) = row.key {
-                    resolved_parent_lookup[src_idx].insert(k, new_rid);
-                }
-                resolved_parent_lookup[src_idx]
-                    .insert(new_rid.0.to_string().to_lowercase(), new_rid);
+                planned_inserted_by_source[src_idx].push((new_rid, inserted_vals_map));
                 outcome.inserted += 1;
                 outcome.inserted_record_ids.push(new_rid);
                 outcome.diffs.push(MergeDiffItem {
@@ -992,11 +1071,6 @@ pub fn build_merge_import_plan(
 
             for target_rid in target_rids {
                 matched_doc_rids.insert(target_rid);
-                if let Some(k) = &row.key {
-                    resolved_parent_lookup[src_idx].insert(k.clone(), target_rid);
-                }
-                resolved_parent_lookup[src_idx]
-                    .insert(target_rid.0.to_string().to_lowercase(), target_rid);
 
                 if sp.existing_policy == MergeExistingPolicy::DoNotChange {
                     outcome.unchanged += 1;
@@ -1061,6 +1135,10 @@ pub fn build_merge_import_plan(
                     });
                     if mc.is_col_calc {
                         outcome.replaced_formula_cells += 1;
+                        planned_updated_by_source[src_idx]
+                            .entry(target_rid)
+                            .or_default()
+                            .insert(mc.field_id, incoming_val.clone());
                         outcome
                             .operations
                             .push(Operation::Data(DataOp::SetCellOverride {
@@ -1068,10 +1146,18 @@ pub fn build_merge_import_plan(
                                 override_val: CellOverride::Literal(incoming_val.clone()),
                             }));
                     } else if incoming_val.is_null() {
+                        planned_updated_by_source[src_idx]
+                            .entry(target_rid)
+                            .or_default()
+                            .insert(mc.field_id, Value::Null);
                         outcome
                             .operations
                             .push(Operation::Data(DataOp::ClearCellValue { address: addr }));
                     } else {
+                        planned_updated_by_source[src_idx]
+                            .entry(target_rid)
+                            .or_default()
+                            .insert(mc.field_id, incoming_val.clone());
                         outcome
                             .operations
                             .push(Operation::Data(DataOp::SetCellValue {
@@ -1150,6 +1236,44 @@ pub fn build_merge_import_plan(
 
     progress(total_sources, total_sources);
     Ok(outcome)
+}
+
+fn align_choice_to_scalar_kind(
+    choice: ExcelColumnTypeChoice,
+    kind: Option<ScalarKind>,
+) -> ExcelColumnTypeChoice {
+    match kind {
+        Some(ScalarKind::Number) => match choice {
+            ExcelColumnTypeChoice::Integer
+            | ExcelColumnTypeChoice::Decimal
+            | ExcelColumnTypeChoice::Currency
+            | ExcelColumnTypeChoice::Percent => choice,
+            _ => ExcelColumnTypeChoice::Decimal,
+        },
+        Some(ScalarKind::Date) => ExcelColumnTypeChoice::Date,
+        Some(ScalarKind::Boolean) => ExcelColumnTypeChoice::Boolean,
+        Some(ScalarKind::Text) => ExcelColumnTypeChoice::GeneralText,
+        None => choice,
+    }
+}
+
+fn normalized_link_key_with_case(cell: &Data, case_insensitive: bool) -> String {
+    if case_insensitive {
+        normalized_link_key_from_cell(cell)
+    } else {
+        match cell {
+            Data::Int(v) => v.to_string(),
+            Data::Float(v) => {
+                if v.fract() == 0.0 && v.is_finite() {
+                    format!("{v:.0}")
+                } else {
+                    v.to_string()
+                }
+            }
+            Data::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+            _ => cell_to_preview_string(cell).trim().to_string(),
+        }
+    }
 }
 
 fn count_descendants(doc: &Document, rid: RecordId) -> usize {
@@ -1709,5 +1833,440 @@ mod tests {
         let mut hist = UndoHistory::new();
         hist.apply(&mut doc, Operation::Batch(outcome.operations), "Mesclar")
             .expect("merge batch must not reference parents deleted earlier in the batch");
+    }
+
+    #[test]
+    fn merge_import_valid_only_skips_invalid_rows_without_writing_value_invalid_i07() {
+        let (mut doc, ids) = build_demo_document();
+        let path = std::env::temp_dir().join(format!(
+            "nestor_xl_merge_inv_row_{}.xlsx",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut wb = rust_xlsxwriter::Workbook::new();
+        let ws = wb.add_worksheet();
+        ws.set_name("Itens").unwrap();
+        ws.write_string(0, 0, "uid").unwrap();
+        ws.write_string(0, 1, "Qtde").unwrap();
+        let r0 = doc.root_records[0];
+        let item0 = doc.record(r0).unwrap().children(ids.ped_itens)[0];
+        let item1 = doc.record(r0).unwrap().children(ids.ped_itens)[1];
+        ws.write_string(1, 0, item0.0.to_string()).unwrap();
+        ws.write_number(1, 1, 77.0).unwrap();
+        ws.write_string(2, 0, item1.0.to_string()).unwrap();
+        ws.write_string(2, 1, "INVALIDO").unwrap();
+        wb.save(&path).unwrap();
+
+        let prev = preview_excel_source(&path, &ExcelSourceRef::sheet("Itens"), true, None, "Col")
+            .unwrap();
+        let mut cols = build_merge_column_configs(&doc, ids.item_type, &prev.columns, None);
+        for c in &mut cols {
+            if c.source_name == "Qtde" {
+                c.choice = ExcelColumnTypeChoice::Decimal;
+                c.action = AppendColumnAction::MapToExisting(ids.item_qtde);
+            }
+        }
+        let spec = MergeSourceSpec {
+            source: ExcelSourceRef::sheet("Itens"),
+            has_header: true,
+            header_row_1based: None,
+            target_type: ids.item_type,
+            parent_source_idx: None,
+            link_source_col_idx: None,
+            parent_link_target_field: None,
+            orphan_policy: OrphanPolicy::Error,
+            match_keys: vec![MergeKeyColumn {
+                source_index: 0,
+                target_field: None,
+            }],
+            case_insensitive_keys: true,
+            existing_policy: MergeExistingPolicy::OverwriteNonEmpty,
+            new_policy: MergeNewPolicy::Ignore,
+            missing_policy: MergeMissingPolicy::Keep,
+            dup_sheet_policy: MergeDuplicateSheetPolicy::UseFirst,
+            dup_doc_policy: MergeDuplicateDocPolicy::UpdateFirst,
+            replace_all_formulas: false,
+            columns: cols,
+        };
+        let outcome = build_merge_import_plan(
+            &doc,
+            &path,
+            &[spec],
+            ImportErrorPolicy::ImportValidOnly,
+            "R$",
+            false,
+            &|_, _| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(outcome.error_count, 1);
+        assert_eq!(outcome.updated, 1);
+        let mut hist = UndoHistory::new();
+        hist.apply(&mut doc, Operation::Batch(outcome.operations), "Mesclar")
+            .unwrap();
+        assert_eq!(
+            doc.record(item0).unwrap().get_scalar(ids.item_qtde),
+            &Value::Number(Decimal::from_i64(77))
+        );
+        assert!(
+            !doc.record(item1)
+                .unwrap()
+                .get_scalar(ids.item_qtde)
+                .is_invalid(),
+            "linha com erro não deve gravar Value::Invalid em ImportValidOnly"
+        );
+    }
+
+    #[test]
+    fn merge_create_empty_parent_creates_root_and_links_child_i07() {
+        let (mut doc, ids) = build_demo_document();
+        let path = std::env::temp_dir().join(format!(
+            "nestor_xl_merge_empty_parent_{}.xlsx",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut wb = rust_xlsxwriter::Workbook::new();
+        let ws_p = wb.add_worksheet();
+        ws_p.set_name("Pedido").unwrap();
+        ws_p.write_string(0, 0, "Cliente").unwrap();
+        ws_p.write_string(1, 0, "ClienteExistenteX").unwrap();
+        let ws_i = wb.add_worksheet();
+        ws_i.set_name("Itens").unwrap();
+        ws_i.write_string(0, 0, "Pedido").unwrap();
+        ws_i.write_string(0, 1, "Produto").unwrap();
+        ws_i.write_string(1, 0, "ClienteCriadoPorOrfao").unwrap();
+        ws_i.write_string(1, 1, "Webcam").unwrap();
+        wb.save(&path).unwrap();
+
+        let prev_p =
+            preview_excel_source(&path, &ExcelSourceRef::sheet("Pedido"), true, None, "Col")
+                .unwrap();
+        let prev_i =
+            preview_excel_source(&path, &ExcelSourceRef::sheet("Itens"), true, None, "Col")
+                .unwrap();
+        let spec_p = MergeSourceSpec {
+            source: ExcelSourceRef::sheet("Pedido"),
+            has_header: true,
+            header_row_1based: None,
+            target_type: ids.root_type,
+            parent_source_idx: None,
+            link_source_col_idx: None,
+            parent_link_target_field: None,
+            orphan_policy: OrphanPolicy::Error,
+            match_keys: vec![MergeKeyColumn {
+                source_index: 0,
+                target_field: Some(ids.ped_cliente),
+            }],
+            case_insensitive_keys: true,
+            existing_policy: MergeExistingPolicy::DoNotChange,
+            new_policy: MergeNewPolicy::Ignore,
+            missing_policy: MergeMissingPolicy::Keep,
+            dup_sheet_policy: MergeDuplicateSheetPolicy::UseFirst,
+            dup_doc_policy: MergeDuplicateDocPolicy::UpdateFirst,
+            replace_all_formulas: false,
+            columns: build_merge_column_configs(&doc, ids.root_type, &prev_p.columns, None),
+        };
+        let spec_i = MergeSourceSpec {
+            source: ExcelSourceRef::sheet("Itens"),
+            has_header: true,
+            header_row_1based: None,
+            target_type: ids.item_type,
+            parent_source_idx: Some(0),
+            link_source_col_idx: Some(0),
+            parent_link_target_field: Some(ids.ped_cliente),
+            orphan_policy: OrphanPolicy::CreateEmptyParent,
+            match_keys: vec![MergeKeyColumn {
+                source_index: 1,
+                target_field: Some(ids.item_prod),
+            }],
+            case_insensitive_keys: true,
+            existing_policy: MergeExistingPolicy::OverwriteNonEmpty,
+            new_policy: MergeNewPolicy::Create,
+            missing_policy: MergeMissingPolicy::Keep,
+            dup_sheet_policy: MergeDuplicateSheetPolicy::UseFirst,
+            dup_doc_policy: MergeDuplicateDocPolicy::UpdateFirst,
+            replace_all_formulas: false,
+            columns: build_merge_column_configs(&doc, ids.item_type, &prev_i.columns, Some(0)),
+        };
+        let roots_before = doc.root_records.len();
+        let outcome = build_merge_import_plan(
+            &doc,
+            &path,
+            &[spec_p, spec_i],
+            ImportErrorPolicy::AbortAll,
+            "R$",
+            false,
+            &|_, _| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(
+            outcome.error_count, 0,
+            "CreateEmptyParent não deve falhar: {:?}",
+            outcome.validation_errors
+        );
+        let mut hist = UndoHistory::new();
+        hist.apply(&mut doc, Operation::Batch(outcome.operations), "Mesclar")
+            .unwrap();
+        assert_eq!(doc.root_records.len(), roots_before + 1);
+        let created_root = *doc.root_records.last().unwrap();
+        assert_eq!(
+            doc.record(created_root)
+                .unwrap()
+                .get_scalar(ids.ped_cliente),
+            &Value::Text("ClienteCriadoPorOrfao".into())
+        );
+        let children = doc.record(created_root).unwrap().children(ids.ped_itens);
+        assert_eq!(children.len(), 1);
+        assert_eq!(
+            doc.record(children[0]).unwrap().get_scalar(ids.item_prod),
+            &Value::Text("Webcam".into())
+        );
+    }
+
+    #[test]
+    fn merge_child_resolution_respects_case_sensitive_and_composite_parent_keys_i07() {
+        let (mut doc, ids) = build_demo_document();
+        let code_f = FieldDef::scalar("Codigo", ScalarKind::Text);
+        let code_fid = code_f.id;
+        doc.schema
+            .type_def_mut(ids.root_type)
+            .unwrap()
+            .fields
+            .push(code_f);
+        let path = std::env::temp_dir().join(format!(
+            "nestor_xl_merge_case_{}.xlsx",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut wb = rust_xlsxwriter::Workbook::new();
+        let ws_p = wb.add_worksheet();
+        ws_p.set_name("Pedido").unwrap();
+        ws_p.write_string(0, 0, "Codigo").unwrap();
+        ws_p.write_string(0, 1, "Cliente").unwrap();
+        ws_p.write_string(1, 0, "CASE-1").unwrap();
+        ws_p.write_string(1, 1, "Maiuscula").unwrap();
+        ws_p.write_string(2, 0, "case-1").unwrap();
+        ws_p.write_string(2, 1, "Minuscula").unwrap();
+
+        let ws_i = wb.add_worksheet();
+        ws_i.set_name("Itens").unwrap();
+        ws_i.write_string(0, 0, "PedidoCod").unwrap();
+        ws_i.write_string(0, 1, "Produto").unwrap();
+        ws_i.write_string(1, 0, "CASE-1").unwrap();
+        ws_i.write_string(1, 1, "ProdUpper").unwrap();
+        ws_i.write_string(2, 0, "case-1").unwrap();
+        ws_i.write_string(2, 1, "ProdLower").unwrap();
+        wb.save(&path).unwrap();
+
+        let prev_p =
+            preview_excel_source(&path, &ExcelSourceRef::sheet("Pedido"), true, None, "Col")
+                .unwrap();
+        let prev_i =
+            preview_excel_source(&path, &ExcelSourceRef::sheet("Itens"), true, None, "Col")
+                .unwrap();
+        let spec_p = MergeSourceSpec {
+            source: ExcelSourceRef::sheet("Pedido"),
+            has_header: true,
+            header_row_1based: None,
+            target_type: ids.root_type,
+            parent_source_idx: None,
+            link_source_col_idx: None,
+            parent_link_target_field: None,
+            orphan_policy: OrphanPolicy::Error,
+            // Chave composta no pai diferente de parent_link_target_field!
+            match_keys: vec![
+                MergeKeyColumn {
+                    source_index: 0,
+                    target_field: Some(code_fid),
+                },
+                MergeKeyColumn {
+                    source_index: 1,
+                    target_field: Some(ids.ped_cliente),
+                },
+            ],
+            case_insensitive_keys: false,
+            existing_policy: MergeExistingPolicy::OverwriteNonEmpty,
+            new_policy: MergeNewPolicy::Create,
+            missing_policy: MergeMissingPolicy::Keep,
+            dup_sheet_policy: MergeDuplicateSheetPolicy::Error,
+            dup_doc_policy: MergeDuplicateDocPolicy::Error,
+            replace_all_formulas: false,
+            columns: build_merge_column_configs(&doc, ids.root_type, &prev_p.columns, None),
+        };
+        let spec_i = MergeSourceSpec {
+            source: ExcelSourceRef::sheet("Itens"),
+            has_header: true,
+            header_row_1based: None,
+            target_type: ids.item_type,
+            parent_source_idx: Some(0),
+            link_source_col_idx: Some(0),
+            parent_link_target_field: Some(code_fid),
+            orphan_policy: OrphanPolicy::Error,
+            match_keys: vec![MergeKeyColumn {
+                source_index: 1,
+                target_field: Some(ids.item_prod),
+            }],
+            case_insensitive_keys: false,
+            existing_policy: MergeExistingPolicy::OverwriteNonEmpty,
+            new_policy: MergeNewPolicy::Create,
+            missing_policy: MergeMissingPolicy::Keep,
+            dup_sheet_policy: MergeDuplicateSheetPolicy::Error,
+            dup_doc_policy: MergeDuplicateDocPolicy::Error,
+            replace_all_formulas: false,
+            columns: build_merge_column_configs(&doc, ids.item_type, &prev_i.columns, Some(0)),
+        };
+        let outcome = build_merge_import_plan(
+            &doc,
+            &path,
+            &[spec_p, spec_i],
+            ImportErrorPolicy::AbortAll,
+            "R$",
+            false,
+            &|_, _| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(outcome.error_count, 0, "{:?}", outcome.validation_errors);
+
+        let mut hist = UndoHistory::new();
+        hist.apply(&mut doc, Operation::Batch(outcome.operations), "Mesclar")
+            .unwrap();
+
+        let p_upper = doc
+            .iter_records()
+            .find(|r| {
+                r.type_id == ids.root_type
+                    && r.get_scalar(code_fid) == &Value::Text("CASE-1".into())
+            })
+            .expect("pai CASE-1");
+        let p_lower = doc
+            .iter_records()
+            .find(|r| {
+                r.type_id == ids.root_type
+                    && r.get_scalar(code_fid) == &Value::Text("case-1".into())
+            })
+            .expect("pai case-1");
+        assert_eq!(
+            p_upper
+                .children(ids.ped_itens)
+                .iter()
+                .map(|cid| doc.record(*cid).unwrap().get_scalar(ids.item_prod).clone())
+                .collect::<Vec<_>>(),
+            vec![Value::Text("ProdUpper".into())]
+        );
+        assert_eq!(
+            p_lower
+                .children(ids.ped_itens)
+                .iter()
+                .map(|cid| doc.record(*cid).unwrap().get_scalar(ids.item_prod).clone())
+                .collect::<Vec<_>>(),
+            vec![Value::Text("ProdLower".into())]
+        );
+    }
+
+    #[test]
+    fn merge_map_to_existing_uses_target_schema_scalar_kind_i07() {
+        let (doc, ids) = build_demo_document();
+        let path = std::env::temp_dir().join(format!(
+            "nestor_xl_merge_kind_{}.xlsx",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut wb = rust_xlsxwriter::Workbook::new();
+        let ws = wb.add_worksheet();
+        ws.set_name("Itens").unwrap();
+        ws.write_string(0, 0, "uid").unwrap();
+        ws.write_string(0, 1, "Qtde").unwrap();
+        let r0 = doc.root_records[0];
+        let item0 = doc.record(r0).unwrap().children(ids.ped_itens)[0];
+        let item1 = doc.record(r0).unwrap().children(ids.ped_itens)[1];
+        ws.write_string(1, 0, item0.0.to_string()).unwrap();
+        ws.write_string(1, 1, "15").unwrap();
+        ws.write_string(2, 0, item1.0.to_string()).unwrap();
+        ws.write_string(2, 1, "nao_numero").unwrap();
+        wb.save(&path).unwrap();
+
+        let prev = preview_excel_source(&path, &ExcelSourceRef::sheet("Itens"), true, None, "Col")
+            .unwrap();
+        // Simula coluna inferida/escolhida inicialmente como GeneralText mas mapeada para Qtde (Number)
+        let mut cols = build_merge_column_configs(&doc, ids.item_type, &prev.columns, None);
+        for c in &mut cols {
+            if c.source_name == "Qtde" {
+                c.choice = ExcelColumnTypeChoice::GeneralText;
+                c.action = AppendColumnAction::MapToExisting(ids.item_qtde);
+            }
+        }
+        let spec = MergeSourceSpec {
+            source: ExcelSourceRef::sheet("Itens"),
+            has_header: true,
+            header_row_1based: None,
+            target_type: ids.item_type,
+            parent_source_idx: None,
+            link_source_col_idx: None,
+            parent_link_target_field: None,
+            orphan_policy: OrphanPolicy::Error,
+            match_keys: vec![MergeKeyColumn {
+                source_index: 0,
+                target_field: None,
+            }],
+            case_insensitive_keys: true,
+            existing_policy: MergeExistingPolicy::OverwriteNonEmpty,
+            new_policy: MergeNewPolicy::Ignore,
+            missing_policy: MergeMissingPolicy::Keep,
+            dup_sheet_policy: MergeDuplicateSheetPolicy::UseFirst,
+            dup_doc_policy: MergeDuplicateDocPolicy::UpdateFirst,
+            replace_all_formulas: false,
+            columns: cols,
+        };
+        let outcome = build_merge_import_plan(
+            &doc,
+            &path,
+            &[spec],
+            ImportErrorPolicy::ImportValidOnly,
+            "R$",
+            false,
+            &|_, _| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(
+            outcome.error_count, 1,
+            "texto inválido para campo Number deve gerar erro"
+        );
+        assert!(
+            outcome
+                .diffs
+                .iter()
+                .any(|d| d.col_name == "Qtde" && d.new_value == "15"),
+            "deveria atualizar item0 com Number(15)"
+        );
+        let mut doc_applied = doc;
+        let mut hist = UndoHistory::new();
+        hist.apply(
+            &mut doc_applied,
+            Operation::Batch(outcome.operations),
+            "Mesclar",
+        )
+        .unwrap();
+        assert_eq!(
+            doc_applied.record(item0).unwrap().get_scalar(ids.item_qtde),
+            &Value::Number(Decimal::from_i64(15))
+        );
     }
 }

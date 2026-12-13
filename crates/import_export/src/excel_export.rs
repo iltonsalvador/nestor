@@ -417,18 +417,19 @@ pub fn export_document_to_xlsx(
             }
 
             let selected_cols_for_type = opts.selected_fields.as_ref().and_then(|m| m.get(tid));
-            let mut export_fields: Vec<&FieldDef> = td
+            let export_fields: Vec<&FieldDef> = td
                 .scalar_fields()
                 .filter(|f| selected_cols_for_type.is_none_or(|set| set.contains(&f.id)))
                 .filter(|f| !hidden_cols.contains(&f.id))
                 .filter(|f| !(opts.exclude_calculated_fields && f.is_calculated()))
                 .collect();
 
-            // E37: evita incluir coluna duplicada se já existir uma coluna com o mesmo nome da ligação/chave do pai.
-            if let Some((_, ref parent_name, _)) = parent_link_info {
-                let norm_parent = normalize_match_name(parent_name);
-                export_fields.retain(|f| normalize_match_name(&f.name) != norm_parent);
-            }
+            // I07: nunca descartar coluna real cujo nome coincida com a aba pai ou com a chave sintética;
+            // desambigua os cabeçalhos sintéticos.
+            let reserved_data_names: HashSet<String> = export_fields
+                .iter()
+                .map(|f| normalize_match_name(&f.name))
+                .collect();
 
             let synthetic_col_name = match own_synthetic_key {
                 Some(ParentKeyFallback::Uid) => Some("uid"),
@@ -438,17 +439,23 @@ pub fn export_document_to_xlsx(
 
             let mut raw_headers = Vec::new();
             if let Some(syn_name) = synthetic_col_name {
-                // Evita duplicar se o próprio bloco já tiver uma coluna literal chamada uid/id igual.
-                if !export_fields
-                    .iter()
-                    .any(|f| normalize_match_name(&f.name) == syn_name)
-                {
-                    raw_headers.push(syn_name.to_string());
-                }
+                raw_headers.push(disambiguate_synthetic_header(
+                    syn_name,
+                    "_",
+                    true,
+                    &reserved_data_names,
+                    &raw_headers,
+                ));
             }
             let own_syn_active = raw_headers.len();
             if let Some((_, ref parent_name, _)) = parent_link_info {
-                raw_headers.push(parent_name.clone());
+                raw_headers.push(disambiguate_synthetic_header(
+                    parent_name,
+                    "_pai",
+                    false,
+                    &reserved_data_names,
+                    &raw_headers,
+                ));
             }
             for f in &export_fields {
                 raw_headers.push(f.name.clone());
@@ -621,7 +628,7 @@ pub fn export_document_to_xlsx(
                         .find(|f| f.unique_policy != UniquePolicy::None)
                         .map(|f| f.name.clone())
                 });
-            let parent_link_hdr = parent_link_info.as_ref().map(|(_, pnm, _)| pnm.clone());
+            let parent_link_hdr = parent_link_col.and_then(|c| headers.get(c as usize).cloned());
             exported_blocks.push(ExportedBlockMeta {
                 type_id: *tid,
                 sheet_name: sname.clone(),
@@ -1110,6 +1117,40 @@ pub fn to_table_name(raw: &str, used_lower: &mut HashSet<String>) -> String {
     candidate
 }
 
+fn disambiguate_synthetic_header(
+    base: &str,
+    tag: &str,
+    as_prefix: bool,
+    reserved_data_names: &HashSet<String>,
+    already_emitted: &[String],
+) -> String {
+    let is_taken = |cand: &str| {
+        let norm = normalize_match_name(cand);
+        reserved_data_names.contains(&norm)
+            || already_emitted
+                .iter()
+                .any(|h| normalize_match_name(h) == norm)
+    };
+    if !is_taken(base) {
+        return base.to_string();
+    }
+    let first = if as_prefix {
+        format!("{tag}{base}")
+    } else {
+        format!("{base}{tag}")
+    };
+    if !is_taken(&first) {
+        return first;
+    }
+    for n in 2..=1000usize {
+        let cand = format!("{first}_{n}");
+        if !is_taken(&cand) {
+            return cand;
+        }
+    }
+    first
+}
+
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
@@ -1499,6 +1540,86 @@ mod tests {
             rng.get((1, 2)).map(|d| d.to_string()),
             Some("123456789012345678".to_string())
         );
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn export_preserves_child_column_matching_parent_sheet_name_i07() {
+        use nestor_core::{RecordSubtree, Schema, TypeDef};
+        let mut schema = Schema::new_empty_with_root_name("Pedido");
+        let root_tid = schema.root_type;
+        let mut ped_num = FieldDef::scalar("Numero", ScalarKind::Text);
+        ped_num.unique_policy = nestor_core::UniquePolicy::Enforce;
+        let ped_num_id = ped_num.id;
+
+        let item_same_as_parent = FieldDef::scalar("Pedido", ScalarKind::Text);
+        let item_same_id = item_same_as_parent.id;
+        let item_prod = FieldDef::scalar("Produto", ScalarKind::Text);
+        let item_prod_id = item_prod.id;
+        let item_td = TypeDef::new("Itens", vec![item_same_as_parent, item_prod]);
+        let item_tid = item_td.id;
+        schema.types.insert(item_tid, item_td);
+
+        let list_f = FieldDef::list("Itens", item_tid);
+        let list_fid = list_f.id;
+        schema.type_def_mut(root_tid).unwrap().fields.push(ped_num);
+        schema.type_def_mut(root_tid).unwrap().fields.push(list_f);
+
+        let mut doc = Document::from_parts("ColisaoNome", schema);
+        let mut child_sub = RecordSubtree::new_empty(RecordId::new(), item_tid);
+        child_sub
+            .scalar_values
+            .insert(item_same_id, Value::Text("DADO-REAL-FILHO".into()));
+        child_sub
+            .scalar_values
+            .insert(item_prod_id, Value::Text("Mouse".into()));
+        let mut root_sub = RecordSubtree::new_empty(RecordId::new(), root_tid);
+        root_sub
+            .scalar_values
+            .insert(ped_num_id, Value::Text("PED-99".into()));
+        root_sub.children.insert(list_fid, vec![child_sub]);
+        doc.insert_subtree_at(None, 0, root_sub);
+
+        let path = std::env::temp_dir().join(format!(
+            "nestor_xl_col_collide_{}.xlsx",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let view = ViewState::new();
+        let res = export_document_to_xlsx(
+            &doc,
+            &view,
+            None,
+            &path,
+            &ExcelExportOptions::default(),
+            &|_, _| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+
+        let item_meta = res
+            .exported_blocks
+            .iter()
+            .find(|b| b.type_id == item_tid)
+            .unwrap();
+        assert_ne!(item_meta.parent_link_col.as_deref(), Some("Pedido"));
+
+        let mut wb = open_workbook_auto(&path).unwrap();
+        let rng = wb.worksheet_range("Itens").unwrap();
+        let headers: Vec<String> = (0..rng.width())
+            .map(|c| rng.get((0, c)).map(|d| d.to_string()).unwrap_or_default())
+            .collect();
+        let row1: Vec<String> = (0..rng.width())
+            .map(|c| rng.get((1, c)).map(|d| d.to_string()).unwrap_or_default())
+            .collect();
+        assert!(
+            headers.iter().any(|h| h == "Pedido") && row1.iter().any(|v| v == "DADO-REAL-FILHO"),
+            "coluna real 'Pedido' foi descartada: headers={headers:?} row1={row1:?}"
+        );
+        assert!(row1.iter().any(|v| v == "PED-99"));
 
         let _ = std::fs::remove_file(path);
     }
