@@ -67,6 +67,12 @@ nestor my-data.eda
 - Formula function names, separators (`,` / `;`), and error codes adapt to the active language, while formulas are stored canonically so switching languages never breaks documents.
 - **Automatic OS CJK font fallback** paired with bundled **Liberation Sans & Liberation Mono** (`SIL OFL 1.1`) fonts for crisp Latin/CJK rendering without `epaint` default fonts.
 
+**Fonts**
+
+- By default (`"font_source": "system"`), Nestor detects the OS default interface font on startup (GNOME, KDE, GTK, or Xfce via desktop config + `fc-match` with timeout on Linux; `SPI_GETNONCLIENTMETRICS` + Registry lookup on Windows) in a background thread so the window opens immediately without blocking.
+- **Fallback chain**: the detected OS font (`.ttf`, `.otf`, or indexed `.ttc`, capped at 20 MiB and loaded strictly from disk into memory without copying or redistributing system fonts) leads the `Proportional` family, followed immediately by bundled **Liberation Sans & Liberation Mono** (`SIL OFL 1.1`) so UI symbols and icons remain covered, plus optional OS CJK fallback (`zh-CN`). Monospace formatting, tests, and `--bench` always remain deterministic with the bundled fonts.
+- You can switch live (without restarting) between the system UI font and the embedded font in the ribbon's **More (`⋯`)** menu, or force `"font_source": "embedded"` in `settings.json`.
+
 **Interchange** (Excel, ODS, CSV/TSV, JSON): see [Import and export](#import-and-export).
 
 ## Import and export
