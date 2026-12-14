@@ -140,6 +140,7 @@ fn compute_collection_path(
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ViewChangeReport {
     pub roots_changed: bool,
+    pub roots_reordered_only: bool,
     pub affected_roots: Vec<RecordId>,
 }
 
@@ -394,6 +395,7 @@ impl ViewCache {
             self.rebuild(doc, view);
             return ViewChangeReport {
                 roots_changed: true,
+                roots_reordered_only: false,
                 affected_roots: Vec::new(),
             };
         }
@@ -434,6 +436,7 @@ impl ViewCache {
                 self.rebuild(doc, view);
                 return ViewChangeReport {
                     roots_changed: true,
+                    roots_reordered_only: false,
                     affected_roots: Vec::new(),
                 };
             }
@@ -448,6 +451,7 @@ impl ViewCache {
                     self.rebuild(doc, view);
                     return ViewChangeReport {
                         roots_changed: true,
+                        roots_reordered_only: false,
                         affected_roots: Vec::new(),
                     };
                 } else if !visible && currently_in_roots {
@@ -603,6 +607,12 @@ impl ViewCache {
             self.root_hidden_counts.insert(root_id, tracked);
         }
         visible
+    }
+
+    /// Indica se há coleções filhas com lista visível personalizada (filtro ou ordenação ativa).
+    #[must_use]
+    pub fn has_visible_children_overrides(&self) -> bool {
+        !self.visible_children.is_empty()
     }
 
     /// Retorna os IDs visíveis de uma coleção filha (O(1) sem cópia quando não filtrada/ordenada).

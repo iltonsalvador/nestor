@@ -125,6 +125,9 @@ impl LayoutEngine {
         for &root_id in &report.affected_roots {
             self.metrics.rebuild_root_subtree(doc, view, cache, root_id);
         }
+        if report.roots_reordered_only {
+            self.metrics.reorder_roots_fast(cache);
+        }
         if !inv.touched_collections.is_empty() {
             for (pid_opt, _) in &inv.touched_collections {
                 if let Some(pid) = pid_opt {
@@ -916,5 +919,145 @@ mod tests {
             layout.metrics.root_heights,
             fresh_layout.metrics.root_heights
         );
+    }
+
+    #[test]
+    fn optimized_layout_metrics_matches_reference_on_nested_and_custom_heights_c01() {
+        use nestor_core::synthetic::build_synthetic_benchmark;
+        use nestor_core::{DataOp, Decimal, Operation, UndoHistory, Value};
+        use nestor_view::{
+            AggKind, BlockSort, ColumnFilter, FilterCondition, FilterOp, SortDirection,
+        };
+
+        fn ref_height(
+            doc: &Document,
+            view: &ViewState,
+            cache: &ViewCache,
+            rid: RecordId,
+            is_root: bool,
+            has_root_subtotals: bool,
+        ) -> i64 {
+            let rec = doc.record(rid).unwrap();
+            let base_h = view
+                .row_heights
+                .get(&rid)
+                .copied()
+                .map(|h| h.clamp(MIN_ROW_HEIGHT, MAX_ROW_HEIGHT))
+                .unwrap_or(ROW_HEIGHT);
+            let td = doc.schema.type_def(rec.type_id).unwrap();
+            let list_fields: Vec<_> = td.list_fields().collect();
+            let content_h = if list_fields.is_empty() {
+                base_h
+            } else {
+                let mut max_h = base_h;
+                for lf in list_fields {
+                    if view.collapsed_blocks.contains(&lf.id) {
+                        max_h = max_h.max(base_h);
+                        continue;
+                    }
+                    let children = cache.children_for(doc, rid, lf.id);
+                    if children.is_empty() {
+                        max_h = max_h.max(ROW_HEIGHT);
+                        continue;
+                    }
+                    let sum: i64 = children
+                        .iter()
+                        .map(|&cid| ref_height(doc, view, cache, cid, false, has_root_subtotals))
+                        .sum();
+                    max_h = max_h.max(sum);
+                }
+                max_h
+            };
+            if is_root && has_root_subtotals {
+                content_h + SUBTOTAL_HEIGHT
+            } else {
+                content_h
+            }
+        }
+
+        // 1. Documento sintético com filtros, ordenação, subtotais, altura customizada e bloco recolhido
+        let (mut doc, ids) = build_synthetic_benchmark(40, 42);
+        let mut view = ViewState::new();
+        view.collapsed_blocks.insert(ids.ped_anexos);
+        view.aggregations.insert(ids.item_qtde, vec![AggKind::Sum]);
+        view.filters.insert(
+            ids.item_qtde,
+            ColumnFilter {
+                condition: Some(FilterCondition {
+                    op: FilterOp::Ge,
+                    operand: "3".into(),
+                }),
+                show_empty_parents: false,
+                ..Default::default()
+            },
+        );
+        view.sorts.insert(
+            ids.root_type,
+            BlockSort {
+                field_id: ids.ped_cliente,
+                direction: SortDirection::Asc,
+            },
+        );
+
+        let r0 = doc.root_records[0];
+        let first_item = doc.record(r0).unwrap().children(ids.ped_itens)[0];
+        let first_lote = doc.record(first_item).unwrap().children(ids.item_lotes)[0];
+        view.row_heights.insert(first_lote, 44);
+        view.row_heights.insert(doc.root_records[3], 36);
+
+        let mut cache = ViewCache::build(&doc, &view);
+        let mut engine = LayoutEngine::build(&doc, &view, &cache);
+        let has_sub = cache.has_root_subtotals(&doc, &view);
+
+        let expected_heights: Vec<i64> = cache
+            .visible_roots
+            .iter()
+            .map(|&rid| ref_height(&doc, &view, &cache, rid, true, has_sub))
+            .collect();
+        assert_eq!(engine.metrics.root_heights, expected_heights);
+        assert_eq!(engine.total_height(), expected_heights.iter().sum::<i64>());
+
+        // 2. Faixa gigante (>16 filhos) em bloco folha com e sem row_heights customizadas
+        let (giant_doc, gids) = build_giant_band_benchmark(2, 25);
+        let mut gview = ViewState::new();
+        let gcache = ViewCache::build(&giant_doc, &gview);
+        let gengine = LayoutEngine::build(&giant_doc, &gview, &gcache);
+        let g0 = giant_doc.root_records[0];
+        let g0_prefixes = gengine
+            .metrics
+            .collection_prefix_sums(g0, gids.ped_itens)
+            .expect("prefixos > 16 filhos");
+        assert_eq!(g0_prefixes.len(), 26);
+        assert_eq!(g0_prefixes[25], 25 * ROW_HEIGHT);
+
+        let g0_item5 = giant_doc.record(g0).unwrap().children(gids.ped_itens)[5];
+        gview.row_heights.insert(g0_item5, 50);
+        let gengine2 = LayoutEngine::build(&giant_doc, &gview, &gcache);
+        let g0_p2 = gengine2
+            .metrics
+            .collection_prefix_sums(g0, gids.ped_itens)
+            .unwrap();
+        assert_eq!(g0_p2[5], 5 * ROW_HEIGHT);
+        assert_eq!(g0_p2[6], 5 * ROW_HEIGHT + 50);
+        assert_eq!(g0_p2[25], 24 * ROW_HEIGHT + 50);
+
+        // 3. Edição incremental em item com row_height e subtotais
+        let mut hist = UndoHistory::new();
+        let inv = hist
+            .apply(
+                &mut doc,
+                Operation::Data(DataOp::SetCellValue {
+                    address: CellAddress::new(first_item, ids.item_qtde),
+                    value: Value::Number(Decimal::from_i64(1)),
+                }),
+                "hide item",
+            )
+            .unwrap();
+        let rep = cache.apply_invalidation(&doc, &view, &inv);
+        engine.apply_invalidation(&doc, &view, &cache, &inv, &rep);
+
+        let fresh = LayoutEngine::build(&doc, &view, &cache);
+        assert_eq!(engine.total_height(), fresh.total_height());
+        assert_eq!(engine.metrics.root_heights, fresh.metrics.root_heights);
     }
 }

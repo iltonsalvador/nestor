@@ -25,6 +25,7 @@ use crate::fenwick::FenwickTree;
 use nestor_core::{Document, FieldId, RecordId, TypeId};
 use nestor_view::{ViewCache, ViewState};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 pub const ROW_HEIGHT: i64 = 24;
 pub const MIN_ROW_HEIGHT: i64 = 18;
@@ -32,6 +33,8 @@ pub const MAX_ROW_HEIGHT: i64 = 400;
 pub const SUBTOTAL_HEIGHT: i64 = 24;
 /// Limite a partir do qual armazenamos somas de prefixo por coleção para busca binária intra-faixa.
 const PREFIX_INDEX_THRESHOLD: usize = 16;
+
+type ListFieldMetaMap = HashMap<TypeId, Vec<(FieldId, bool)>>;
 
 #[derive(Clone, Debug, Default)]
 pub struct LayoutMetrics {
@@ -44,10 +47,32 @@ pub struct LayoutMetrics {
     large_collection_prefixes: HashMap<(RecordId, FieldId), Vec<i64>>,
     /// Conjunto de tipos que possuem ao menos uma coleção filha.
     types_with_lists: HashSet<TypeId>,
+    /// Tabela pré-computada de campos `List` por tipo e flag `child_has_lists` (`[C01]`).
+    list_fields_by_type: Arc<ListFieldMetaMap>,
     pub has_root_subtotals: bool,
 }
 
 impl LayoutMetrics {
+    fn build_list_meta(
+        doc: &Document,
+        types_with_lists: &HashSet<TypeId>,
+    ) -> Arc<ListFieldMetaMap> {
+        let mut map: ListFieldMetaMap = HashMap::with_capacity(doc.schema.types.len());
+        for (tid, td) in &doc.schema.types {
+            let mut entries = Vec::new();
+            for f in td.list_fields() {
+                let child_has_lists = f
+                    .list_item_type()
+                    .is_some_and(|ctid| types_with_lists.contains(&ctid));
+                entries.push((f.id, child_has_lists));
+            }
+            if !entries.is_empty() {
+                map.insert(*tid, entries);
+            }
+        }
+        Arc::new(map)
+    }
+
     pub fn rebuild(&mut self, doc: &Document, view: &ViewState, cache: &ViewCache) {
         self.root_heights.clear();
         self.root_index.clear();
@@ -61,13 +86,36 @@ impl LayoutMetrics {
                 self.types_with_lists.insert(*tid);
             }
         }
+        let meta = Self::build_list_meta(doc, &self.types_with_lists);
+        self.list_fields_by_type = Arc::clone(&meta);
 
         let roots = &cache.visible_roots;
         self.root_heights.reserve(roots.len());
         self.root_index.reserve(roots.len());
+        let expected_parents = roots.len().saturating_mul(2);
+        if self.record_heights.capacity() < expected_parents {
+            self.record_heights
+                .reserve(expected_parents - self.record_heights.capacity());
+        }
+
+        let has_children_overrides = cache.has_visible_children_overrides();
+        let no_custom_row_heights = view.row_heights.is_empty();
+        let any_collapsed = !view.collapsed_blocks.is_empty();
 
         for (idx, &root_id) in roots.iter().enumerate() {
-            let h = self.compute_record_height(doc, view, cache, root_id, true);
+            let h = self.compute_record_height_fast(
+                doc,
+                view,
+                cache,
+                &meta,
+                root_id,
+                true,
+                true,
+                true,
+                has_children_overrides,
+                no_custom_row_heights,
+                any_collapsed,
+            );
             self.root_heights.push(h);
             self.root_index.insert(root_id, idx);
         }
@@ -75,8 +123,35 @@ impl LayoutMetrics {
         self.root_fenwick.rebuild(&self.root_heights);
     }
 
+    /// Reordena alturas de raízes existentes a partir de `record_heights` sem reconstruir subárvores (`[C01]`).
+    pub fn reorder_roots_fast(&mut self, cache: &ViewCache) {
+        let roots = &cache.visible_roots;
+        self.root_heights.clear();
+        self.root_index.clear();
+        self.root_heights.reserve(roots.len());
+        self.root_index.reserve(roots.len());
+        let fallback_h = if self.has_root_subtotals {
+            ROW_HEIGHT + SUBTOTAL_HEIGHT
+        } else {
+            ROW_HEIGHT
+        };
+        for (idx, &root_id) in roots.iter().enumerate() {
+            let h = self
+                .record_heights
+                .get(&root_id)
+                .copied()
+                .unwrap_or(fallback_h);
+            self.root_heights.push(h);
+            self.root_index.insert(root_id, idx);
+        }
+        self.root_fenwick.rebuild(&self.root_heights);
+    }
+
     #[must_use]
     pub fn base_row_height(view: &ViewState, record_id: RecordId) -> i64 {
+        if view.row_heights.is_empty() {
+            return ROW_HEIGHT;
+        }
         view.row_heights
             .get(&record_id)
             .copied()
@@ -115,6 +190,13 @@ impl LayoutMetrics {
             self.rebuild(doc, view, cache);
             return;
         }
+        if self.list_fields_by_type.is_empty() && !self.types_with_lists.is_empty() {
+            self.list_fields_by_type = Self::build_list_meta(doc, &self.types_with_lists);
+        }
+        let meta = Arc::clone(&self.list_fields_by_type);
+        let has_children_overrides = cache.has_visible_children_overrides();
+        let no_custom_row_heights = view.row_heights.is_empty();
+        let any_collapsed = !view.collapsed_blocks.is_empty();
 
         let mut chain = Vec::new();
         let mut cur = Some(record_id);
@@ -135,7 +217,19 @@ impl LayoutMetrics {
             }
             let is_root = i + 1 == chain.len();
             let old_h = self.record_height(doc, rid);
-            let new_h = self.compute_record_height_shallow(doc, view, cache, rid, is_root);
+            let new_h = self.compute_record_height_fast(
+                doc,
+                view,
+                cache,
+                &meta,
+                rid,
+                is_root,
+                false,
+                false,
+                has_children_overrides,
+                no_custom_row_heights,
+                any_collapsed,
+            );
             prev_changed = old_h != new_h;
             if is_root {
                 if let Some(&idx) = self.root_index.get(&rid) {
@@ -162,7 +256,26 @@ impl LayoutMetrics {
             self.rebuild(doc, view, cache);
             return;
         }
-        let new_h = self.compute_record_height(doc, view, cache, root_id, true);
+        if self.list_fields_by_type.is_empty() && !self.types_with_lists.is_empty() {
+            self.list_fields_by_type = Self::build_list_meta(doc, &self.types_with_lists);
+        }
+        let meta = Arc::clone(&self.list_fields_by_type);
+        let has_children_overrides = cache.has_visible_children_overrides();
+        let no_custom_row_heights = view.row_heights.is_empty();
+        let any_collapsed = !view.collapsed_blocks.is_empty();
+        let new_h = self.compute_record_height_fast(
+            doc,
+            view,
+            cache,
+            &meta,
+            root_id,
+            true,
+            true,
+            false,
+            has_children_overrides,
+            no_custom_row_heights,
+            any_collapsed,
+        );
         if let Some(&idx) = self.root_index.get(&root_id) {
             let prev_root = self.root_heights[idx];
             if prev_root != new_h {
@@ -172,42 +285,30 @@ impl LayoutMetrics {
         }
     }
 
-    fn compute_record_height_shallow(
+    #[allow(clippy::too_many_arguments)]
+    fn compute_record_height_fast(
         &mut self,
         doc: &Document,
         view: &ViewState,
         cache: &ViewCache,
-        record_id: RecordId,
-        is_root: bool,
-    ) -> i64 {
-        self.compute_record_height_inner(doc, view, cache, record_id, is_root, false)
-    }
-
-    fn compute_record_height(
-        &mut self,
-        doc: &Document,
-        view: &ViewState,
-        cache: &ViewCache,
-        record_id: RecordId,
-        is_root: bool,
-    ) -> i64 {
-        self.compute_record_height_inner(doc, view, cache, record_id, is_root, true)
-    }
-
-    fn compute_record_height_inner(
-        &mut self,
-        doc: &Document,
-        view: &ViewState,
-        cache: &ViewCache,
+        meta: &ListFieldMetaMap,
         record_id: RecordId,
         is_root: bool,
         recurse_children: bool,
+        is_full_rebuild: bool,
+        has_children_overrides: bool,
+        no_custom_row_heights: bool,
+        any_collapsed: bool,
     ) -> i64 {
         let Some(rec) = doc.record(record_id) else {
             return ROW_HEIGHT;
         };
-        let base_h = Self::base_row_height(view, record_id);
-        if !self.types_with_lists.contains(&rec.type_id) {
+        let base_h = if no_custom_row_heights {
+            ROW_HEIGHT
+        } else {
+            Self::base_row_height(view, record_id)
+        };
+        let Some(list_fields) = meta.get(&rec.type_id) else {
             let total = if is_root && self.has_root_subtotals {
                 base_h + SUBTOTAL_HEIGHT
             } else {
@@ -215,43 +316,86 @@ impl LayoutMetrics {
             };
             if total != ROW_HEIGHT {
                 self.record_heights.insert(record_id, total);
-            } else {
+            } else if !is_full_rebuild {
                 self.record_heights.remove(&record_id);
             }
             return total;
-        }
-        let Some(td) = doc.schema.type_def(rec.type_id) else {
-            return base_h;
         };
 
         let mut max_child_block_h = base_h;
-        for f in td.list_fields() {
-            if view.collapsed_blocks.contains(&f.id) {
+        for &(fid, child_has_lists) in list_fields {
+            if any_collapsed && view.collapsed_blocks.contains(&fid) {
                 max_child_block_h = max_child_block_h.max(base_h);
                 continue;
             }
-            let children = cache.children_for(doc, record_id, f.id);
+            let children: &[RecordId] = if has_children_overrides {
+                cache.children_for(doc, record_id, fid)
+            } else {
+                rec.children(fid)
+            };
             if children.is_empty() {
                 // Espaço de adição ocupa 1 linha.
                 max_child_block_h = max_child_block_h.max(ROW_HEIGHT);
-                self.large_collection_prefixes.remove(&(record_id, f.id));
+                if !is_full_rebuild {
+                    self.large_collection_prefixes.remove(&(record_id, fid));
+                }
                 continue;
             }
+
+            // Fast-path O(1) para blocos folha sem alturas customizadas (`[C01]`).
+            if !child_has_lists && no_custom_row_heights {
+                let len = children.len();
+                let sum = (len as i64) * ROW_HEIGHT;
+                if len > PREFIX_INDEX_THRESHOLD {
+                    let prefixes: Vec<i64> = (0..=len).map(|i| (i as i64) * ROW_HEIGHT).collect();
+                    self.large_collection_prefixes
+                        .insert((record_id, fid), prefixes);
+                } else if !is_full_rebuild {
+                    self.large_collection_prefixes.remove(&(record_id, fid));
+                }
+                max_child_block_h = max_child_block_h.max(sum);
+                continue;
+            }
+
             let mut sum = 0i64;
             if children.len() > PREFIX_INDEX_THRESHOLD {
                 let mut prefixes = Vec::with_capacity(children.len() + 1);
                 prefixes.push(0);
                 for &cid in children {
-                    let ch = self.resolve_child_height(doc, view, cache, cid, recurse_children);
+                    let ch = self.resolve_child_height(
+                        doc,
+                        view,
+                        cache,
+                        meta,
+                        cid,
+                        recurse_children,
+                        is_full_rebuild,
+                        has_children_overrides,
+                        no_custom_row_heights,
+                        any_collapsed,
+                    );
                     sum += ch;
                     prefixes.push(sum);
                 }
                 self.large_collection_prefixes
-                    .insert((record_id, f.id), prefixes);
+                    .insert((record_id, fid), prefixes);
             } else {
-                self.large_collection_prefixes.remove(&(record_id, f.id));
+                if !is_full_rebuild {
+                    self.large_collection_prefixes.remove(&(record_id, fid));
+                }
                 for &cid in children {
-                    sum += self.resolve_child_height(doc, view, cache, cid, recurse_children);
+                    sum += self.resolve_child_height(
+                        doc,
+                        view,
+                        cache,
+                        meta,
+                        cid,
+                        recurse_children,
+                        is_full_rebuild,
+                        has_children_overrides,
+                        no_custom_row_heights,
+                        any_collapsed,
+                    );
                 }
             }
             max_child_block_h = max_child_block_h.max(sum);
@@ -266,21 +410,54 @@ impl LayoutMetrics {
         total
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resolve_child_height(
         &mut self,
         doc: &Document,
         view: &ViewState,
         cache: &ViewCache,
+        meta: &ListFieldMetaMap,
         cid: RecordId,
         recurse_children: bool,
+        is_full_rebuild: bool,
+        has_children_overrides: bool,
+        no_custom_row_heights: bool,
+        any_collapsed: bool,
     ) -> i64 {
+        if recurse_children {
+            return self.compute_record_height_fast(
+                doc,
+                view,
+                cache,
+                meta,
+                cid,
+                false,
+                true,
+                is_full_rebuild,
+                has_children_overrides,
+                no_custom_row_heights,
+                any_collapsed,
+            );
+        }
         let needs_init = !self.record_heights.contains_key(&cid)
-            && (view.row_heights.contains_key(&cid)
+            && ((!no_custom_row_heights && view.row_heights.contains_key(&cid))
                 || doc
                     .record(cid)
                     .is_some_and(|r| self.types_with_lists.contains(&r.type_id)));
-        if recurse_children || needs_init {
-            self.compute_record_height_inner(doc, view, cache, cid, false, true)
+        if needs_init {
+            self.compute_record_height_fast(
+                doc,
+                view,
+                cache,
+                meta,
+                cid,
+                false,
+                true,
+                is_full_rebuild,
+                has_children_overrides,
+                no_custom_row_heights,
+                any_collapsed,
+            )
         } else {
             self.record_height(doc, cid)
         }
