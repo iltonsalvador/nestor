@@ -21,15 +21,16 @@
 //! ordenadas (economizando RAM em 100k+ registros) e acopla `eval_cache` para que
 //! fórmulas `*VISÍVEIS` respeitem os filtros ativos (`docs/04-grade-layout-e-desempenho.md`).
 
-use crate::aggregate::{AggKind, AggResult, AggStream};
+use crate::aggregate::{AdditiveAggAccum, AggKind, AggResult, AggStream};
 use crate::filter::{distinct_key, CompiledColumnFilter};
-use crate::sort::{sort_record_ids_direct, sort_record_ids_with};
+use crate::sort::{cmp_records_direct, sort_record_ids_direct, sort_record_ids_with};
 use crate::ViewState;
 use nestor_core::{
     CellAddress, ChangeInvalidation, Document, FieldId, NaiveDate, RecordId, TypeId, Value,
 };
 use nestor_formulas::{EvalCache, EvalValue, FormulaError, VisibilityScope};
 use std::collections::{HashMap, HashSet};
+use std::sync::RwLock;
 
 /// Contexto pré-compilado uma única vez por reconstrução/atualização do `ViewCache` (`[D03]`),
 /// evitando clonar `DependencyGraph`, recalcular `subtree_types` e recompilar filtros por registro.
@@ -154,13 +155,18 @@ pub struct ViewChangeReport {
     pub affected_roots: Vec<RecordId>,
 }
 
+/// Mapa em cache dos valores distintos e contagens de vazios por coluna.
+type DistinctValuesMap = HashMap<FieldId, (Vec<(String, usize)>, usize)>;
+
 /// Cache derivado de exibição em memória (não persistido no `.eda`).
 ///
 /// Recalculado de forma completa em mudanças de schema/filtro/ordenação e de forma
 /// incremental quando apenas células ou coleções pontuais são editadas.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct ViewCache {
     pub visible_roots: Vec<RecordId>,
+    /// Conjunto O(1) sincronizado com `visible_roots`.
+    visible_root_set: HashSet<RecordId>,
     /// Apenas coleções filtradas ou ordenadas recebem entradas dedicadas (economia de RAM em 100k).
     visible_children: HashMap<(RecordId, FieldId), Vec<RecordId>>,
     pub hidden_counts: HashMap<TypeId, usize>,
@@ -168,6 +174,12 @@ pub struct ViewCache {
     root_hidden_counts: HashMap<RecordId, Vec<(TypeId, usize)>>,
     pub subtotals: HashMap<(RecordId, FieldId), Vec<AggResult>>,
     pub grand_totals: HashMap<FieldId, Vec<AggResult>>,
+    /// Acumuladores aditivos por raiz para atualização incremental O(1) do total geral (`[C03]`).
+    root_agg_accums: HashMap<(RecordId, FieldId), AdditiveAggAccum>,
+    /// Acumuladores aditivos globais sincronizados com `root_agg_accums`.
+    grand_agg_accums: HashMap<FieldId, AdditiveAggAccum>,
+    /// Cache de valores distintos por coluna para popover de filtro, invalidado a cada edição.
+    distinct_cache: RwLock<DistinctValuesMap>,
     /// Tipos cuja subárvore possui algum filtro ou ordenação ativa.
     active_filter_types: HashSet<TypeId>,
     /// Cache incremental de avaliação de fórmulas e índice hash O(1).
@@ -175,6 +187,32 @@ pub struct ViewCache {
     /// Contador de recálculos do total geral (instrumentação para testes `[D03]`).
     #[cfg(test)]
     pub grand_total_recompute_count: usize,
+}
+
+impl Clone for ViewCache {
+    fn clone(&self) -> Self {
+        let distinct = self
+            .distinct_cache
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        Self {
+            visible_roots: self.visible_roots.clone(),
+            visible_root_set: self.visible_root_set.clone(),
+            visible_children: self.visible_children.clone(),
+            hidden_counts: self.hidden_counts.clone(),
+            root_hidden_counts: self.root_hidden_counts.clone(),
+            subtotals: self.subtotals.clone(),
+            grand_totals: self.grand_totals.clone(),
+            root_agg_accums: self.root_agg_accums.clone(),
+            grand_agg_accums: self.grand_agg_accums.clone(),
+            distinct_cache: RwLock::new(distinct),
+            active_filter_types: self.active_filter_types.clone(),
+            eval_cache: self.eval_cache.clone(),
+            #[cfg(test)]
+            grand_total_recompute_count: self.grand_total_recompute_count,
+        }
+    }
 }
 
 impl VisibilityScope for ViewCache {
@@ -337,11 +375,15 @@ impl ViewCache {
     /// Reconstrução completa (chamada ao abrir documento ou alterar schema/filtros/ordenação).
     pub fn rebuild(&mut self, doc: &Document, view: &ViewState) {
         self.visible_roots.clear();
+        self.visible_root_set.clear();
         self.visible_children.clear();
         self.hidden_counts.clear();
         self.root_hidden_counts.clear();
         self.subtotals.clear();
         self.grand_totals.clear();
+        self.root_agg_accums.clear();
+        self.grand_agg_accums.clear();
+        self.clear_distinct_cache();
         self.eval_cache.rebuild_schema(doc);
         self.active_filter_types = compute_types_with_filters(doc, view);
 
@@ -354,10 +396,12 @@ impl ViewCache {
             && !self.any_subtree_needs_traversal(doc, view)
         {
             self.visible_roots = doc.root_records.clone();
+            self.visible_root_set = self.visible_roots.iter().copied().collect();
         } else {
             let filter_ctx = FilterContext::build(doc, view, &self.eval_cache, None);
             let mut local_hidden_buf: Vec<(TypeId, usize)> = Vec::with_capacity(4);
             self.visible_roots.reserve(doc.root_records.len());
+            self.visible_root_set.reserve(doc.root_records.len());
             for &root_id in &doc.root_records {
                 if self.eval_root_with_hidden_tracking(
                     doc,
@@ -367,6 +411,7 @@ impl ViewCache {
                     &mut local_hidden_buf,
                 ) {
                     self.visible_roots.push(root_id);
+                    self.visible_root_set.insert(root_id);
                 }
             }
             if let Some(sort) = root_sort {
@@ -400,6 +445,12 @@ impl ViewCache {
         }
     }
 
+    fn clear_distinct_cache(&self) {
+        if let Ok(mut guard) = self.distinct_cache.write() {
+            guard.clear();
+        }
+    }
+
     fn any_subtree_needs_traversal(&self, doc: &Document, view: &ViewState) -> bool {
         !self.active_filter_types.is_empty()
             || !view.sorts.is_empty()
@@ -423,6 +474,7 @@ impl ViewCache {
             };
         }
 
+        self.clear_distinct_cache();
         let mut report = ViewChangeReport::default();
 
         let calc_affected = self.eval_cache.invalidate_on_change(doc, inv);
@@ -440,6 +492,7 @@ impl ViewCache {
                 || view.sorts.values().any(|s| s.field_id == *fid)
         }) || !inv.touched_collections.is_empty();
 
+        let mut visibility_changed_roots: Vec<RecordId> = Vec::new();
         if needs_filter_or_sort {
             let mut roots_to_refresh: HashSet<RecordId> = HashSet::new();
             for &rid in &inv.touched_records {
@@ -464,31 +517,61 @@ impl ViewCache {
                 };
             }
 
+            let root_sort = view.sorts.get(&doc.schema.root_type).copied();
+            let can_incremental_root_pos = roots_to_refresh.len() <= 8
+                && doc.cell_overrides.is_empty()
+                && root_sort.is_none_or(|s| !self.eval_cache.is_calculated_field(s.field_id));
+
             let filter_ctx = FilterContext::build(doc, view, &self.eval_cache, None);
             let mut local_hidden_buf: Vec<(TypeId, usize)> = Vec::with_capacity(4);
-            for root_id in &roots_to_refresh {
-                self.clear_subtree_entries(doc, *root_id, &view.aggregations);
+            for &root_id in &roots_to_refresh {
+                self.clear_subtree_entries(doc, root_id, &view.aggregations);
                 let visible = self.eval_root_with_hidden_tracking(
                     doc,
                     view,
-                    *root_id,
+                    root_id,
                     &filter_ctx,
                     &mut local_hidden_buf,
                 );
-                let currently_in_roots = self.visible_roots.contains(root_id);
+                let currently_in_roots = self.visible_root_set.contains(&root_id);
                 if visible && !currently_in_roots {
-                    // Recoloca em ordem canônica quando volta a ficar visível.
-                    self.rebuild(doc, view);
-                    return ViewChangeReport {
-                        roots_changed: true,
-                        roots_reordered_only: false,
-                        affected_roots: Vec::new(),
-                    };
+                    if can_incremental_root_pos {
+                        let insert_idx = if let Some(sort) = root_sort {
+                            self.visible_roots.partition_point(|&other| {
+                                cmp_records_direct(doc, other, root_id, sort).is_lt()
+                            })
+                        } else {
+                            let target_pos = doc
+                                .record_position_in_parent(root_id)
+                                .map(|(_, i)| i)
+                                .unwrap_or(usize::MAX);
+                            self.visible_roots.partition_point(|&other| {
+                                doc.record_position_in_parent(other)
+                                    .map(|(_, i)| i)
+                                    .unwrap_or(usize::MAX)
+                                    < target_pos
+                            })
+                        };
+                        self.visible_roots.insert(insert_idx, root_id);
+                        self.visible_root_set.insert(root_id);
+                        report.roots_changed = true;
+                        visibility_changed_roots.push(root_id);
+                    } else {
+                        // Recoloca em ordem canônica quando volta a ficar visível com fórmula calculada no sort.
+                        self.rebuild(doc, view);
+                        return ViewChangeReport {
+                            roots_changed: true,
+                            roots_reordered_only: false,
+                            affected_roots: Vec::new(),
+                        };
+                    }
                 } else if !visible && currently_in_roots {
-                    self.visible_roots.retain(|id| id != root_id);
+                    self.visible_roots.retain(|id| *id != root_id);
+                    self.visible_root_set.remove(&root_id);
                     report.roots_changed = true;
+                    visibility_changed_roots.push(root_id);
                 } else if visible {
-                    report.affected_roots.push(*root_id);
+                    report.affected_roots.push(root_id);
                 }
             }
             self.eval_cache.invalidate_visible_dependents();
@@ -506,36 +589,78 @@ impl ViewCache {
                     }
                 }
             }
-            if let Some(sort) = view.sorts.get(&doc.schema.root_type).copied() {
+            if let Some(sort) = root_sort {
                 if all_touched_fields.contains(&sort.field_id) || report.roots_changed {
-                    let vis_set: HashSet<RecordId> = self.visible_roots.iter().copied().collect();
-                    let mut tmp: Vec<RecordId> = doc
-                        .root_records
-                        .iter()
-                        .copied()
-                        .filter(|rid| vis_set.contains(rid))
-                        .collect();
-                    if !self.eval_cache.is_calculated_field(sort.field_id)
-                        && doc.cell_overrides.is_empty()
-                    {
-                        sort_record_ids_direct(doc, &mut tmp, sort);
+                    let is_direct_sort = !self.eval_cache.is_calculated_field(sort.field_id)
+                        && doc.cell_overrides.is_empty();
+                    if is_direct_sort && roots_to_refresh.len() <= 8 {
+                        if all_touched_fields.contains(&sort.field_id) {
+                            for &rid in &roots_to_refresh {
+                                if !self.visible_root_set.contains(&rid) {
+                                    continue;
+                                }
+                                if let Some(old_pos) =
+                                    self.visible_roots.iter().position(|&id| id == rid)
+                                {
+                                    let out_of_left = old_pos > 0
+                                        && cmp_records_direct(
+                                            doc,
+                                            self.visible_roots[old_pos - 1],
+                                            rid,
+                                            sort,
+                                        )
+                                        .is_gt();
+                                    let out_of_right = old_pos + 1 < self.visible_roots.len()
+                                        && cmp_records_direct(
+                                            doc,
+                                            rid,
+                                            self.visible_roots[old_pos + 1],
+                                            sort,
+                                        )
+                                        .is_gt();
+                                    if out_of_left || out_of_right {
+                                        self.visible_roots.remove(old_pos);
+                                        let new_pos =
+                                            self.visible_roots.partition_point(|&other| {
+                                                cmp_records_direct(doc, other, rid, sort).is_lt()
+                                            });
+                                        self.visible_roots.insert(new_pos, rid);
+                                        if !report.roots_changed && new_pos != old_pos {
+                                            report.roots_reordered_only = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     } else {
-                        let scope = ViewVisibilityRef {
-                            visible_roots: &self.visible_roots,
-                            visible_children: &self.visible_children,
-                        };
-                        sort_record_ids_with(&mut tmp, sort.direction, |rid| {
-                            self.eval_cache.eval_cell(
-                                doc,
-                                &scope,
-                                CellAddress::new(rid, sort.field_id),
-                                false,
-                            )
-                        });
-                    }
-                    if self.visible_roots != tmp {
-                        self.visible_roots = tmp;
-                        report.roots_changed = true;
+                        let mut tmp: Vec<RecordId> = doc
+                            .root_records
+                            .iter()
+                            .copied()
+                            .filter(|rid| self.visible_root_set.contains(rid))
+                            .collect();
+                        if is_direct_sort {
+                            sort_record_ids_direct(doc, &mut tmp, sort);
+                        } else {
+                            let scope = ViewVisibilityRef {
+                                visible_roots: &self.visible_roots,
+                                visible_children: &self.visible_children,
+                            };
+                            sort_record_ids_with(&mut tmp, sort.direction, |rid| {
+                                self.eval_cache.eval_cell(
+                                    doc,
+                                    &scope,
+                                    CellAddress::new(rid, sort.field_id),
+                                    false,
+                                )
+                            });
+                        }
+                        if self.visible_roots != tmp {
+                            self.visible_roots = tmp;
+                            if !report.roots_changed {
+                                report.roots_reordered_only = true;
+                            }
+                        }
                     }
                 }
             }
@@ -549,7 +674,7 @@ impl ViewCache {
                 || report.roots_changed
                 || !report.affected_roots.is_empty();
             if agg_touched {
-                // Atualiza subtotais apenas dos raízes tocados e total geral quando agregação muda.
+                // Atualiza subtotais apenas dos raízes tocados e total geral em O(1) quando aditivo.
                 let mut touched_roots = HashSet::new();
                 for &rid in &inv.touched_records {
                     if let Some(root_id) = doc.root_ancestor(rid) {
@@ -566,12 +691,78 @@ impl ViewCache {
                 for &root_id in &report.affected_roots {
                     touched_roots.insert(root_id);
                 }
-                for root_id in touched_roots {
-                    if self.visible_roots.contains(&root_id) {
-                        self.recompute_root_subtotals(doc, view, root_id);
-                    }
+                for &root_id in &visibility_changed_roots {
+                    touched_roots.insert(root_id);
                 }
-                self.recompute_grand_totals(doc, view);
+
+                let can_incremental_grand = !view.include_filtered_in_totals
+                    && inv.touched_collections.iter().all(|(p, _)| p.is_some())
+                    && !view.aggregations.is_empty()
+                    && view.aggregations.iter().all(|(fid, kinds)| {
+                        kinds.is_empty()
+                            || (AdditiveAggAccum::is_additive_kinds(kinds)
+                                && doc
+                                    .schema
+                                    .find_field(*fid)
+                                    .is_some_and(|(tid, _)| tid != doc.schema.root_type)
+                                && self
+                                    .grand_agg_accums
+                                    .get(fid)
+                                    .is_some_and(|a| !a.overflowed))
+                    });
+
+                if can_incremental_grand {
+                    let no_overrides = doc.cell_overrides.is_empty();
+                    for &fid in view.aggregations.keys() {
+                        let kinds = &view.aggregations[&fid];
+                        if kinds.is_empty() {
+                            continue;
+                        }
+                        let Some((owner_tid, _)) = doc.schema.find_field(fid) else {
+                            continue;
+                        };
+                        let Some(path) =
+                            compute_collection_path(doc, doc.schema.root_type, owner_tid)
+                        else {
+                            continue;
+                        };
+                        let direct = no_overrides && !self.eval_cache.is_calculated_field(fid);
+                        let mut grand_acc =
+                            self.grand_agg_accums.get(&fid).copied().unwrap_or_default();
+                        for &root_id in &touched_roots {
+                            if let Some(old_acc) = self.root_agg_accums.remove(&(root_id, fid)) {
+                                grand_acc.sub_assign(old_acc);
+                            }
+                            if self.visible_root_set.contains(&root_id) {
+                                let mut stream = AggStream::new(kinds);
+                                self.stream_values_along_path(
+                                    doc,
+                                    root_id,
+                                    fid,
+                                    &path,
+                                    direct,
+                                    &mut stream,
+                                );
+                                self.subtotals.insert((root_id, fid), stream.finish(kinds));
+                                let new_acc = stream.additive_accum();
+                                grand_acc.add_assign(new_acc);
+                                self.root_agg_accums.insert((root_id, fid), new_acc);
+                            }
+                        }
+                        self.grand_agg_accums.insert(fid, grand_acc);
+                        self.grand_totals.insert(fid, grand_acc.to_results(kinds));
+                    }
+                    if self.grand_agg_accums.values().any(|a| a.overflowed) {
+                        self.recompute_grand_totals(doc, view);
+                    }
+                } else {
+                    for root_id in touched_roots {
+                        if self.visible_root_set.contains(&root_id) {
+                            self.recompute_root_subtotals(doc, view, root_id);
+                        }
+                    }
+                    self.recompute_grand_totals(doc, view);
+                }
             }
         }
 
@@ -672,70 +863,112 @@ impl ViewCache {
         view: &ViewState,
         target_field_id: FieldId,
     ) -> (Vec<(String, usize)>, usize) {
+        if let Ok(guard) = self.distinct_cache.read() {
+            if let Some(cached) = guard.get(&target_field_id) {
+                return cached.clone();
+            }
+        }
         let Some((target_type_id, _)) = doc.schema.find_field(target_field_id) else {
             return (Vec::new(), 0);
         };
 
-        let active_filter_types = compute_types_with_filters_except(doc, view, target_field_id);
-        let filter_ctx = FilterContext::build(doc, view, &self.eval_cache, Some(target_field_id));
-        let mut visible_children: HashMap<(RecordId, FieldId), Vec<RecordId>> = HashMap::new();
-        let mut visible_roots = Vec::with_capacity(doc.root_records.len());
-
-        if active_filter_types.is_empty() && view.hidden_records.is_empty() {
-            visible_roots.extend_from_slice(&doc.root_records);
-        } else {
-            for &root_id in &doc.root_records {
-                if eval_record_and_descendants_raw(
-                    doc,
-                    view,
-                    root_id,
-                    &filter_ctx,
-                    &active_filter_types,
-                    &self.eval_cache,
-                    &visible_roots,
-                    &mut visible_children,
-                    None,
-                ) {
-                    visible_roots.push(root_id);
-                }
-            }
-        }
-
-        let scope = ViewVisibilityRef {
-            visible_roots: &visible_roots,
-            visible_children: &visible_children,
-        };
-        let mut counts: HashMap<String, usize> = HashMap::new();
-        let mut empty_count = 0usize;
+        let target_has_no_filter = view
+            .filters
+            .get(&target_field_id)
+            .is_none_or(|f| f.is_noop());
+        let direct =
+            doc.cell_overrides.is_empty() && !self.eval_cache.is_calculated_field(target_field_id);
         let path =
             compute_collection_path(doc, doc.schema.root_type, target_type_id).unwrap_or_default();
-        for &root_id in &visible_roots {
-            collect_field_values_along_path(
-                doc,
-                &scope,
-                &self.eval_cache,
-                root_id,
-                target_field_id,
-                &path,
-                &mut counts,
-                &mut empty_count,
-            );
+
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        let mut empty_count = 0usize;
+
+        if target_has_no_filter {
+            let scope = ViewVisibilityRef {
+                visible_roots: &self.visible_roots,
+                visible_children: &self.visible_children,
+            };
+            for &root_id in &self.visible_roots {
+                collect_field_values_along_path(
+                    doc,
+                    &scope,
+                    &self.eval_cache,
+                    root_id,
+                    target_field_id,
+                    &path,
+                    direct,
+                    &mut counts,
+                    &mut empty_count,
+                );
+            }
+        } else {
+            let active_filter_types = compute_types_with_filters_except(doc, view, target_field_id);
+            let filter_ctx =
+                FilterContext::build(doc, view, &self.eval_cache, Some(target_field_id));
+            let mut visible_children: HashMap<(RecordId, FieldId), Vec<RecordId>> = HashMap::new();
+            let mut visible_roots = Vec::with_capacity(doc.root_records.len());
+
+            if active_filter_types.is_empty() && view.hidden_records.is_empty() {
+                visible_roots.extend_from_slice(&doc.root_records);
+            } else {
+                for &root_id in &doc.root_records {
+                    if eval_record_and_descendants_raw(
+                        doc,
+                        view,
+                        root_id,
+                        &filter_ctx,
+                        &active_filter_types,
+                        &self.eval_cache,
+                        &visible_roots,
+                        &mut visible_children,
+                        None,
+                    ) {
+                        visible_roots.push(root_id);
+                    }
+                }
+            }
+
+            let scope = ViewVisibilityRef {
+                visible_roots: &visible_roots,
+                visible_children: &visible_children,
+            };
+            for &root_id in &visible_roots {
+                collect_field_values_along_path(
+                    doc,
+                    &scope,
+                    &self.eval_cache,
+                    root_id,
+                    target_field_id,
+                    &path,
+                    direct,
+                    &mut counts,
+                    &mut empty_count,
+                );
+            }
         }
 
         let mut items: Vec<(String, usize)> = counts.into_iter().collect();
         items.sort_by_cached_key(|a| a.0.to_lowercase());
-        (items, empty_count)
+        let res = (items, empty_count);
+        if let Ok(mut guard) = self.distinct_cache.write() {
+            guard.insert(target_field_id, res.clone());
+        }
+        res
     }
 
     fn recompute_all_aggregations(&mut self, doc: &Document, view: &ViewState) {
         self.subtotals.clear();
         self.grand_totals.clear();
+        self.root_agg_accums.clear();
+        self.grand_agg_accums.clear();
         let no_overrides = doc.cell_overrides.is_empty();
 
         struct AggFieldPlan<'a> {
             fid: FieldId,
             kinds: &'a [AggKind],
             is_root_owner: bool,
+            is_additive_non_root: bool,
             path: Vec<FieldId>,
             direct: bool,
             grand_stream: AggStream,
@@ -743,6 +976,7 @@ impl ViewCache {
 
         let mut plans: Vec<AggFieldPlan<'_>> = Vec::with_capacity(view.aggregations.len());
         let mut any_non_root = false;
+        let collect_grand_inline = !view.include_filtered_in_totals;
         for (&fid, kinds) in &view.aggregations {
             if kinds.is_empty() {
                 continue;
@@ -759,17 +993,20 @@ impl ViewCache {
                 continue;
             };
             let direct = no_overrides && !self.eval_cache.is_calculated_field(fid);
+            let is_additive_non_root = collect_grand_inline
+                && !is_root_owner
+                && AdditiveAggAccum::is_additive_kinds(kinds);
             plans.push(AggFieldPlan {
                 fid,
                 kinds: kinds.as_slice(),
                 is_root_owner,
+                is_additive_non_root,
                 path,
                 direct,
                 grand_stream: AggStream::new(kinds),
             });
         }
 
-        let collect_grand_inline = !view.include_filtered_in_totals;
         if collect_grand_inline || any_non_root {
             if any_non_root {
                 self.subtotals
@@ -811,6 +1048,10 @@ impl ViewCache {
                         );
                         self.subtotals
                             .insert((root_id, plan.fid), root_stream.finish(plan.kinds));
+                        if plan.is_additive_non_root {
+                            self.root_agg_accums
+                                .insert((root_id, plan.fid), root_stream.additive_accum());
+                        }
                         if collect_grand_inline {
                             plan.grand_stream.merge(&root_stream);
                         }
@@ -825,6 +1066,10 @@ impl ViewCache {
                 self.grand_total_recompute_count += 1;
             }
             for plan in &plans {
+                if plan.is_additive_non_root {
+                    self.grand_agg_accums
+                        .insert(plan.fid, plan.grand_stream.additive_accum());
+                }
                 self.grand_totals
                     .insert(plan.fid, plan.grand_stream.finish(plan.kinds));
             }
@@ -1151,6 +1396,7 @@ fn collect_field_values_along_path(
     record_id: RecordId,
     target_field_id: FieldId,
     path: &[FieldId],
+    direct: bool,
     counts: &mut HashMap<String, usize>,
     empty_count: &mut usize,
 ) {
@@ -1163,9 +1409,43 @@ fn collect_field_values_along_path(
                 cid,
                 target_field_id,
                 rest,
+                direct,
                 counts,
                 empty_count,
             );
+        }
+    } else if direct {
+        let Some(rec) = doc.record(record_id) else {
+            *empty_count += 1;
+            return;
+        };
+        let raw = rec.get_scalar(target_field_id);
+        match raw {
+            Value::Null => *empty_count += 1,
+            Value::Text(s) => {
+                if let Some(cnt) = counts.get_mut(s.as_str()) {
+                    *cnt += 1;
+                } else {
+                    counts.insert(s.clone(), 1);
+                }
+            }
+            Value::Invalid { .. } => {
+                let conv = EvalValue::from_core_value(raw).to_core_value();
+                if conv.is_null() {
+                    *empty_count += 1;
+                } else {
+                    let key = distinct_key(&conv);
+                    *counts.entry(key).or_insert(0) += 1;
+                }
+            }
+            other => {
+                let key = distinct_key(other);
+                if let Some(cnt) = counts.get_mut(key.as_str()) {
+                    *cnt += 1;
+                } else {
+                    counts.insert(key, 1);
+                }
+            }
         }
     } else {
         let val = eval_cache
@@ -2219,5 +2499,209 @@ mod tests {
         assert_eq!(cache.visible_roots[0], r0);
         let (exp_roots, _, _) = naive_reference_view_outputs_c02(&doc, &view);
         assert_eq!(cache.visible_roots, exp_roots);
+    }
+
+    #[test]
+    fn incremental_sort_and_grand_totals_match_rebuild_c03() {
+        use nestor_core::synthetic::build_synthetic_benchmark;
+        use nestor_core::{DataOp, Operation, UndoHistory};
+
+        let (mut doc, ids) = build_synthetic_benchmark(60, 123);
+        let mut history = UndoHistory::new();
+        let mut view = ViewState::new();
+        view.filters.insert(
+            ids.item_qtde,
+            ColumnFilter {
+                condition: Some(FilterCondition {
+                    op: FilterOp::Ge,
+                    operand: "3".into(),
+                }),
+                show_empty_parents: false,
+                ..Default::default()
+            },
+        );
+        view.sorts.insert(
+            ids.root_type,
+            BlockSort {
+                field_id: ids.ped_cliente,
+                direction: SortDirection::Asc,
+            },
+        );
+        view.aggregations.insert(
+            ids.item_qtde,
+            vec![AggKind::Sum, AggKind::Avg, AggKind::Count],
+        );
+
+        let mut cache = ViewCache::build(&doc, &view);
+
+        // 1) Editar chave de ordenação raiz para valores diferentes e iguais (empate físico).
+        let target_r = doc.root_records[15];
+        for cli in ["AAA Topo", "Zzz Fundo", "Alfa Ltda", "Beta Comércio"] {
+            let inv = history
+                .apply(
+                    &mut doc,
+                    Operation::Data(DataOp::SetCellValue {
+                        address: CellAddress::new(target_r, ids.ped_cliente),
+                        value: Value::Text(cli.into()),
+                    }),
+                    "Edit root sort key",
+                )
+                .unwrap();
+            cache.apply_invalidation(&doc, &view, &inv);
+            let fresh = ViewCache::build(&doc, &view);
+            assert_eq!(cache.visible_roots, fresh.visible_roots);
+            assert_eq!(cache.grand_totals, fresh.grand_totals);
+            assert_eq!(cache.subtotals, fresh.subtotals);
+        }
+
+        // 2) Ocultar todas as linhas filhas de uma raiz para sair do filtro e depois restaurar.
+        let vis_r = cache.visible_roots[3];
+        let children = doc.record(vis_r).unwrap().children(ids.ped_itens).to_vec();
+        let mut orig_qtde = Vec::new();
+        for &cid in &children {
+            orig_qtde.push((
+                cid,
+                doc.record(cid).unwrap().get_scalar(ids.item_qtde).clone(),
+            ));
+            let inv = history
+                .apply(
+                    &mut doc,
+                    Operation::Data(DataOp::SetCellValue {
+                        address: CellAddress::new(cid, ids.item_qtde),
+                        value: Value::Number(Decimal::from_i64(0)),
+                    }),
+                    "Hide child",
+                )
+                .unwrap();
+            cache.apply_invalidation(&doc, &view, &inv);
+            let fresh = ViewCache::build(&doc, &view);
+            assert_eq!(cache.visible_roots, fresh.visible_roots);
+            assert_eq!(cache.grand_totals, fresh.grand_totals);
+            assert_eq!(cache.subtotals, fresh.subtotals);
+            assert_eq!(cache.hidden_counts, fresh.hidden_counts);
+        }
+        assert!(!cache.visible_roots.contains(&vis_r));
+
+        // Restaurar um filho -> raiz reentra ordenada canonicamente e totais atualizam exatamente.
+        let (first_cid, first_q) = orig_qtde.into_iter().next().unwrap();
+        let restore_val = if matches!(first_q, Value::Number(d) if d >= Decimal::from_i64(3)) {
+            first_q
+        } else {
+            Value::Number(Decimal::from_i64(8))
+        };
+        let inv = history
+            .apply(
+                &mut doc,
+                Operation::Data(DataOp::SetCellValue {
+                    address: CellAddress::new(first_cid, ids.item_qtde),
+                    value: restore_val,
+                }),
+                "Restore child",
+            )
+            .unwrap();
+        cache.apply_invalidation(&doc, &view, &inv);
+        let fresh = ViewCache::build(&doc, &view);
+        assert_eq!(cache.visible_roots, fresh.visible_roots);
+        assert_eq!(cache.grand_totals, fresh.grand_totals);
+        assert_eq!(cache.subtotals, fresh.subtotals);
+        assert_eq!(cache.hidden_counts, fresh.hidden_counts);
+
+        // 3) Adicionar Min/Max/Distinct em agregações garante fallback exato.
+        view.aggregations.insert(
+            ids.pag_val,
+            vec![AggKind::Min, AggKind::Max, AggKind::Distinct],
+        );
+        cache.rebuild(&doc, &view);
+        let p_cid = doc
+            .record(cache.visible_roots[0])
+            .unwrap()
+            .children(ids.ped_pags)[0];
+        let inv2 = history
+            .apply(
+                &mut doc,
+                Operation::Data(DataOp::SetCellValue {
+                    address: CellAddress::new(p_cid, ids.pag_val),
+                    value: Value::Number(Decimal::from_i64(999_999)),
+                }),
+                "Edit non-additive agg",
+            )
+            .unwrap();
+        cache.apply_invalidation(&doc, &view, &inv2);
+        let fresh2 = ViewCache::build(&doc, &view);
+        assert_eq!(cache.grand_totals, fresh2.grand_totals);
+        assert_eq!(cache.subtotals, fresh2.subtotals);
+    }
+
+    #[test]
+    fn distinct_values_cache_invalidates_on_edit_c03() {
+        use nestor_core::synthetic::build_synthetic_benchmark;
+        use nestor_core::{DataOp, Operation, UndoHistory};
+
+        let (mut doc, ids) = build_synthetic_benchmark(50, 99);
+        let mut history = UndoHistory::new();
+        let mut view = ViewState::new();
+        let mut allowed = HashSet::new();
+        allowed.insert("Alfa Ltda".to_string());
+        view.filters.insert(
+            ids.ped_cliente,
+            ColumnFilter {
+                allowed_distinct: Some(allowed),
+                show_empty_parents: false,
+                ..Default::default()
+            },
+        );
+        view.filters.insert(
+            ids.item_qtde,
+            ColumnFilter {
+                condition: Some(FilterCondition {
+                    op: FilterOp::Ge,
+                    operand: "3".into(),
+                }),
+                show_empty_parents: false,
+                ..Default::default()
+            },
+        );
+
+        let mut cache = ViewCache::build(&doc, &view);
+        // Coluna COM filtro próprio: deve respeitar os demais filtros (e cachear).
+        let (d_cli_1, e_cli_1) = cache.distinct_values_for_column(&doc, &view, ids.ped_cliente);
+        assert!(d_cli_1.len() > 1);
+        let (d_cli_2, e_cli_2) = cache.distinct_values_for_column(&doc, &view, ids.ped_cliente);
+        assert_eq!((d_cli_1.clone(), e_cli_1), (d_cli_2, e_cli_2));
+
+        // Coluna SEM filtro próprio (ids.ped_num): fast-path deve bater com rebuild completo.
+        let (d_num_1, e_num_1) = cache.distinct_values_for_column(&doc, &view, ids.ped_num);
+        assert!(!d_num_1.is_empty());
+
+        // Editar cliente de uma raiz visível deve invalidar cache de distintos.
+        let vis_r = cache.visible_roots[0];
+        let inv = history
+            .apply(
+                &mut doc,
+                Operation::Data(DataOp::SetCellValue {
+                    address: CellAddress::new(vis_r, ids.ped_cliente),
+                    value: Value::Text("Cliente Novo Único".into()),
+                }),
+                "Edit cliente",
+            )
+            .unwrap();
+        cache.apply_invalidation(&doc, &view, &inv);
+        let (d_cli_after, e_cli_after) =
+            cache.distinct_values_for_column(&doc, &view, ids.ped_cliente);
+        assert_ne!(d_cli_after, d_cli_1);
+        assert!(d_cli_after
+            .iter()
+            .any(|(name, _)| name == "Cliente Novo Único"));
+
+        let fresh = ViewCache::build(&doc, &view);
+        assert_eq!(
+            (d_cli_after, e_cli_after),
+            fresh.distinct_values_for_column(&doc, &view, ids.ped_cliente)
+        );
+        assert_eq!(
+            cache.distinct_values_for_column(&doc, &view, ids.ped_num),
+            fresh.distinct_values_for_column(&doc, &view, ids.ped_num)
+        );
+        let _ = e_num_1;
     }
 }

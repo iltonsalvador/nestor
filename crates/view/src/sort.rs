@@ -139,6 +139,68 @@ pub fn sort_record_ids_direct(doc: &Document, ids: &mut [RecordId], sort: BlockS
     }
 }
 
+/// Compara dois registros de mesmo bloco usando leitura direta e desempate canônico
+/// pela ordem física em `Document` (`O(1)` via `record_position_in_parent`).
+#[must_use]
+pub fn cmp_records_direct(doc: &Document, a: RecordId, b: RecordId, sort: BlockSort) -> Ordering {
+    if a == b {
+        return Ordering::Equal;
+    }
+    let va = doc.record(a).map(|r| r.get_scalar(sort.field_id));
+    let vb = doc.record(b).map(|r| r.get_scalar(sort.field_id));
+    let ord = match (va, vb) {
+        (None | Some(Value::Null), None | Some(Value::Null)) => Ordering::Equal,
+        (None | Some(Value::Null), _) => Ordering::Greater,
+        (_, None | Some(Value::Null)) => Ordering::Less,
+        (Some(Value::Invalid { .. }), Some(Value::Invalid { .. })) => Ordering::Equal,
+        (Some(Value::Invalid { .. }), _) => Ordering::Greater,
+        (_, Some(Value::Invalid { .. })) => Ordering::Less,
+        (Some(xa), Some(xb)) => {
+            let base = match (xa, xb) {
+                (Value::Number(x), Value::Number(y)) => x.cmp(y),
+                (Value::Date(x), Value::Date(y)) => x.cmp(y),
+                (Value::Time(x), Value::Time(y)) => x.cmp(y),
+                (
+                    Value::DateTime {
+                        date: dx,
+                        seconds: sx,
+                    },
+                    Value::DateTime {
+                        date: dy,
+                        seconds: sy,
+                    },
+                ) => dx.cmp(dy).then_with(|| sx.cmp(sy)),
+                (Value::Duration(x), Value::Duration(y)) => x.cmp(y),
+                (Value::Boolean(x), Value::Boolean(y)) => x.cmp(y),
+                (Value::Text(x), Value::Text(y)) => {
+                    if x == y {
+                        Ordering::Equal
+                    } else {
+                        x.to_lowercase().cmp(&y.to_lowercase())
+                    }
+                }
+                _ => EvalValue::from_core_value(xa).cmp_for_sort(&EvalValue::from_core_value(xb)),
+            };
+            match sort.direction {
+                SortDirection::Asc => base,
+                SortDirection::Desc => base.reverse(),
+            }
+        }
+    };
+    if ord != Ordering::Equal {
+        return ord;
+    }
+    let ia = doc
+        .record_position_in_parent(a)
+        .map(|(_, i)| i)
+        .unwrap_or(usize::MAX);
+    let ib = doc
+        .record_position_in_parent(b)
+        .map(|(_, i)| i)
+        .unwrap_or(usize::MAX);
+    ia.cmp(&ib)
+}
+
 /// Ordena um slice de `RecordId` usando um avaliador arbitrário (`EvalValue`), mantendo erros ao fim e vazios por último (F37).
 pub fn sort_record_ids_with<F>(ids: &mut [RecordId], direction: SortDirection, mut eval_fn: F)
 where

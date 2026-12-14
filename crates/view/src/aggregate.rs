@@ -54,6 +54,87 @@ pub struct AggResult {
     pub value: Value,
 }
 
+/// Acumulador aditivo leve para atualização incremental O(1) de totais gerais (`Count`, `Sum`, `Avg`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AdditiveAggAccum {
+    pub count: i64,
+    pub sum: Decimal,
+    pub num_count: i64,
+    pub overflowed: bool,
+}
+
+impl Default for AdditiveAggAccum {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            sum: Decimal::ZERO,
+            num_count: 0,
+            overflowed: false,
+        }
+    }
+}
+
+impl AdditiveAggAccum {
+    #[must_use]
+    pub fn is_additive_kinds(kinds: &[AggKind]) -> bool {
+        !kinds.is_empty()
+            && kinds
+                .iter()
+                .all(|k| matches!(k, AggKind::Count | AggKind::Sum | AggKind::Avg))
+    }
+
+    pub fn add_assign(&mut self, other: Self) {
+        if other.overflowed || self.overflowed {
+            self.overflowed = true;
+            return;
+        }
+        self.count += other.count;
+        self.num_count += other.num_count;
+        match self.sum.checked_add(other.sum) {
+            Ok(next) => self.sum = next,
+            Err(_) => self.overflowed = true,
+        }
+    }
+
+    pub fn sub_assign(&mut self, other: Self) {
+        if other.overflowed || self.overflowed {
+            self.overflowed = true;
+            return;
+        }
+        self.count -= other.count;
+        self.num_count -= other.num_count;
+        match self.sum.checked_sub(other.sum) {
+            Ok(next) => self.sum = next,
+            Err(_) => self.overflowed = true,
+        }
+    }
+
+    #[must_use]
+    pub fn to_results(&self, kinds: &[AggKind]) -> Vec<AggResult> {
+        kinds
+            .iter()
+            .map(|&kind| {
+                let value = match kind {
+                    AggKind::Count => Value::Number(Decimal::from_i64(self.count)),
+                    AggKind::Sum => Value::Number(self.sum),
+                    AggKind::Avg => {
+                        if self.num_count == 0 {
+                            Value::Null
+                        } else {
+                            match self.sum.div_rounded(Decimal::from_i64(self.num_count), 12) {
+                                Ok(avg) => Value::Number(avg),
+                                Err(_) => Value::Null,
+                            }
+                        }
+                    }
+                    AggKind::Min | AggKind::Max | AggKind::Distinct => Value::Null,
+                };
+                AggResult { kind, value }
+            })
+            .collect()
+    }
+}
+
 /// Acumulador em fluxo para calcular múltiplas métricas em passagem única e mesclar subtotais.
 #[derive(Clone, Debug)]
 pub struct AggStream {
@@ -64,6 +145,7 @@ pub struct AggStream {
     count: i64,
     sum: Decimal,
     num_count: i64,
+    overflowed: bool,
     min: Option<Value>,
     max: Option<Value>,
     distinct: HashSet<Value>,
@@ -93,9 +175,20 @@ impl AggStream {
             count: 0,
             sum: Decimal::ZERO,
             num_count: 0,
+            overflowed: false,
             min: None,
             max: None,
             distinct: HashSet::new(),
+        }
+    }
+
+    #[must_use]
+    pub const fn additive_accum(&self) -> AdditiveAggAccum {
+        AdditiveAggAccum {
+            count: self.count,
+            sum: self.sum,
+            num_count: self.num_count,
+            overflowed: self.overflowed,
         }
     }
 
@@ -109,6 +202,8 @@ impl AggStream {
                 if let Ok(next) = self.sum.checked_add(d) {
                     self.sum = next;
                     self.num_count += 1;
+                } else {
+                    self.overflowed = true;
                 }
             }
         }
@@ -134,9 +229,13 @@ impl AggStream {
     pub fn merge(&mut self, other: &Self) {
         self.count += other.count;
         if self.need_sum_or_avg {
-            if let Ok(next) = self.sum.checked_add(other.sum) {
+            if self.overflowed || other.overflowed {
+                self.overflowed = true;
+            } else if let Ok(next) = self.sum.checked_add(other.sum) {
                 self.sum = next;
                 self.num_count += other.num_count;
+            } else {
+                self.overflowed = true;
             }
         }
         if self.need_min {
