@@ -183,7 +183,6 @@ impl eframe::App for NestorApplication {
             ctx.set_theme(pref);
         }
         ctx.set_zoom_factor(self.app.ui_zoom);
-        let pal = self.app.palette(ctx);
 
         // Atalhos exclusivos de zoom: Ctrl+0 e Ctrl+Roda do mouse
         let mut next_zoom: Option<f32> = None;
@@ -220,33 +219,39 @@ impl eframe::App for NestorApplication {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(win_title));
         }
 
-        egui::TopBottomPanel::top("ribbon_panel")
-            .frame(egui::Frame::new().fill(pal.ribbon_bg))
-            .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ribbon::draw_title_bar(ui, &mut self.app, &pal);
-                ribbon::draw_ribbon(ui, &mut self.app, &pal);
-                address_bar::draw_address_bar(ui, &mut self.app, &pal);
-            });
-
-        egui::TopBottomPanel::bottom("status_panel")
-            .frame(egui::Frame::new().fill(pal.ribbon_bg))
-            .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                status_bar::draw_status_bar(ui, &mut self.app, &pal);
-            });
-
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(pal.band_even))
-            .show(ctx, |ui| {
-                grid_widget::draw_grid(ui, &mut self.app, &pal);
-            });
-
-        popovers::draw_popovers_and_dialogs(ctx, &mut self.app, &pal);
-        about::draw_about_window(ctx, &mut self.app, &pal);
-        let t = self.app.t();
-        gallery::draw_component_gallery(ctx, &mut self.app.show_dev_gallery, t, &pal);
+        render_app_panels(ctx, &mut self.app);
     }
+}
+
+pub(crate) fn render_app_panels(ctx: &egui::Context, app: &mut EditorApp) {
+    let pal = app.palette(ctx);
+
+    egui::TopBottomPanel::top("ribbon_panel")
+        .frame(egui::Frame::new().fill(pal.ribbon_bg))
+        .show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ribbon::draw_title_bar(ui, app, &pal);
+            ribbon::draw_ribbon(ui, app, &pal);
+            address_bar::draw_address_bar(ui, app, &pal);
+        });
+
+    egui::TopBottomPanel::bottom("status_panel")
+        .frame(egui::Frame::new().fill(pal.ribbon_bg))
+        .show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            status_bar::draw_status_bar(ui, app, &pal);
+        });
+
+    egui::CentralPanel::default()
+        .frame(egui::Frame::new().fill(pal.band_even))
+        .show(ctx, |ui| {
+            grid_widget::draw_grid(ui, app, &pal);
+        });
+
+    popovers::draw_popovers_and_dialogs(ctx, app, &pal);
+    about::draw_about_window(ctx, app, &pal);
+    let t = app.t();
+    gallery::draw_component_gallery(ctx, &mut app.show_dev_gallery, t, &pal);
 }
 
 fn handle_window_resize_handles(ctx: &egui::Context) {

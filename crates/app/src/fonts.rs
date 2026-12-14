@@ -114,14 +114,21 @@ impl UiFonts {
 
     #[must_use]
     pub fn detect_from_environment() -> Self {
-        if let Ok(raw) = std::env::var("NESTOR_FONT_SIZE") {
-            if let Ok(pt) = raw.trim().parse::<f32>() {
-                if pt.is_finite() && pt > 0.0 {
-                    return Self::from_user_sizes(pt, None);
+        #[cfg(test)]
+        {
+            Self::fallback()
+        }
+        #[cfg(not(test))]
+        {
+            if let Ok(raw) = std::env::var("NESTOR_FONT_SIZE") {
+                if let Ok(pt) = raw.trim().parse::<f32>() {
+                    if pt.is_finite() && pt > 0.0 {
+                        return Self::from_user_sizes(pt, None);
+                    }
                 }
             }
+            detect_platform_fonts()
         }
-        detect_platform_fonts()
     }
 
     #[must_use]
@@ -133,7 +140,7 @@ impl UiFonts {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(test)))]
 fn detect_platform_fonts() -> UiFonts {
     let scale = read_gsettings("text-scaling-factor")
         .and_then(|s| s.trim().parse::<f32>().ok())
@@ -162,7 +169,7 @@ fn detect_platform_fonts() -> UiFonts {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(not(target_os = "linux"), not(test)))]
 fn detect_platform_fonts() -> UiFonts {
     UiFonts::fallback()
 }
@@ -197,6 +204,19 @@ pub fn build_embedded_font_definitions() -> egui::FontDefinitions {
 /// Instala as fontes SIL OFL 1.1 embutidas no contexto do `egui`.
 pub fn install_embedded_fonts(ctx: &egui::Context) {
     ctx.set_fonts(build_embedded_font_definitions());
+}
+
+/// Cria um `egui::Context` headless usando exclusivamente as fontes SIL OFL 1.1 embutidas,
+/// sem carregar fontes do sistema operacional (`--bench` e testes determinísticos).
+#[must_use]
+pub fn new_embedded_only_egui_context(ui_fonts: &UiFonts) -> egui::Context {
+    let ctx = egui::Context::default();
+    install_embedded_fonts(&ctx);
+    ui_fonts.apply_to_context(&ctx);
+    ctx.options_mut(|o| {
+        o.zoom_with_keyboard = false;
+    });
+    ctx
 }
 
 /// Instala uma fonte CJK do sistema operacional como fallback em `egui` para renderizar
@@ -261,7 +281,7 @@ fn load_system_cjk_font_bytes() -> Option<Vec<u8>> {
     None
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(test)))]
 fn read_gsettings(key: &str) -> Option<String> {
     let out = std::process::Command::new("gsettings")
         .args(["get", "org.gnome.desktop.interface", key])
@@ -279,7 +299,7 @@ fn read_gsettings(key: &str) -> Option<String> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(test)))]
 fn xdg_config_dir() -> Option<std::path::PathBuf> {
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
         let trimmed = xdg.trim();
@@ -290,13 +310,13 @@ fn xdg_config_dir() -> Option<std::path::PathBuf> {
     std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(test)))]
 fn read_kdeglobals_text() -> Option<String> {
     let cfg = xdg_config_dir()?;
     std::fs::read_to_string(cfg.join("kdeglobals")).ok()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(test)))]
 fn read_gtk_font_size() -> Option<f32> {
     let cfg = xdg_config_dir()?;
     for sub in ["gtk-4.0/settings.ini", "gtk-3.0/settings.ini"] {
@@ -309,7 +329,7 @@ fn read_gtk_font_size() -> Option<f32> {
     None
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(test)))]
 fn read_xfce_font_size() -> Option<f32> {
     let cfg = xdg_config_dir()?;
     let path = cfg.join("xfce4/xfconf/xfce-perchannel-xml/xsettings.xml");

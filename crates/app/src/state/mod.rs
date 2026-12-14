@@ -478,6 +478,33 @@ impl EditorApp {
         session_state: AppSessionState,
         native_decorations_override: Option<bool>,
     ) -> Self {
+        Self::new_inner(
+            locale,
+            prefs,
+            session_state,
+            native_decorations_override,
+            false,
+        )
+    }
+
+    #[must_use]
+    pub(crate) fn new_headless_bench(locale: Locale) -> Self {
+        Self::new_inner(
+            locale,
+            UserPrefs::default(),
+            AppSessionState::default(),
+            None,
+            true,
+        )
+    }
+
+    fn new_inner(
+        locale: Locale,
+        prefs: UserPrefs,
+        session_state: AppSessionState,
+        native_decorations_override: Option<bool>,
+        headless: bool,
+    ) -> Self {
         let t = locale.strings();
         let view = ViewState::new();
         let document =
@@ -493,8 +520,16 @@ impl EditorApp {
             &view_cache,
             collapsed_block_width,
         );
-        let clipboard = arboard::Clipboard::new().ok();
-        let env_fonts = UiFonts::detect_from_environment();
+        let clipboard = if headless {
+            None
+        } else {
+            arboard::Clipboard::new().ok()
+        };
+        let env_fonts = if headless {
+            UiFonts::fallback()
+        } else {
+            UiFonts::detect_from_environment()
+        };
         let fonts = UiFonts::with_user_override(env_fonts, prefs.grid_font_size);
         let theme_mode = prefs.parsed_theme_mode();
         let show_ribbon_hints = prefs.show_ribbon_hints;
