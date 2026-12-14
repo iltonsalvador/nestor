@@ -21,9 +21,9 @@
 //! ordenadas (economizando RAM em 100k+ registros) e acopla `eval_cache` para que
 //! fórmulas `*VISÍVEIS` respeitem os filtros ativos (`docs/04-grade-layout-e-desempenho.md`).
 
-use crate::aggregate::{compute_aggregations, AggKind, AggResult};
+use crate::aggregate::{AggKind, AggResult, AggStream};
 use crate::filter::{distinct_key, CompiledColumnFilter};
-use crate::sort::sort_record_ids_with;
+use crate::sort::{sort_record_ids_direct, sort_record_ids_with};
 use crate::ViewState;
 use nestor_core::{
     CellAddress, ChangeInvalidation, Document, FieldId, NaiveDate, RecordId, TypeId, Value,
@@ -34,7 +34,8 @@ use std::collections::{HashMap, HashSet};
 /// Contexto pré-compilado uma única vez por reconstrução/atualização do `ViewCache` (`[D03]`),
 /// evitando clonar `DependencyGraph`, recalcular `subtree_types` e recompilar filtros por registro.
 struct FilterContext<'a> {
-    direct_filters: HashMap<TypeId, Vec<(FieldId, CompiledColumnFilter<'a>)>>,
+    no_overrides: bool,
+    direct_filters: HashMap<TypeId, Vec<(FieldId, CompiledColumnFilter<'a>, bool)>>,
     vis_filters: HashMap<TypeId, Vec<(FieldId, CompiledColumnFilter<'a>)>>,
     subtree_has_filter: HashSet<TypeId>,
     subtree_allows_empty_parents: HashSet<TypeId>,
@@ -50,8 +51,9 @@ impl<'a> FilterContext<'a> {
         let default_year = NaiveDate::current_system_year();
         let dag = eval_cache.dag();
         let vis_cols: HashSet<FieldId> = dag.visible_scope_columns().into_iter().collect();
+        let no_overrides = doc.cell_overrides.is_empty();
 
-        let mut direct_filters: HashMap<TypeId, Vec<(FieldId, CompiledColumnFilter<'a>)>> =
+        let mut direct_filters: HashMap<TypeId, Vec<(FieldId, CompiledColumnFilter<'a>, bool)>> =
             HashMap::new();
         let mut vis_filters: HashMap<TypeId, Vec<(FieldId, CompiledColumnFilter<'a>)>> =
             HashMap::new();
@@ -70,10 +72,11 @@ impl<'a> FilterContext<'a> {
             if vis_cols.contains(fid) {
                 vis_filters.entry(tid).or_default().push((*fid, compiled));
             } else {
+                let is_calc = eval_cache.is_calculated_field(*fid);
                 direct_filters
                     .entry(tid)
                     .or_default()
-                    .push((*fid, compiled));
+                    .push((*fid, compiled, is_calc));
             }
         }
 
@@ -83,13 +86,19 @@ impl<'a> FilterContext<'a> {
             let mut any_filter = false;
             let mut allows_empty = true;
             for sub_tid in doc.schema.subtree_types(tid) {
-                for map in [&direct_filters, &vis_filters] {
-                    if let Some(list) = map.get(&sub_tid) {
-                        for (_, cf) in list {
-                            any_filter = true;
-                            if !cf.show_empty_parents {
-                                allows_empty = false;
-                            }
+                if let Some(list) = direct_filters.get(&sub_tid) {
+                    for (_, cf, _) in list {
+                        any_filter = true;
+                        if !cf.show_empty_parents {
+                            allows_empty = false;
+                        }
+                    }
+                }
+                if let Some(list) = vis_filters.get(&sub_tid) {
+                    for (_, cf) in list {
+                        any_filter = true;
+                        if !cf.show_empty_parents {
+                            allows_empty = false;
                         }
                     }
                 }
@@ -103,6 +112,7 @@ impl<'a> FilterContext<'a> {
         }
 
         Self {
+            no_overrides,
             direct_filters,
             vis_filters,
             subtree_has_filter,
@@ -346,29 +356,42 @@ impl ViewCache {
             self.visible_roots = doc.root_records.clone();
         } else {
             let filter_ctx = FilterContext::build(doc, view, &self.eval_cache, None);
+            let mut local_hidden_buf: Vec<(TypeId, usize)> = Vec::with_capacity(4);
             self.visible_roots.reserve(doc.root_records.len());
             for &root_id in &doc.root_records {
-                if self.eval_root_with_hidden_tracking(doc, view, root_id, &filter_ctx) {
+                if self.eval_root_with_hidden_tracking(
+                    doc,
+                    view,
+                    root_id,
+                    &filter_ctx,
+                    &mut local_hidden_buf,
+                ) {
                     self.visible_roots.push(root_id);
                 }
             }
             if let Some(sort) = root_sort {
-                let mut tmp = self.visible_roots.clone();
+                if !self.eval_cache.is_calculated_field(sort.field_id)
+                    && doc.cell_overrides.is_empty()
                 {
-                    let scope = ViewVisibilityRef {
-                        visible_roots: &self.visible_roots,
-                        visible_children: &self.visible_children,
-                    };
-                    sort_record_ids_with(&mut tmp, sort.direction, |rid| {
-                        self.eval_cache.eval_cell(
-                            doc,
-                            &scope,
-                            CellAddress::new(rid, sort.field_id),
-                            false,
-                        )
-                    });
+                    sort_record_ids_direct(doc, &mut self.visible_roots, sort);
+                } else {
+                    let mut tmp = self.visible_roots.clone();
+                    {
+                        let scope = ViewVisibilityRef {
+                            visible_roots: &self.visible_roots,
+                            visible_children: &self.visible_children,
+                        };
+                        sort_record_ids_with(&mut tmp, sort.direction, |rid| {
+                            self.eval_cache.eval_cell(
+                                doc,
+                                &scope,
+                                CellAddress::new(rid, sort.field_id),
+                                false,
+                            )
+                        });
+                    }
+                    self.visible_roots = tmp;
                 }
-                self.visible_roots = tmp;
             }
         }
 
@@ -442,9 +465,16 @@ impl ViewCache {
             }
 
             let filter_ctx = FilterContext::build(doc, view, &self.eval_cache, None);
+            let mut local_hidden_buf: Vec<(TypeId, usize)> = Vec::with_capacity(4);
             for root_id in &roots_to_refresh {
                 self.clear_subtree_entries(doc, *root_id, &view.aggregations);
-                let visible = self.eval_root_with_hidden_tracking(doc, view, *root_id, &filter_ctx);
+                let visible = self.eval_root_with_hidden_tracking(
+                    doc,
+                    view,
+                    *root_id,
+                    &filter_ctx,
+                    &mut local_hidden_buf,
+                );
                 let currently_in_roots = self.visible_roots.contains(root_id);
                 if visible && !currently_in_roots {
                     // Recoloca em ordem canônica quando volta a ficar visível.
@@ -485,7 +515,11 @@ impl ViewCache {
                         .copied()
                         .filter(|rid| vis_set.contains(rid))
                         .collect();
+                    if !self.eval_cache.is_calculated_field(sort.field_id)
+                        && doc.cell_overrides.is_empty()
                     {
+                        sort_record_ids_direct(doc, &mut tmp, sort);
+                    } else {
                         let scope = ViewVisibilityRef {
                             visible_roots: &self.visible_roots,
                             visible_children: &self.visible_children,
@@ -570,6 +604,7 @@ impl ViewCache {
         view: &ViewState,
         root_id: RecordId,
         ctx: &FilterContext<'_>,
+        local_hidden_buf: &mut Vec<(TypeId, usize)>,
     ) -> bool {
         if let Some(prev) = self.root_hidden_counts.remove(&root_id) {
             for (tid, cnt) in prev {
@@ -581,7 +616,7 @@ impl ViewCache {
                 }
             }
         }
-        let mut local_hidden: HashMap<TypeId, usize> = HashMap::new();
+        local_hidden_buf.clear();
         let visible = eval_record_and_descendants_raw(
             doc,
             view,
@@ -591,20 +626,17 @@ impl ViewCache {
             &self.eval_cache,
             &self.visible_roots,
             &mut self.visible_children,
-            Some(&mut local_hidden),
+            Some(local_hidden_buf),
         );
         if !visible {
-            *local_hidden.entry(doc.schema.root_type).or_insert(0) += 1;
+            add_hidden_type_count(local_hidden_buf, doc.schema.root_type, 1);
         }
-        let tracked: Vec<(TypeId, usize)> = local_hidden
-            .into_iter()
-            .filter(|(_, cnt)| *cnt > 0)
-            .collect();
-        if !tracked.is_empty() {
-            for &(tid, cnt) in &tracked {
+        if !local_hidden_buf.is_empty() {
+            for &(tid, cnt) in local_hidden_buf.iter() {
                 *self.hidden_counts.entry(tid).or_insert(0) += cnt;
             }
-            self.root_hidden_counts.insert(root_id, tracked);
+            self.root_hidden_counts
+                .insert(root_id, local_hidden_buf.clone());
         }
         visible
     }
@@ -698,14 +730,111 @@ impl ViewCache {
     fn recompute_all_aggregations(&mut self, doc: &Document, view: &ViewState) {
         self.subtotals.clear();
         self.grand_totals.clear();
-        let roots = self.visible_roots.clone();
-        for root_id in roots {
-            self.recompute_root_subtotals(doc, view, root_id);
+        let no_overrides = doc.cell_overrides.is_empty();
+
+        struct AggFieldPlan<'a> {
+            fid: FieldId,
+            kinds: &'a [AggKind],
+            is_root_owner: bool,
+            path: Vec<FieldId>,
+            direct: bool,
+            grand_stream: AggStream,
         }
-        self.recompute_grand_totals(doc, view);
+
+        let mut plans: Vec<AggFieldPlan<'_>> = Vec::with_capacity(view.aggregations.len());
+        let mut any_non_root = false;
+        for (&fid, kinds) in &view.aggregations {
+            if kinds.is_empty() {
+                continue;
+            }
+            let Some((owner_tid, _)) = doc.schema.find_field(fid) else {
+                continue;
+            };
+            let is_root_owner = owner_tid == doc.schema.root_type;
+            let path = compute_collection_path(doc, doc.schema.root_type, owner_tid);
+            if !is_root_owner {
+                any_non_root = true;
+            }
+            let Some(path) = path else {
+                continue;
+            };
+            let direct = no_overrides && !self.eval_cache.is_calculated_field(fid);
+            plans.push(AggFieldPlan {
+                fid,
+                kinds: kinds.as_slice(),
+                is_root_owner,
+                path,
+                direct,
+                grand_stream: AggStream::new(kinds),
+            });
+        }
+
+        let collect_grand_inline = !view.include_filtered_in_totals;
+        if collect_grand_inline || any_non_root {
+            if any_non_root {
+                self.subtotals
+                    .reserve(self.visible_roots.len().saturating_mul(plans.len()));
+            }
+            for &root_id in &self.visible_roots {
+                for plan in &mut plans {
+                    if plan.is_root_owner {
+                        if collect_grand_inline {
+                            if plan.direct {
+                                if let Some(rec) = doc.record(root_id) {
+                                    push_direct_value_to_stream(
+                                        rec.get_scalar(plan.fid),
+                                        &mut plan.grand_stream,
+                                    );
+                                }
+                            } else {
+                                let val = self
+                                    .eval_cache
+                                    .eval_cell(
+                                        doc,
+                                        self,
+                                        CellAddress::new(root_id, plan.fid),
+                                        false,
+                                    )
+                                    .to_core_value();
+                                plan.grand_stream.push(&val);
+                            }
+                        }
+                    } else {
+                        let mut root_stream = AggStream::new(plan.kinds);
+                        self.stream_values_along_path(
+                            doc,
+                            root_id,
+                            plan.fid,
+                            &plan.path,
+                            plan.direct,
+                            &mut root_stream,
+                        );
+                        self.subtotals
+                            .insert((root_id, plan.fid), root_stream.finish(plan.kinds));
+                        if collect_grand_inline {
+                            plan.grand_stream.merge(&root_stream);
+                        }
+                    }
+                }
+            }
+        }
+
+        if collect_grand_inline {
+            #[cfg(test)]
+            {
+                self.grand_total_recompute_count += 1;
+            }
+            for plan in &plans {
+                self.grand_totals
+                    .insert(plan.fid, plan.grand_stream.finish(plan.kinds));
+            }
+        } else {
+            self.recompute_grand_totals(doc, view);
+        }
     }
 
     fn recompute_root_subtotals(&mut self, doc: &Document, view: &ViewState, root_id: RecordId) {
+        let no_overrides = doc.cell_overrides.is_empty();
         // Subtotais por registro raiz, agrupando por campos com agregação ativa.
         for (&fid, kinds) in &view.aggregations {
             if kinds.is_empty() {
@@ -723,10 +852,10 @@ impl ViewCache {
                 self.subtotals.remove(&(root_id, fid));
                 continue;
             };
-            let mut vals = Vec::new();
-            self.collect_values_along_path(doc, root_id, fid, &path, &mut vals);
-            let res = compute_aggregations(kinds, vals.iter());
-            self.subtotals.insert((root_id, fid), res);
+            let direct = no_overrides && !self.eval_cache.is_calculated_field(fid);
+            let mut stream = AggStream::new(kinds);
+            self.stream_values_along_path(doc, root_id, fid, &path, direct, &mut stream);
+            self.subtotals.insert((root_id, fid), stream.finish(kinds));
         }
     }
 
@@ -736,6 +865,7 @@ impl ViewCache {
             self.grand_total_recompute_count += 1;
         }
         self.grand_totals.clear();
+        let no_overrides = doc.cell_overrides.is_empty();
         for (&fid, kinds) in &view.aggregations {
             if kinds.is_empty() {
                 continue;
@@ -743,62 +873,100 @@ impl ViewCache {
             let Some((owner_tid, _)) = doc.schema.find_field(fid) else {
                 continue;
             };
-            let mut vals = Vec::new();
+            let direct = no_overrides && !self.eval_cache.is_calculated_field(fid);
+            let mut stream = AggStream::new(kinds);
             if let Some(path) = compute_collection_path(doc, doc.schema.root_type, owner_tid) {
                 if view.include_filtered_in_totals {
                     for &root_id in &doc.root_records {
-                        self.collect_raw_values_along_path(doc, root_id, fid, &path, &mut vals);
+                        self.stream_raw_values_along_path(
+                            doc,
+                            root_id,
+                            fid,
+                            &path,
+                            direct,
+                            &mut stream,
+                        );
                     }
                 } else {
                     for &root_id in &self.visible_roots {
-                        self.collect_values_along_path(doc, root_id, fid, &path, &mut vals);
+                        self.stream_values_along_path(
+                            doc,
+                            root_id,
+                            fid,
+                            &path,
+                            direct,
+                            &mut stream,
+                        );
                     }
                 }
             } else if view.include_filtered_in_totals {
                 for rec in doc.iter_records() {
                     if rec.type_id == owner_tid {
-                        vals.push(self.eval_cell_as_value(doc, CellAddress::new(rec.id, fid)));
+                        if direct {
+                            push_direct_value_to_stream(rec.get_scalar(fid), &mut stream);
+                        } else {
+                            let val = self.eval_cell_as_value(doc, CellAddress::new(rec.id, fid));
+                            stream.push(&val);
+                        }
                     }
                 }
             }
-            let res = compute_aggregations(kinds, vals.iter());
-            self.grand_totals.insert(fid, res);
+            self.grand_totals.insert(fid, stream.finish(kinds));
         }
     }
 
-    fn collect_values_along_path(
+    fn stream_values_along_path(
         &self,
         doc: &Document,
         record_id: RecordId,
         target_field_id: FieldId,
         path: &[FieldId],
-        out: &mut Vec<Value>,
+        direct: bool,
+        stream: &mut AggStream,
     ) {
         if let Some((&coll_fid, rest)) = path.split_first() {
             for &cid in self.children_for(doc, record_id, coll_fid) {
-                self.collect_values_along_path(doc, cid, target_field_id, rest, out);
+                self.stream_values_along_path(doc, cid, target_field_id, rest, direct, stream);
+            }
+        } else if direct {
+            if let Some(rec) = doc.record(record_id) {
+                push_direct_value_to_stream(rec.get_scalar(target_field_id), stream);
             }
         } else {
-            out.push(self.eval_cell_as_value(doc, CellAddress::new(record_id, target_field_id)));
+            let val = self.eval_cell_as_value(doc, CellAddress::new(record_id, target_field_id));
+            stream.push(&val);
         }
     }
 
-    fn collect_raw_values_along_path(
+    fn stream_raw_values_along_path(
         &self,
         doc: &Document,
         record_id: RecordId,
         target_field_id: FieldId,
         path: &[FieldId],
-        out: &mut Vec<Value>,
+        direct: bool,
+        stream: &mut AggStream,
     ) {
         if let Some((&coll_fid, rest)) = path.split_first() {
             if let Some(rec) = doc.record(record_id) {
                 for &cid in rec.children(coll_fid) {
-                    self.collect_raw_values_along_path(doc, cid, target_field_id, rest, out);
+                    self.stream_raw_values_along_path(
+                        doc,
+                        cid,
+                        target_field_id,
+                        rest,
+                        direct,
+                        stream,
+                    );
                 }
             }
+        } else if direct {
+            if let Some(rec) = doc.record(record_id) {
+                push_direct_value_to_stream(rec.get_scalar(target_field_id), stream);
+            }
         } else {
-            out.push(self.eval_cell_as_value(doc, CellAddress::new(record_id, target_field_id)));
+            let val = self.eval_cell_as_value(doc, CellAddress::new(record_id, target_field_id));
+            stream.push(&val);
         }
     }
 
@@ -814,6 +982,28 @@ impl ViewCache {
     }
 }
 
+fn push_direct_value_to_stream(val: &Value, stream: &mut AggStream) {
+    if matches!(val, Value::Invalid { .. }) {
+        let conv = EvalValue::from_core_value(val).to_core_value();
+        stream.push(&conv);
+    } else {
+        stream.push(val);
+    }
+}
+
+fn add_hidden_type_count(buf: &mut Vec<(TypeId, usize)>, tid: TypeId, delta: usize) {
+    if delta == 0 {
+        return;
+    }
+    for (existing_tid, cnt) in buf.iter_mut() {
+        if *existing_tid == tid {
+            *cnt += delta;
+            return;
+        }
+    }
+    buf.push((tid, delta));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_record_and_descendants_raw(
     doc: &Document,
@@ -824,7 +1014,7 @@ fn eval_record_and_descendants_raw(
     eval_cache: &EvalCache,
     visible_roots: &[RecordId],
     visible_children: &mut HashMap<(RecordId, FieldId), Vec<RecordId>>,
-    mut hidden_counts: Option<&mut HashMap<TypeId, usize>>,
+    mut hidden_counts: Option<&mut Vec<(TypeId, usize)>>,
 ) -> bool {
     let Some(rec) = doc.record(record_id) else {
         return false;
@@ -837,16 +1027,29 @@ fn eval_record_and_descendants_raw(
     };
 
     if let Some(filters) = ctx.direct_filters.get(&rec.type_id) {
-        let scope = ViewVisibilityRef {
-            visible_roots,
-            visible_children,
-        };
-        for (fid, cf) in filters {
-            let val = eval_cache
-                .eval_cell(doc, &scope, CellAddress::new(record_id, *fid), false)
-                .to_core_value();
-            if !cf.matches_value(&val) {
-                return false;
+        for (fid, cf, is_calc) in filters {
+            if !is_calc && ctx.no_overrides {
+                let raw = rec.get_scalar(*fid);
+                let matched = if matches!(raw, Value::Invalid { .. }) {
+                    let conv = EvalValue::from_core_value(raw).to_core_value();
+                    cf.matches_value(&conv)
+                } else {
+                    cf.matches_value(raw)
+                };
+                if !matched {
+                    return false;
+                }
+            } else {
+                let scope = ViewVisibilityRef {
+                    visible_roots,
+                    visible_children,
+                };
+                let val = eval_cache
+                    .eval_cell(doc, &scope, CellAddress::new(record_id, *fid), false)
+                    .to_core_value();
+                if !cf.matches_value(&val) {
+                    return false;
+                }
             }
         }
     }
@@ -886,7 +1089,7 @@ fn eval_record_and_descendants_raw(
 
         if hidden > 0 {
             if let Some(hc) = hidden_counts.as_deref_mut() {
-                *hc.entry(child_tid).or_insert(0) += hidden;
+                add_hidden_type_count(hc, child_tid, hidden);
             }
         }
 
@@ -898,14 +1101,25 @@ fn eval_record_and_descendants_raw(
             }
         }
 
-        if let Some(sort) = view.sorts.get(&child_tid).copied() {
-            let scope = ViewVisibilityRef {
-                visible_roots,
-                visible_children,
-            };
-            sort_record_ids_with(&mut visible_list, sort.direction, |rid| {
-                eval_cache.eval_cell(doc, &scope, CellAddress::new(rid, sort.field_id), false)
-            });
+        if visible_list.len() > 1 {
+            if let Some(sort) = view.sorts.get(&child_tid).copied() {
+                if !eval_cache.is_calculated_field(sort.field_id) && ctx.no_overrides {
+                    sort_record_ids_direct(doc, &mut visible_list, sort);
+                } else {
+                    let scope = ViewVisibilityRef {
+                        visible_roots,
+                        visible_children,
+                    };
+                    sort_record_ids_with(&mut visible_list, sort.direction, |rid| {
+                        eval_cache.eval_cell(
+                            doc,
+                            &scope,
+                            CellAddress::new(rid, sort.field_id),
+                            false,
+                        )
+                    });
+                }
+            }
         }
 
         visible_children.insert((record_id, f.id), visible_list);
@@ -1017,7 +1231,7 @@ fn compute_types_with_filters_except(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::aggregate::AggKind;
+    use crate::aggregate::{compute_aggregations, AggKind};
     use crate::filter::{ColumnFilter, FilterCondition, FilterOp};
     use crate::sort::{BlockSort, SortDirection};
     use nestor_core::synthetic::build_demo_document;
@@ -1590,5 +1804,420 @@ mod tests {
                 );
             }
         }
+    }
+
+    type NaiveViewOutputsC02 = (
+        Vec<RecordId>,
+        HashMap<(RecordId, FieldId), Vec<Value>>,
+        HashMap<FieldId, Vec<Value>>,
+    );
+
+    fn naive_reference_view_outputs_c02(doc: &Document, view: &ViewState) -> NaiveViewOutputsC02 {
+        let eval_cache = EvalCache::new(doc);
+        let default_year = NaiveDate::current_system_year();
+        let vis_cols: HashSet<FieldId> = eval_cache
+            .dag()
+            .visible_scope_columns()
+            .into_iter()
+            .collect();
+
+        // Ordena e filtra de forma simples e direta sem otimizações incrementais.
+        let root_td = doc.schema.type_def(doc.schema.root_type).unwrap();
+        let mut child_vis: HashMap<(RecordId, FieldId), Vec<RecordId>> = HashMap::new();
+        let mut roots = Vec::new();
+        for &rid in &doc.root_records {
+            if view.hidden_records.contains(&rid) {
+                continue;
+            }
+            let rec = doc.record(rid).unwrap();
+            let scope_pre = ViewVisibilityRef {
+                visible_roots: &roots,
+                visible_children: &child_vis,
+            };
+            let mut pass = true;
+            for (fid, cf) in &view.filters {
+                if cf.is_noop() || vis_cols.contains(fid) {
+                    continue;
+                }
+                if doc.schema.find_field(*fid).map(|(t, _)| t) == Some(doc.schema.root_type) {
+                    let sk = doc
+                        .schema
+                        .find_field(*fid)
+                        .unwrap()
+                        .1
+                        .scalar_kind()
+                        .unwrap();
+                    let val = eval_cache
+                        .eval_cell(doc, &scope_pre, CellAddress::new(rid, *fid), false)
+                        .to_core_value();
+                    if !cf.matches_value(&val, sk) {
+                        pass = false;
+                        break;
+                    }
+                }
+            }
+            if !pass {
+                continue;
+            }
+            for lf in root_td.list_fields() {
+                let child_tid = lf.list_item_type().unwrap();
+                let mut kids = Vec::new();
+                for &cid in rec.children(lf.id) {
+                    if view.hidden_records.contains(&cid) {
+                        continue;
+                    }
+                    let mut cpass = true;
+                    {
+                        let scope_child = ViewVisibilityRef {
+                            visible_roots: &roots,
+                            visible_children: &child_vis,
+                        };
+                        for (fid, cf) in &view.filters {
+                            if cf.is_noop() {
+                                continue;
+                            }
+                            if doc.schema.find_field(*fid).map(|(t, _)| t) == Some(child_tid) {
+                                let sk = doc
+                                    .schema
+                                    .find_field(*fid)
+                                    .unwrap()
+                                    .1
+                                    .scalar_kind()
+                                    .unwrap();
+                                let val = eval_cache
+                                    .eval_cell(
+                                        doc,
+                                        &scope_child,
+                                        CellAddress::new(cid, *fid),
+                                        false,
+                                    )
+                                    .to_core_value();
+                                if !cf.matches_value(&val, sk) {
+                                    cpass = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if cpass {
+                        kids.push(cid);
+                    }
+                }
+                if let Some(sort) = view.sorts.get(&child_tid).copied() {
+                    let keyed: Vec<(RecordId, EvalValue)> = {
+                        let scope_child = ViewVisibilityRef {
+                            visible_roots: &roots,
+                            visible_children: &child_vis,
+                        };
+                        kids.iter()
+                            .copied()
+                            .map(|cid| {
+                                (
+                                    cid,
+                                    eval_cache.eval_cell(
+                                        doc,
+                                        &scope_child,
+                                        CellAddress::new(cid, sort.field_id),
+                                        false,
+                                    ),
+                                )
+                            })
+                            .collect()
+                    };
+                    let mut keyed = keyed;
+                    keyed.sort_by(|(_, a), (_, b)| match sort.direction {
+                        SortDirection::Asc => a.cmp_for_sort(b),
+                        SortDirection::Desc => {
+                            if a.is_null() && b.is_null() {
+                                std::cmp::Ordering::Equal
+                            } else if a.is_null() {
+                                std::cmp::Ordering::Greater
+                            } else if b.is_null() {
+                                std::cmp::Ordering::Less
+                            } else if a.is_error() && !b.is_error() {
+                                std::cmp::Ordering::Greater
+                            } else if !a.is_error() && b.is_error() {
+                                std::cmp::Ordering::Less
+                            } else if a.is_error() && b.is_error() {
+                                a.cmp_for_sort(b)
+                            } else {
+                                a.cmp_for_sort(b).reverse()
+                            }
+                        }
+                    });
+                    kids = keyed.into_iter().map(|(id, _)| id).collect();
+                }
+                child_vis.insert((rid, lf.id), kids);
+            }
+            let scope_post = ViewVisibilityRef {
+                visible_roots: &roots,
+                visible_children: &child_vis,
+            };
+            let _ = default_year;
+            let mut post_pass = true;
+            for (fid, cf) in &view.filters {
+                if cf.is_noop() || !vis_cols.contains(fid) {
+                    continue;
+                }
+                if doc.schema.find_field(*fid).map(|(t, _)| t) == Some(doc.schema.root_type) {
+                    let sk = doc
+                        .schema
+                        .find_field(*fid)
+                        .unwrap()
+                        .1
+                        .scalar_kind()
+                        .unwrap();
+                    let val = eval_cache
+                        .eval_cell(doc, &scope_post, CellAddress::new(rid, *fid), false)
+                        .to_core_value();
+                    if !cf.matches_value(&val, sk) {
+                        post_pass = false;
+                        break;
+                    }
+                }
+            }
+            if post_pass {
+                roots.push(rid);
+            }
+        }
+        if let Some(sort) = view.sorts.get(&doc.schema.root_type).copied() {
+            let scope_final = ViewVisibilityRef {
+                visible_roots: &roots,
+                visible_children: &child_vis,
+            };
+            let mut keyed: Vec<(RecordId, EvalValue)> = roots
+                .iter()
+                .copied()
+                .map(|rid| {
+                    (
+                        rid,
+                        eval_cache.eval_cell(
+                            doc,
+                            &scope_final,
+                            CellAddress::new(rid, sort.field_id),
+                            false,
+                        ),
+                    )
+                })
+                .collect();
+            keyed.sort_by(|(_, a), (_, b)| match sort.direction {
+                SortDirection::Asc => a.cmp_for_sort(b),
+                SortDirection::Desc => {
+                    if a.is_null() && b.is_null() {
+                        std::cmp::Ordering::Equal
+                    } else if a.is_null() {
+                        std::cmp::Ordering::Greater
+                    } else if b.is_null() {
+                        std::cmp::Ordering::Less
+                    } else if a.is_error() && !b.is_error() {
+                        std::cmp::Ordering::Greater
+                    } else if !a.is_error() && b.is_error() {
+                        std::cmp::Ordering::Less
+                    } else if a.is_error() && b.is_error() {
+                        a.cmp_for_sort(b)
+                    } else {
+                        a.cmp_for_sort(b).reverse()
+                    }
+                }
+            });
+            roots = keyed.into_iter().map(|(id, _)| id).collect();
+        }
+        let mut subtotals = HashMap::new();
+        let mut grand = HashMap::new();
+        for (&fid, kinds) in &view.aggregations {
+            if kinds.is_empty() {
+                continue;
+            }
+            let (owner_tid, _) = doc.schema.find_field(fid).unwrap();
+            let path = compute_collection_path(doc, doc.schema.root_type, owner_tid).unwrap();
+            let mut all_vals = Vec::new();
+            let scope_final = ViewVisibilityRef {
+                visible_roots: &roots,
+                visible_children: &child_vis,
+            };
+            let src_roots = if view.include_filtered_in_totals {
+                &doc.root_records
+            } else {
+                &roots
+            };
+            if owner_tid != doc.schema.root_type {
+                for &rid in &roots {
+                    let mut rvals = Vec::new();
+                    let mut stack = vec![rid];
+                    for &coll in &path {
+                        let mut next = Vec::new();
+                        for pid in stack {
+                            next.extend_from_slice(scope_final.visible_children(doc, pid, coll));
+                        }
+                        stack = next;
+                    }
+                    for target_id in stack {
+                        rvals.push(
+                            eval_cache
+                                .eval_cell(
+                                    doc,
+                                    &scope_final,
+                                    CellAddress::new(target_id, fid),
+                                    false,
+                                )
+                                .to_core_value(),
+                        );
+                    }
+                    let res: Vec<Value> = compute_aggregations(kinds, rvals.iter())
+                        .into_iter()
+                        .map(|r| r.value)
+                        .collect();
+                    subtotals.insert((rid, fid), res);
+                }
+            }
+            for &rid in src_roots {
+                let mut stack = vec![rid];
+                for &coll in &path {
+                    let mut next = Vec::new();
+                    for pid in stack {
+                        if view.include_filtered_in_totals {
+                            next.extend_from_slice(doc.record(pid).unwrap().children(coll));
+                        } else {
+                            next.extend_from_slice(scope_final.visible_children(doc, pid, coll));
+                        }
+                    }
+                    stack = next;
+                }
+                for target_id in stack {
+                    all_vals.push(
+                        eval_cache
+                            .eval_cell(doc, &scope_final, CellAddress::new(target_id, fid), false)
+                            .to_core_value(),
+                    );
+                }
+            }
+            let gres: Vec<Value> = compute_aggregations(kinds, all_vals.iter())
+                .into_iter()
+                .map(|r| r.value)
+                .collect();
+            grand.insert(fid, gres);
+        }
+        (roots, subtotals, grand)
+    }
+
+    #[test]
+    fn optimized_view_rebuild_matches_exact_semantics_c02() {
+        use nestor_core::synthetic::build_synthetic_benchmark;
+        use nestor_core::{CellOverride, FieldDef, ScalarKind};
+        use nestor_formulas::{compile_user_formula, DependencyGraph, FormulaLocale};
+
+        let (mut doc, ids) = build_synthetic_benchmark(60, 77);
+        // Misturar textos acentuados, maiúsculas/minúsculas e nulos para validar ordenação.
+        let root_ids = doc.root_records.clone();
+        for (idx, rid) in root_ids.into_iter().enumerate() {
+            let val = match idx % 6 {
+                0 => Value::Text("Ômega Logística".into()),
+                1 => Value::Text("alfa ltda".into()),
+                2 => Value::Text("Beta Comércio".into()),
+                3 => Value::Null,
+                4 => Value::Text("Gama Serviços".into()),
+                _ => Value::Text("delta indústria".into()),
+            };
+            doc.record_mut(rid)
+                .unwrap()
+                .set_scalar(ids.ped_cliente, val);
+        }
+
+        // Adicionar campo calculado no pedido para testar caminho híbrido (direto + calculado).
+        let mut calc_f = FieldDef::scalar("TotalQtde", ScalarKind::Number);
+        let calc_fid = calc_f.id;
+        let comp = compile_user_formula(
+            "=SOMA(Itens[Qtde])",
+            ids.root_type,
+            Some(calc_fid),
+            &doc.schema,
+            &DependencyGraph::from_schema(&doc.schema),
+            FormulaLocale::PtBr,
+        )
+        .unwrap();
+        calc_f.formula = Some(comp.canonical);
+        doc.schema
+            .type_def_mut(ids.root_type)
+            .unwrap()
+            .fields
+            .push(calc_f);
+
+        for include_filtered in [false, true] {
+            for dir in [SortDirection::Asc, SortDirection::Desc] {
+                let mut view = ViewState::new();
+                view.include_filtered_in_totals = include_filtered;
+                view.filters.insert(
+                    ids.item_qtde,
+                    ColumnFilter {
+                        condition: Some(FilterCondition {
+                            op: FilterOp::Ge,
+                            operand: "2".into(),
+                        }),
+                        show_empty_parents: true,
+                        ..Default::default()
+                    },
+                );
+                view.sorts.insert(
+                    ids.root_type,
+                    BlockSort {
+                        field_id: ids.ped_cliente,
+                        direction: dir,
+                    },
+                );
+                view.sorts.insert(
+                    ids.item_type,
+                    BlockSort {
+                        field_id: ids.item_unit,
+                        direction: dir,
+                    },
+                );
+                view.aggregations.insert(
+                    ids.ped_num,
+                    vec![AggKind::Count, AggKind::Min, AggKind::Max],
+                );
+                view.aggregations
+                    .insert(ids.item_qtde, AggKind::all().to_vec());
+                view.aggregations
+                    .insert(calc_fid, vec![AggKind::Sum, AggKind::Avg]);
+
+                let cache = ViewCache::build(&doc, &view);
+                let (exp_roots, exp_sub, exp_grand) = naive_reference_view_outputs_c02(&doc, &view);
+                assert_eq!(cache.visible_roots, exp_roots);
+                for (k, exp_v) in &exp_sub {
+                    let got_v: Vec<Value> =
+                        cache.subtotals[k].iter().map(|r| r.value.clone()).collect();
+                    assert_eq!(&got_v, exp_v, "subtotal divergente para {k:?}");
+                }
+                assert_eq!(cache.subtotals.len(), exp_sub.len());
+                for (k, exp_v) in &exp_grand {
+                    let got_v: Vec<Value> = cache.grand_totals[k]
+                        .iter()
+                        .map(|r| r.value.clone())
+                        .collect();
+                    assert_eq!(&got_v, exp_v, "total geral divergente para {k:?}");
+                }
+            }
+        }
+
+        // Testar também com cell_override presente (desativa fast-path sem overrides).
+        let r0 = doc.root_records[0];
+        doc.cell_overrides.insert(
+            CellAddress::new(r0, ids.ped_cliente),
+            CellOverride::Literal(Value::Text("AAA Override".into())),
+        );
+        let mut view = ViewState::new();
+        view.sorts.insert(
+            ids.root_type,
+            BlockSort {
+                field_id: ids.ped_cliente,
+                direction: SortDirection::Asc,
+            },
+        );
+        view.aggregations
+            .insert(ids.item_qtde, AggKind::all().to_vec());
+        let cache = ViewCache::build(&doc, &view);
+        assert_eq!(cache.visible_roots[0], r0);
+        let (exp_roots, _, _) = naive_reference_view_outputs_c02(&doc, &view);
+        assert_eq!(cache.visible_roots, exp_roots);
     }
 }

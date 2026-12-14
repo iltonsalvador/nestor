@@ -236,6 +236,15 @@ impl EvalCache {
             .clone()
     }
 
+    #[must_use]
+    pub fn is_calculated_field(&self, field_id: FieldId) -> bool {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .column_exprs
+            .contains_key(&field_id)
+    }
+
     /// Invalida caches seletivamente conforme a operação aplicada e retorna campos calculados afetados.
     pub fn invalidate_on_change(&self, doc: &Document, inv: &ChangeInvalidation) -> Vec<FieldId> {
         if inv.full_rebuild || inv.schema_changed {

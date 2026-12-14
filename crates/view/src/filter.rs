@@ -144,9 +144,15 @@ impl<'a> CompiledColumnFilter<'a> {
             if val.is_null() {
                 return self.include_empty_in_distinct;
             }
-            let key = distinct_key(val);
-            if !allowed.contains(&key) {
-                return false;
+            if let Value::Text(s) = val {
+                if !allowed.contains(s.as_str()) {
+                    return false;
+                }
+            } else {
+                let key = distinct_key(val);
+                if !allowed.contains(&key) {
+                    return false;
+                }
             }
         }
         true

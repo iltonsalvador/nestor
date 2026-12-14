@@ -20,10 +20,12 @@
 //! Reordena apenas os `RecordId` visíveis no `ViewCache` sem alterar a ordem física
 //! persistida em `Document`, mantendo erros ao fim e células vazias sempre por último.
 
-use nestor_core::{Document, FieldId, RecordId};
+use nestor_core::{Decimal, Document, FieldId, NaiveDate, RecordId, Value};
 use nestor_formulas::EvalValue;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::rc::Rc;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SortDirection {
@@ -39,11 +41,102 @@ pub struct BlockSort {
 
 /// Ordena um slice de `RecordId` usando um campo escalar, mantendo valores vazios sempre por último.
 pub fn sort_record_ids(doc: &Document, ids: &mut [RecordId], sort: BlockSort) {
-    sort_record_ids_with(ids, sort.direction, |rid| {
-        doc.record(rid)
-            .map(|r| EvalValue::from_core_value(r.get_scalar(sort.field_id)))
-            .unwrap_or(EvalValue::Null)
+    sort_record_ids_direct(doc, ids, sort);
+}
+
+enum DirectKey<'a> {
+    Null,
+    ErrorValue,
+    Number(Decimal),
+    Date(NaiveDate),
+    Time(u32),
+    DateTime(NaiveDate, u32),
+    Duration(i64),
+    Boolean(bool),
+    Text(Rc<str>, &'a Value),
+}
+
+impl DirectKey<'_> {
+    fn to_eval_value(&self) -> EvalValue {
+        match self {
+            Self::Null => EvalValue::Null,
+            Self::ErrorValue => EvalValue::Error(nestor_formulas::FormulaError::Value),
+            Self::Number(d) => EvalValue::Number(*d),
+            Self::Date(d) => EvalValue::Date(*d),
+            Self::Time(t) => EvalValue::Time(*t),
+            Self::DateTime(d, s) => EvalValue::DateTime {
+                date: *d,
+                seconds: *s,
+            },
+            Self::Duration(d) => EvalValue::Duration(*d),
+            Self::Boolean(b) => EvalValue::Boolean(*b),
+            Self::Text(_, raw) => EvalValue::from_core_value(raw),
+        }
+    }
+}
+
+/// Ordena um slice de `RecordId` lendo `&Value` diretamente de `Document` (sem clones nem `RwLock`),
+/// deduplicando `to_lowercase()` em textos de baixa cardinalidade.
+pub fn sort_record_ids_direct(doc: &Document, ids: &mut [RecordId], sort: BlockSort) {
+    if ids.len() <= 1 {
+        return;
+    }
+    let mut lower_cache: HashMap<&str, Rc<str>> = HashMap::new();
+    let mut keyed: Vec<(RecordId, DirectKey<'_>)> = Vec::with_capacity(ids.len());
+    for &rid in ids.iter() {
+        let key = match doc.record(rid).map(|r| r.get_scalar(sort.field_id)) {
+            None | Some(Value::Null) => DirectKey::Null,
+            Some(Value::Invalid { .. }) => DirectKey::ErrorValue,
+            Some(Value::Number(d)) => DirectKey::Number(*d),
+            Some(Value::Date(d)) => DirectKey::Date(*d),
+            Some(Value::Time(t)) => DirectKey::Time(*t),
+            Some(Value::DateTime { date, seconds }) => DirectKey::DateTime(*date, *seconds),
+            Some(Value::Duration(d)) => DirectKey::Duration(*d),
+            Some(Value::Boolean(b)) => DirectKey::Boolean(*b),
+            Some(v @ Value::Text(s)) => {
+                let low = if let Some(cached) = lower_cache.get(s.as_str()) {
+                    Rc::clone(cached)
+                } else {
+                    let rc: Rc<str> = Rc::from(s.to_lowercase());
+                    lower_cache.insert(s.as_str(), Rc::clone(&rc));
+                    rc
+                };
+                DirectKey::Text(low, v)
+            }
+        };
+        keyed.push((rid, key));
+    }
+
+    keyed.sort_by(|(_, a), (_, b)| match (a, b) {
+        (DirectKey::Null, DirectKey::Null) => Ordering::Equal,
+        (DirectKey::Null, _) => Ordering::Greater,
+        (_, DirectKey::Null) => Ordering::Less,
+        (DirectKey::ErrorValue, DirectKey::ErrorValue) => Ordering::Equal,
+        (DirectKey::ErrorValue, _) => Ordering::Greater,
+        (_, DirectKey::ErrorValue) => Ordering::Less,
+        _ => {
+            let ord = match (a, b) {
+                (DirectKey::Number(x), DirectKey::Number(y)) => x.cmp(y),
+                (DirectKey::Date(x), DirectKey::Date(y)) => x.cmp(y),
+                (DirectKey::Time(x), DirectKey::Time(y)) => x.cmp(y),
+                (DirectKey::DateTime(dx, sx), DirectKey::DateTime(dy, sy)) => {
+                    dx.cmp(dy).then_with(|| sx.cmp(sy))
+                }
+                (DirectKey::Duration(x), DirectKey::Duration(y)) => x.cmp(y),
+                (DirectKey::Boolean(x), DirectKey::Boolean(y)) => x.cmp(y),
+                (DirectKey::Text(x, _), DirectKey::Text(y, _)) => x.cmp(y),
+                _ => a.to_eval_value().cmp_for_sort(&b.to_eval_value()),
+            };
+            match sort.direction {
+                SortDirection::Asc => ord,
+                SortDirection::Desc => ord.reverse(),
+            }
+        }
     });
+
+    for (slot, (rid, _)) in ids.iter_mut().zip(keyed) {
+        *slot = rid;
+    }
 }
 
 /// Ordena um slice de `RecordId` usando um avaliador arbitrário (`EvalValue`), mantendo erros ao fim e vazios por último (F37).
@@ -51,13 +144,25 @@ pub fn sort_record_ids_with<F>(ids: &mut [RecordId], direction: SortDirection, m
 where
     F: FnMut(RecordId) -> EvalValue,
 {
-    let mut keyed: Vec<(RecordId, EvalValue, Option<String>)> = ids
+    if ids.len() <= 1 {
+        return;
+    }
+    let mut lower_cache: HashMap<String, Rc<str>> = HashMap::new();
+    let mut keyed: Vec<(RecordId, EvalValue, Option<Rc<str>>)> = ids
         .iter()
         .copied()
         .map(|rid| {
             let v = eval_fn(rid);
             let text_lower = match &v {
-                EvalValue::Text(s) => Some(s.to_lowercase()),
+                EvalValue::Text(s) => {
+                    if let Some(cached) = lower_cache.get(s.as_str()) {
+                        Some(Rc::clone(cached))
+                    } else {
+                        let rc: Rc<str> = Rc::from(s.to_lowercase());
+                        lower_cache.insert(s.clone(), Rc::clone(&rc));
+                        Some(rc)
+                    }
+                }
                 _ => None,
             };
             (rid, v, text_lower)

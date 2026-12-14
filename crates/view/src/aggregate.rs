@@ -54,6 +54,148 @@ pub struct AggResult {
     pub value: Value,
 }
 
+/// Acumulador em fluxo para calcular múltiplas métricas em passagem única e mesclar subtotais.
+#[derive(Clone, Debug)]
+pub struct AggStream {
+    need_sum_or_avg: bool,
+    need_min: bool,
+    need_max: bool,
+    need_distinct: bool,
+    count: i64,
+    sum: Decimal,
+    num_count: i64,
+    min: Option<Value>,
+    max: Option<Value>,
+    distinct: HashSet<Value>,
+}
+
+impl AggStream {
+    #[must_use]
+    pub fn new(kinds: &[AggKind]) -> Self {
+        let mut need_sum_or_avg = false;
+        let mut need_min = false;
+        let mut need_max = false;
+        let mut need_distinct = false;
+        for &k in kinds {
+            match k {
+                AggKind::Count => {}
+                AggKind::Sum | AggKind::Avg => need_sum_or_avg = true,
+                AggKind::Min => need_min = true,
+                AggKind::Max => need_max = true,
+                AggKind::Distinct => need_distinct = true,
+            }
+        }
+        Self {
+            need_sum_or_avg,
+            need_min,
+            need_max,
+            need_distinct,
+            count: 0,
+            sum: Decimal::ZERO,
+            num_count: 0,
+            min: None,
+            max: None,
+            distinct: HashSet::new(),
+        }
+    }
+
+    pub fn push(&mut self, v: &Value) {
+        if v.is_null() {
+            return;
+        }
+        self.count += 1;
+        if self.need_sum_or_avg {
+            if let Some(d) = v.as_number() {
+                if let Ok(next) = self.sum.checked_add(d) {
+                    self.sum = next;
+                    self.num_count += 1;
+                }
+            }
+        }
+        if self.need_min {
+            match &self.min {
+                None => self.min = Some(v.clone()),
+                Some(cur) if v.cmp_for_sort(cur).is_lt() => self.min = Some(v.clone()),
+                _ => {}
+            }
+        }
+        if self.need_max {
+            match &self.max {
+                None => self.max = Some(v.clone()),
+                Some(cur) if v.cmp_for_sort(cur).is_gt() => self.max = Some(v.clone()),
+                _ => {}
+            }
+        }
+        if self.need_distinct && !self.distinct.contains(v) {
+            self.distinct.insert(v.clone());
+        }
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        self.count += other.count;
+        if self.need_sum_or_avg {
+            if let Ok(next) = self.sum.checked_add(other.sum) {
+                self.sum = next;
+                self.num_count += other.num_count;
+            }
+        }
+        if self.need_min {
+            if let Some(ov) = &other.min {
+                match &self.min {
+                    None => self.min = Some(ov.clone()),
+                    Some(cur) if ov.cmp_for_sort(cur).is_lt() => self.min = Some(ov.clone()),
+                    _ => {}
+                }
+            }
+        }
+        if self.need_max {
+            if let Some(ov) = &other.max {
+                match &self.max {
+                    None => self.max = Some(ov.clone()),
+                    Some(cur) if ov.cmp_for_sort(cur).is_gt() => self.max = Some(ov.clone()),
+                    _ => {}
+                }
+            }
+        }
+        if self.need_distinct {
+            for v in &other.distinct {
+                if !self.distinct.contains(v) {
+                    self.distinct.insert(v.clone());
+                }
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn finish(&self, kinds: &[AggKind]) -> Vec<AggResult> {
+        kinds
+            .iter()
+            .map(|&kind| {
+                let value = match kind {
+                    AggKind::Count => Value::Number(Decimal::from_i64(self.count)),
+                    AggKind::Sum => Value::Number(self.sum),
+                    AggKind::Avg => {
+                        if self.num_count == 0 {
+                            Value::Null
+                        } else {
+                            match self.sum.div_rounded(Decimal::from_i64(self.num_count), 12) {
+                                Ok(avg) => Value::Number(avg),
+                                Err(_) => Value::Null,
+                            }
+                        }
+                    }
+                    AggKind::Min => self.min.clone().unwrap_or(Value::Null),
+                    AggKind::Max => self.max.clone().unwrap_or(Value::Null),
+                    AggKind::Distinct => {
+                        Value::Number(Decimal::from_i64(self.distinct.len() as i64))
+                    }
+                };
+                AggResult { kind, value }
+            })
+            .collect()
+    }
+}
+
 /// Calcula agregações diretamente sobre uma sequência de valores folha no escopo.
 #[must_use]
 pub fn compute_aggregations<'a, I>(kinds: &[AggKind], values: I) -> Vec<AggResult>
