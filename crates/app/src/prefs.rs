@@ -171,6 +171,15 @@ fn resolve_macos_paths(home: Option<&str>) -> Option<AppPaths> {
     })
 }
 
+/// Origem da fonte proporcional da interface (`system` padrão com fallback para `embedded`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FontSource {
+    #[default]
+    System,
+    Embedded,
+}
+
 /// Preferências globais intencionais do usuário (`settings.json`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -182,6 +191,7 @@ pub struct UserSettings {
     pub ui_zoom: f32,
     pub grid_font_size: Option<f32>,
     pub grid_monospace: bool,
+    pub font_source: FontSource,
     pub collapsed_block_width: f32,
     pub native_decorations: bool,
     pub number_locale_follow_system: bool,
@@ -205,6 +215,7 @@ impl Default for UserSettings {
             ui_zoom: 1.0,
             grid_font_size: None,
             grid_monospace: false,
+            font_source: FontSource::System,
             collapsed_block_width: COLLAPSED_BLOCK_WIDTH,
             native_decorations: false,
             number_locale_follow_system: false,
@@ -853,5 +864,24 @@ mod tests {
         let raw = std::fs::read_to_string(&target).unwrap();
         let _: UserSettings = serde_json::from_str(&raw).expect("valid final json");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn font_source_pref_roundtrip_and_default_d11() {
+        let def = UserSettings::default();
+        assert_eq!(def.font_source, FontSource::System);
+
+        // JSON legado sem `font_source` deve usar `system` por padrão.
+        let legacy: UserSettings = serde_json::from_str(r#"{"version":1}"#).unwrap();
+        assert_eq!(legacy.font_source, FontSource::System);
+
+        let emb = UserSettings {
+            font_source: FontSource::Embedded,
+            ..Default::default()
+        };
+        let encoded = serde_json::to_string(&emb).unwrap();
+        assert!(encoded.contains(r#""font_source":"embedded""#));
+        let decoded: UserSettings = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.font_source, FontSource::Embedded);
     }
 }

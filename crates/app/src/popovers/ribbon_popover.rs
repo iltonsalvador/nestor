@@ -29,7 +29,7 @@ pub(super) fn draw_ribbon_popover(ctx: &egui::Context, app: &mut EditorApp, pal:
         RibbonPopoverKind::NumberFormat => (320.0, 520.0),
         RibbonPopoverKind::ExtraLevels => (220.0, 200.0),
         RibbonPopoverKind::Totals => (245.0, 280.0),
-        RibbonPopoverKind::More => (275.0, 360.0),
+        RibbonPopoverKind::More => (275.0, 440.0),
         RibbonPopoverKind::Language => (210.0, 90.0),
     };
     let anchor = clamp_menu_pos(ctx, st.anchor_pos, est_w, est_h);
@@ -527,6 +527,28 @@ pub(super) fn draw_ribbon_popover(ctx: &egui::Context, app: &mut EditorApp, pal:
                     .1
                     {
                         app.set_grid_font_override(ctx, app.grid_font_size, !app.grid_monospace);
+                    }
+                    menu_separator(ui, pal);
+                    menu_section_label(ui, &t.ribbon.more_ui_font_source, pal);
+                    if menu_item(
+                        ui,
+                        MenuItem::new(&t.ribbon.more_ui_font_system)
+                            .checked(app.font_source == crate::prefs::FontSource::System),
+                        pal,
+                    )
+                    .1
+                    {
+                        app.set_font_source(ctx, crate::prefs::FontSource::System);
+                    }
+                    if menu_item(
+                        ui,
+                        MenuItem::new(&t.ribbon.more_ui_font_embedded)
+                            .checked(app.font_source == crate::prefs::FontSource::Embedded),
+                        pal,
+                    )
+                    .1
+                    {
+                        app.set_font_source(ctx, crate::prefs::FontSource::Embedded);
                     }
                     menu_separator(ui, pal);
                     menu_section_label(ui, &t.ribbon.more_collapsed_width, pal);

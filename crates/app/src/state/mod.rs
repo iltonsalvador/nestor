@@ -413,6 +413,11 @@ pub struct EditorApp {
     pub session_state: AppSessionState,
     pub env_fonts: UiFonts,
     pub fonts: UiFonts,
+    pub font_source: crate::prefs::FontSource,
+    system_ui_font: Option<crate::fonts::ResolvedSystemFont>,
+    system_font_rx: Option<std::sync::mpsc::Receiver<Option<crate::fonts::ResolvedSystemFont>>>,
+    cjk_fallback_font: Option<std::sync::Arc<[u8]>>,
+    system_font_probed: bool,
     pub show_ribbon_hints: bool,
     pub ui_zoom: f32,
     pub grid_font_size: Option<f32>,
@@ -563,6 +568,11 @@ impl EditorApp {
             UiFonts::detect_from_environment()
         };
         let fonts = UiFonts::with_user_override(env_fonts, prefs.grid_font_size);
+        let font_source = if headless || cfg!(test) {
+            crate::prefs::FontSource::Embedded
+        } else {
+            prefs.font_source
+        };
         let theme_mode = prefs.parsed_theme_mode();
         let show_ribbon_hints = prefs.show_ribbon_hints;
         let ui_zoom = prefs.clamped_zoom();
@@ -595,6 +605,11 @@ impl EditorApp {
             session_state,
             env_fonts,
             fonts,
+            font_source,
+            system_ui_font: None,
+            system_font_rx: None,
+            cjk_fallback_font: None,
+            system_font_probed: false,
             show_ribbon_hints,
             ui_zoom,
             grid_font_size,
@@ -794,6 +809,7 @@ impl EditorApp {
         self.prefs.ui_zoom = self.ui_zoom;
         self.prefs.grid_font_size = self.grid_font_size;
         self.prefs.grid_monospace = self.grid_monospace;
+        self.prefs.font_source = self.font_source;
         self.prefs.collapsed_block_width = self.collapsed_block_width;
         if !self.native_decorations_cli_override {
             self.prefs.native_decorations = self.native_decorations;
@@ -878,6 +894,78 @@ impl EditorApp {
             ROW_HEIGHT
         };
         px.clamp(ROW_HEIGHT, MAX_ROW_HEIGHT)
+    }
+
+    pub fn init_fonts_on_startup(&mut self, ctx: &egui::Context) {
+        self.cjk_fallback_font = crate::fonts::load_cjk_fallback_font_arc();
+        // A janela abre imediatamente com a fonte embutida (+ fallback CJK, se existir).
+        ctx.set_fonts(crate::fonts::build_font_definitions(
+            None,
+            self.cjk_fallback_font.as_ref(),
+        ));
+        self.fonts.apply_to_context(ctx);
+        self.sync_layout_font_metrics(ctx);
+        if self.font_source == crate::prefs::FontSource::System && !self.system_font_probed {
+            self.system_font_probed = true;
+            self.system_font_rx = Some(crate::fonts::spawn_system_font_detection(ctx.clone()));
+        }
+    }
+
+    pub fn apply_active_font_definitions(&self, ctx: &egui::Context) {
+        let sys = match self.font_source {
+            crate::prefs::FontSource::System => self.system_ui_font.as_ref(),
+            crate::prefs::FontSource::Embedded => None,
+        };
+        if let Some(sf) = &self.system_ui_font {
+            if self.font_source == crate::prefs::FontSource::System {
+                tracing::debug!(family = %sf.family, path = ?sf.path, index = sf.index, "aplicando fonte de interface do sistema");
+            }
+        }
+        ctx.set_fonts(crate::fonts::build_font_definitions(
+            sys,
+            self.cjk_fallback_font.as_ref(),
+        ));
+        self.fonts.apply_to_context(ctx);
+    }
+
+    pub fn poll_system_font_task(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.system_font_rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(resolved) => {
+                self.system_ui_font = resolved;
+                if self.font_source == crate::prefs::FontSource::System
+                    && self.system_ui_font.is_some()
+                {
+                    self.apply_active_font_definitions(ctx);
+                    self.sync_layout_font_metrics(ctx);
+                    ctx.request_repaint();
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.system_font_rx = Some(rx);
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+        }
+    }
+
+    pub fn set_font_source(&mut self, ctx: &egui::Context, source: crate::prefs::FontSource) {
+        if self.font_source == source {
+            return;
+        }
+        self.font_source = source;
+        if source == crate::prefs::FontSource::System
+            && !self.system_font_probed
+            && self.system_ui_font.is_none()
+        {
+            self.system_font_probed = true;
+            self.system_font_rx = Some(crate::fonts::spawn_system_font_detection(ctx.clone()));
+        }
+        self.apply_active_font_definitions(ctx);
+        self.sync_layout_font_metrics(ctx);
+        self.save_prefs();
+        ctx.request_repaint();
     }
 
     pub fn set_grid_font_override(&mut self, ctx: &egui::Context, size: Option<f32>, mono: bool) {
@@ -1947,5 +2035,45 @@ mod tests {
         app.set_grid_font_override(&ctx, None, false);
         assert_eq!(app.layout.default_row_height(), ROW_HEIGHT);
         assert_eq!(app.layout.total_height(), base_total);
+    }
+
+    #[test]
+    fn font_source_toggle_invalidates_layout_and_preserves_embedded_determinism_d11() {
+        let mut app = EditorApp::new_headless_bench(Locale::PtBr);
+        assert_eq!(app.font_source, crate::prefs::FontSource::Embedded);
+        let (doc, _ids) = nestor_core::synthetic::build_demo_document();
+        app.document = doc.clone();
+        app.rebuild_view_and_layout();
+        let base_total = app.layout.total_height();
+
+        let ctx = crate::fonts::new_embedded_only_egui_context(&app.fonts);
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+
+        // Injeta uma fonte simulada em memória (Liberation Mono substituindo proporcional) e alterna na hora.
+        let ttf = include_bytes!("../../assets/fonts/LiberationMono-Regular.ttf");
+        app.system_ui_font = Some(crate::fonts::ResolvedSystemFont {
+            family: "SimSystem".to_owned(),
+            path: std::path::PathBuf::from("sim_system.ttf"),
+            index: 0,
+            bytes: std::sync::Arc::from(ttf.as_slice()),
+        });
+        app.system_font_probed = true;
+
+        app.set_font_source(&ctx, crate::prefs::FontSource::System);
+        let _ = ctx.run(egui::RawInput::default(), |c| {
+            let _ = c.fonts(|f| f.row_height(&app.fonts.body_font()));
+        });
+        assert_eq!(app.font_source, crate::prefs::FontSource::System);
+
+        // Alterna para Embutida na hora sem reiniciar e mantém total_height determinístico.
+        app.set_font_source(&ctx, crate::prefs::FontSource::Embedded);
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        assert_eq!(app.font_source, crate::prefs::FontSource::Embedded);
+        assert_eq!(app.layout.total_height(), base_total);
+
+        // Determinismo do texto de licença embutida ("Sobre"): SIL OFL 1.1 intacta.
+        assert!(crate::about::LIBERATION_FONTS_OFL_LICENSE.contains("SIL OPEN FONT LICENSE"));
+        let bench_app = EditorApp::new_headless_bench(Locale::PtBr);
+        assert_eq!(bench_app.font_source, crate::prefs::FontSource::Embedded);
     }
 }

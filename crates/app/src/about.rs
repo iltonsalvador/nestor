@@ -31,7 +31,8 @@ use nestor_store::FORMAT_VERSION;
 include!(concat!(env!("OUT_DIR"), "/about_generated.rs"));
 
 const FULL_LICENSE_TEXT: &str = include_str!("../../../LICENSE");
-const LIBERATION_FONTS_OFL_LICENSE: &str = include_str!("../assets/fonts/LICENSE-OFL.txt");
+pub(crate) const LIBERATION_FONTS_OFL_LICENSE: &str =
+    include_str!("../assets/fonts/LICENSE-OFL.txt");
 
 pub fn draw_about_window(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
     if !app.show_about {

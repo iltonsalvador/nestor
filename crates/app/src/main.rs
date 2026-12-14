@@ -131,6 +131,7 @@ impl eframe::App for NestorApplication {
             }
         }
         self.app.poll_background_tasks();
+        self.app.poll_system_font_task(ctx);
         if self.app.has_background_tasks() {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }
@@ -454,9 +455,7 @@ fn main() -> eframe::Result<()> {
                 let info = rs.adapter.get_info();
                 app.gpu_backend_info = format!("wgpu ({:?} — {})", info.backend, info.name);
             }
-            fonts::install_embedded_fonts(&cc.egui_ctx);
-            fonts::install_cjk_fallback_font(&cc.egui_ctx);
-            app.fonts.apply_to_context(&cc.egui_ctx);
+            app.init_fonts_on_startup(&cc.egui_ctx);
             cc.egui_ctx.options_mut(|o| {
                 o.zoom_with_keyboard = false;
             });

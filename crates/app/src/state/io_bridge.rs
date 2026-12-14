@@ -697,6 +697,7 @@ impl EditorApp {
         self.background_save.is_some()
             || self.background_recovery.is_some()
             || self.background_view_rebuild.is_some()
+            || self.system_font_rx.is_some()
     }
 
     pub(super) fn apply_background_save_result(&mut self, res: BackgroundSaveResult) {
