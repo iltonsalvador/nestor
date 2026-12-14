@@ -346,7 +346,7 @@ impl EvalCache {
             }
         }
 
-        let sibling_pos_fids: HashSet<FieldId> = st
+        let sibling_pos_seeds: Vec<FieldId> = st
             .dag
             .meta
             .iter()
@@ -357,6 +357,10 @@ impl EvalCache {
             })
             .map(|(fid, _)| *fid)
             .collect();
+        let mut sibling_pos_fids: HashSet<FieldId> = sibling_pos_seeds.iter().copied().collect();
+        for dep in st.dag.transitive_dependents(&sibling_pos_seeds) {
+            sibling_pos_fids.insert(dep);
+        }
 
         // Se algum registro pai tocado possui descendentes usando ancestral[campo], invalidamos também descendentes afetados por tipo.
         let touched_types: HashSet<TypeId> = touched_ancestors

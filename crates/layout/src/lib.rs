@@ -828,4 +828,93 @@ mod tests {
         );
         assert_eq!(hit, Some(GridTarget::Cell(plan.cells[0].address)));
     }
+
+    #[test]
+    fn incremental_layout_matches_full_rebuild_a02() {
+        use nestor_core::synthetic::build_synthetic_benchmark;
+        use nestor_core::{
+            DataOp, Decimal, Operation, RecordId, RecordSubtree, UndoHistory, Value,
+        };
+        use nestor_view::{
+            AggKind, BlockSort, ColumnFilter, FilterCondition, FilterOp, SortDirection,
+        };
+
+        let (mut doc, ids) = build_synthetic_benchmark(60, 42);
+        let mut history = UndoHistory::new();
+        let mut view = ViewState::new();
+        view.filters.insert(
+            ids.item_qtde,
+            ColumnFilter {
+                condition: Some(FilterCondition {
+                    op: FilterOp::Ge,
+                    operand: "5".into(),
+                }),
+                show_empty_parents: false,
+                ..Default::default()
+            },
+        );
+        view.sorts.insert(
+            ids.root_type,
+            BlockSort {
+                field_id: ids.ped_cliente,
+                direction: SortDirection::Asc,
+            },
+        );
+        view.aggregations.insert(ids.item_qtde, vec![AggKind::Sum]);
+
+        let mut cache = ViewCache::build(&doc, &view);
+        let mut layout = LayoutEngine::build(&doc, &view, &cache);
+        let clients = [
+            "Alfa Ltda",
+            "Beta Comércio",
+            "Gama Serviços",
+            "Delta Indústria",
+            "Ômega Logística",
+        ];
+
+        for i in 0..50usize {
+            let rid = doc.root_records[(i * 5) % doc.root_records.len()];
+            let op = match i % 3 {
+                0 => Operation::Data(DataOp::SetCellValue {
+                    address: CellAddress::new(rid, ids.ped_cliente),
+                    value: Value::Text(clients[i % clients.len()].to_string()),
+                }),
+                1 => {
+                    let item_id = doc.record(rid).unwrap().children(ids.ped_itens)[0];
+                    let q = if i % 2 == 0 { 1 } else { 8 };
+                    Operation::Data(DataOp::SetCellValue {
+                        address: CellAddress::new(item_id, ids.item_qtde),
+                        value: Value::Number(Decimal::from_i64(q)),
+                    })
+                }
+                _ => {
+                    let mut sub = RecordSubtree::new_empty(
+                        RecordId::from_u128(9_500_000 + i as u128),
+                        ids.item_type,
+                    );
+                    sub.scalar_values
+                        .insert(ids.item_qtde, Value::Number(Decimal::from_i64(7)));
+                    sub.scalar_values
+                        .insert(ids.item_unit, Value::Number(Decimal::from_i64(99)));
+                    Operation::Data(DataOp::InsertChildRecord {
+                        parent_id: rid,
+                        collection_field: ids.ped_itens,
+                        record: sub,
+                        index: 0,
+                    })
+                }
+            };
+            let inv = history.apply(&mut doc, op, "Layout A02").unwrap();
+            let report = cache.apply_invalidation(&doc, &view, &inv);
+            layout.apply_invalidation(&doc, &view, &cache, &inv, &report);
+        }
+
+        let fresh_cache = ViewCache::build(&doc, &view);
+        let fresh_layout = LayoutEngine::build(&doc, &view, &fresh_cache);
+        assert_eq!(layout.total_height(), fresh_layout.total_height());
+        assert_eq!(
+            layout.metrics.root_heights,
+            fresh_layout.metrics.root_heights
+        );
+    }
 }
