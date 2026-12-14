@@ -561,7 +561,19 @@ impl EditorApp {
                 RelatedHighlight::from_seeds(&self.document, std::iter::once(addr.record_id))
             }
             Some(Selection::Records(rids)) => {
-                RelatedHighlight::from_seeds(&self.document, rids.iter().copied())
+                if !rids.is_empty()
+                    && rids.len() == self.view_cache.visible_roots.len()
+                    && rids.as_slice() == self.view_cache.visible_roots.as_slice()
+                {
+                    RelatedHighlight::all()
+                } else if rids.len() > 256 {
+                    RelatedHighlight::from_seeds(
+                        &self.document,
+                        selected_cells.iter().map(|a| a.record_id),
+                    )
+                } else {
+                    RelatedHighlight::from_seeds(&self.document, rids.iter().copied())
+                }
             }
             Some(Selection::VisualRange { .. } | Selection::MultiRanges(_)) => {
                 RelatedHighlight::from_seeds(

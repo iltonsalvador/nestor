@@ -74,11 +74,21 @@ mod ops;
 /// por linha visível durante a pintura sem destacar irmãos colaterais.
 #[derive(Clone, Debug, Default)]
 pub struct RelatedHighlight {
+    all_records: bool,
     seeds: HashSet<RecordId>,
     seed_ancestors: HashSet<RecordId>,
 }
 
 impl RelatedHighlight {
+    #[must_use]
+    pub fn all() -> Self {
+        Self {
+            all_records: true,
+            seeds: HashSet::new(),
+            seed_ancestors: HashSet::new(),
+        }
+    }
+
     #[must_use]
     pub fn from_seeds(doc: &Document, seeds: impl IntoIterator<Item = RecordId>) -> Self {
         let seeds: HashSet<RecordId> = seeds.into_iter().collect();
@@ -98,6 +108,7 @@ impl RelatedHighlight {
             }
         }
         Self {
+            all_records: false,
             seeds,
             seed_ancestors,
         }
@@ -105,6 +116,9 @@ impl RelatedHighlight {
 
     #[must_use]
     pub fn contains(&self, doc: &Document, record_id: RecordId) -> bool {
+        if self.all_records {
+            return true;
+        }
         if self.seeds.is_empty() {
             return false;
         }
@@ -1717,5 +1731,94 @@ mod tests {
             crate::popovers::localized_import_history_mode("mesclar", &Locale::Fr.strings().excel),
             "Fusionner"
         );
+    }
+
+    #[test]
+    fn ctrl_a_selection_visible_highlight_and_quick_summary_match_c04() {
+        use nestor_core::synthetic::build_synthetic_benchmark;
+
+        let mut app = EditorApp::new_with_prefs(
+            Locale::PtBr,
+            UserPrefs::default(),
+            AppSessionState::default(),
+            None,
+        );
+        // > 256 raízes para exercitar também o fast-path de grandes seleções sem alocações globais.
+        let (doc, ids) = build_synthetic_benchmark(320, 42);
+        app.document = doc;
+        app.rebuild_view_and_layout();
+
+        let plan = app.layout.viewport(
+            &app.document,
+            &app.view,
+            &app.view_cache,
+            0.0,
+            0.0,
+            2000.0,
+            900.0,
+        );
+
+        app.select_all_visible_in_block(ids.root_type);
+        let vis_all = crate::grid_widget::VisibleSelection::compute(&app, &plan);
+        assert_eq!(vis_all.selected_cells.len(), plan.cells.len());
+        for bar in &plan.record_bars {
+            assert!(vis_all.selected_records.contains(&bar.record_id));
+        }
+        for band in &plan.bands {
+            assert!(vis_all.selected_records.contains(&band.root_id));
+        }
+
+        let hl_all = app.related_highlight(&vis_all.selected_cells);
+        for cell in &plan.cells {
+            assert!(hl_all.contains(&app.document, cell.address.record_id));
+        }
+        let summary_all = app.quick_summary.clone().expect("quick_summary ativo");
+        assert!(summary_all.contains("Contagem:") || summary_all.contains("Soma:"));
+
+        // Confirma equivalência exata com cálculo via `eval_cell_locale` sobre `selected_cell_addresses`.
+        let mut expected_count = 0usize;
+        let mut expected_sum = nestor_core::Decimal::ZERO;
+        let is_en = !app.locale.uses_decimal_comma();
+        for addr in app.selected_cell_addresses() {
+            let v = app
+                .view_cache
+                .eval_cell_locale(&app.document, addr, is_en)
+                .to_core_value_for_locale(app.locale);
+            if !v.is_null() {
+                expected_count += 1;
+                if let Some(d) = v.as_number() {
+                    if let Ok(next) = expected_sum.checked_add(d) {
+                        expected_sum = next;
+                    }
+                }
+            }
+        }
+        let expected_sum_str = nestor_format::format_value_with_locale(
+            &Value::Number(expected_sum),
+            &nestor_format::resolve_format(None, None, nestor_core::ScalarKind::Number),
+            app.number_locale(),
+        );
+        assert_eq!(
+            summary_all,
+            nestor_i18n::fmt2(
+                &app.t().status_bar.quick_count_sum,
+                expected_count,
+                expected_sum_str
+            )
+        );
+
+        // Seleção parcial (2 raízes) deve selecionar apenas seus respectivos descendentes.
+        let r0 = app.view_cache.visible_roots[0];
+        let r1 = app.view_cache.visible_roots[1];
+        let r_last = *app.view_cache.visible_roots.last().unwrap();
+        app.view.selection = Some(Selection::Records(vec![r0, r1]));
+        app.update_quick_summary();
+        let vis_part = crate::grid_widget::VisibleSelection::compute(&app, &plan);
+        assert!(vis_part
+            .selected_cells
+            .contains(&CellAddress::new(r0, ids.ped_cliente)));
+        assert!(!vis_part.selected_records.contains(&r_last));
+        assert!(app.quick_summary.is_some());
+        assert_ne!(app.quick_summary.as_ref(), Some(&summary_all));
     }
 }

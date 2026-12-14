@@ -140,17 +140,85 @@ impl VisibleSelection {
                 }
             }
             Some(Selection::Records(rids)) => {
-                let sel_roots: std::collections::HashSet<RecordId> = rids.iter().copied().collect();
-                selected_records.extend(sel_roots.iter().copied());
-                for bar in &plan.record_bars {
-                    if record_has_ancestor_in(&app.document, bar.record_id, &sel_roots) {
+                if !rids.is_empty()
+                    && rids.len() == app.view_cache.visible_roots.len()
+                    && rids.as_slice() == app.view_cache.visible_roots.as_slice()
+                {
+                    selected_records.reserve(plan.bands.len() + plan.record_bars.len());
+                    selected_cells.reserve(plan.cells.len());
+                    for band in &plan.bands {
+                        selected_records.insert(band.root_id);
+                    }
+                    for bar in &plan.record_bars {
                         selected_records.insert(bar.record_id);
                     }
-                }
-                for cell in &plan.cells {
-                    if record_has_ancestor_in(&app.document, cell.address.record_id, &sel_roots) {
+                    for cell in &plan.cells {
                         selected_cells.insert(cell.address);
                         selected_records.insert(cell.address.record_id);
+                    }
+                } else if rids.len() > 256 {
+                    // Coleta primeiro o pequeno conjunto de ancestrais realmente presentes na janela.
+                    let mut viewport_ancestors = std::collections::HashSet::new();
+                    let collect_ancestors =
+                        |rid: RecordId, set: &mut std::collections::HashSet<RecordId>| {
+                            let mut cur = Some(rid);
+                            let mut guard = 0usize;
+                            while let Some(id) = cur {
+                                if !set.insert(id) {
+                                    break;
+                                }
+                                cur = app
+                                    .document
+                                    .record(id)
+                                    .and_then(|r| r.parent.map(|(p, _)| p));
+                                guard += 1;
+                                if guard > 64 {
+                                    break;
+                                }
+                            }
+                        };
+                    for band in &plan.bands {
+                        viewport_ancestors.insert(band.root_id);
+                    }
+                    for bar in &plan.record_bars {
+                        collect_ancestors(bar.record_id, &mut viewport_ancestors);
+                    }
+                    for cell in &plan.cells {
+                        collect_ancestors(cell.address.record_id, &mut viewport_ancestors);
+                    }
+                    let sel_roots: std::collections::HashSet<RecordId> = rids
+                        .iter()
+                        .copied()
+                        .filter(|id| viewport_ancestors.contains(id))
+                        .collect();
+                    selected_records.extend(sel_roots.iter().copied());
+                    for bar in &plan.record_bars {
+                        if record_has_ancestor_in(&app.document, bar.record_id, &sel_roots) {
+                            selected_records.insert(bar.record_id);
+                        }
+                    }
+                    for cell in &plan.cells {
+                        if record_has_ancestor_in(&app.document, cell.address.record_id, &sel_roots)
+                        {
+                            selected_cells.insert(cell.address);
+                            selected_records.insert(cell.address.record_id);
+                        }
+                    }
+                } else {
+                    let sel_roots: std::collections::HashSet<RecordId> =
+                        rids.iter().copied().collect();
+                    selected_records.extend(sel_roots.iter().copied());
+                    for bar in &plan.record_bars {
+                        if record_has_ancestor_in(&app.document, bar.record_id, &sel_roots) {
+                            selected_records.insert(bar.record_id);
+                        }
+                    }
+                    for cell in &plan.cells {
+                        if record_has_ancestor_in(&app.document, cell.address.record_id, &sel_roots)
+                        {
+                            selected_cells.insert(cell.address);
+                            selected_records.insert(cell.address.record_id);
+                        }
                     }
                 }
             }
