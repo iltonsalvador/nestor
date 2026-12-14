@@ -75,7 +75,42 @@ impl VisibilityScope for AllRecordsScope {
 
 type ParentScopeKey = Option<(RecordId, FieldId)>;
 type LookupIndexMap = HashMap<LookupKey, Vec<usize>>;
-type SiblingPosMap = HashMap<RecordId, usize>;
+
+/// Prefixo de `ACUMULADO` construído sob demanda até o maior índice solicitado (`[B01]`).
+#[derive(Clone, Debug)]
+struct RunningSumPrefix {
+    values: Vec<EvalValue>,
+    running_sum: Decimal,
+    sticky_err: Option<EvalValue>,
+}
+
+impl Default for RunningSumPrefix {
+    fn default() -> Self {
+        Self {
+            values: Vec::new(),
+            running_sum: Decimal::ZERO,
+            sticky_err: None,
+        }
+    }
+}
+
+impl RunningSumPrefix {
+    fn truncate_to(&mut self, new_len: usize) {
+        if new_len >= self.values.len() {
+            return;
+        }
+        self.values.truncate(new_len);
+        self.sticky_err = None;
+        self.running_sum = Decimal::ZERO;
+        if let Some(last) = self.values.last() {
+            match last {
+                EvalValue::Number(d) => self.running_sum = *d,
+                EvalValue::Error(_) => self.sticky_err = Some(last.clone()),
+                _ => {}
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 struct EvalCacheState {
@@ -89,8 +124,7 @@ struct EvalCacheState {
     records_by_type: HashMap<TypeId, Arc<Vec<RecordId>>>,
     lookup_indexes: HashMap<(TypeId, FieldId), Arc<LookupIndexMap>>,
     all_agg_cache: HashMap<(FuncId, TypeId, FieldId), EvalValue>,
-    sibling_positions: HashMap<ParentScopeKey, Arc<SiblingPosMap>>,
-    running_sum_cache: HashMap<(ParentScopeKey, FieldId), Arc<Vec<EvalValue>>>,
+    running_sum_cache: HashMap<(ParentScopeKey, FieldId), RunningSumPrefix>,
     volatile_date: NaiveDate,
     volatile_time_secs: u32,
 }
@@ -109,7 +143,6 @@ impl Default for EvalCacheState {
             records_by_type: HashMap::new(),
             lookup_indexes: HashMap::new(),
             all_agg_cache: HashMap::new(),
-            sibling_positions: HashMap::new(),
             running_sum_cache: HashMap::new(),
             volatile_date: d,
             volatile_time_secs: s,
@@ -168,7 +201,6 @@ impl EvalCache {
         st.records_by_type.clear();
         st.lookup_indexes.clear();
         st.all_agg_cache.clear();
-        st.sibling_positions.clear();
         st.running_sum_cache.clear();
         st.schema_built = true;
     }
@@ -226,11 +258,14 @@ impl EvalCache {
                 .collect();
         }
 
+        let touched_parent_keys: HashSet<ParentScopeKey> = inv
+            .touched_collections
+            .iter()
+            .map(|&(pid_opt, cfid)| pid_opt.map(|p| (p, cfid)))
+            .collect();
         if !inv.touched_collections.is_empty() {
             st.records_by_type.clear();
             st.lookup_indexes.clear();
-            st.sibling_positions.clear();
-            st.running_sum_cache.clear();
             st.all_agg_cache.clear();
         } else {
             for &fid in &inv.touched_fields {
@@ -319,7 +354,7 @@ impl EvalCache {
             }
         }
 
-        // Invalida registros tocados + cadeia de ancestrais + colunas que dependem via `TUDO(...)`.
+        // Invalida registros tocados + cadeia de ancestrais + menor índice por bloco pai afetado.
         let mut touched_ancestors: HashSet<RecordId> = HashSet::new();
         for &rid in &inv.touched_records {
             let mut cur = Some(rid);
@@ -346,15 +381,48 @@ impl EvalCache {
             }
         }
 
+        let mut min_touched_idx_by_parent: HashMap<ParentScopeKey, usize> = HashMap::new();
+        for &rid in &touched_ancestors {
+            if let Some((parent_opt, idx)) = doc.record_position_in_parent(rid) {
+                min_touched_idx_by_parent
+                    .entry(parent_opt)
+                    .and_modify(|m| *m = (*m).min(idx))
+                    .or_insert(idx);
+            }
+        }
+        for &pkey in &touched_parent_keys {
+            min_touched_idx_by_parent.insert(pkey, 0);
+        }
+
+        let global_seeds: Vec<FieldId> = st
+            .dag
+            .meta
+            .iter()
+            .filter(|(_, m)| !m.all_blocks.is_empty())
+            .map(|(fid, _)| *fid)
+            .collect();
+        let mut global_fids: HashSet<FieldId> = global_seeds.iter().copied().collect();
+        for dep in st.dag.transitive_dependents(&global_seeds) {
+            global_fids.insert(dep);
+        }
+
+        let same_parent_seeds: Vec<FieldId> = st
+            .dag
+            .meta
+            .iter()
+            .filter(|(_, m)| !m.same_parent_blocks.is_empty())
+            .map(|(fid, _)| *fid)
+            .collect();
+        let mut same_parent_fids: HashSet<FieldId> = same_parent_seeds.iter().copied().collect();
+        for dep in st.dag.transitive_dependents(&same_parent_seeds) {
+            same_parent_fids.insert(dep);
+        }
+
         let sibling_pos_seeds: Vec<FieldId> = st
             .dag
             .meta
             .iter()
-            .filter(|(_, m)| {
-                m.uses_sibling_position
-                    || !m.all_blocks.is_empty()
-                    || !m.same_parent_blocks.is_empty()
-            })
+            .filter(|(_, m)| m.uses_sibling_position)
             .map(|(fid, _)| *fid)
             .collect();
         let mut sibling_pos_fids: HashSet<FieldId> = sibling_pos_seeds.iter().copied().collect();
@@ -362,57 +430,112 @@ impl EvalCache {
             sibling_pos_fids.insert(dep);
         }
 
-        // Se algum registro pai tocado possui descendentes usando ancestral[campo], invalidamos também descendentes afetados por tipo.
+        // Descendentes que dependem de campo alterado em ancestral via `ancestral[campo]`.
         let touched_types: HashSet<TypeId> = touched_ancestors
             .iter()
             .filter_map(|rid| doc.record(*rid).map(|r| r.type_id))
             .collect();
-        let has_descendant_dependent = affected_set.iter().any(|fid| {
-            st.column_exprs
-                .get(fid)
-                .is_some_and(|(tid, _, _)| !touched_types.contains(tid))
-        });
+        let descendant_dependent_fids: HashSet<FieldId> = affected_set
+            .iter()
+            .copied()
+            .filter(|fid| {
+                st.column_exprs
+                    .get(fid)
+                    .is_some_and(|(tid, _, _)| !touched_types.contains(tid))
+            })
+            .collect();
         let has_override_descendant = doc.schema.types.len() > 1
             && st
                 .override_addrs
                 .iter()
                 .any(|a| affected_set.contains(&a.field_id));
-        let any_global_or_sibling_affected = affected_set
-            .iter()
-            .any(|fid| sibling_pos_fids.contains(fid));
 
-        if inv.touched_collections.is_empty() && !affected_set.is_empty() {
-            if !any_global_or_sibling_affected && !has_descendant_dependent {
-                let touched_roots: HashSet<RecordId> = touched_ancestors
-                    .iter()
-                    .filter_map(|&rid| doc.root_ancestor(rid))
-                    .collect();
-                st.running_sum_cache.retain(|&(parent_opt, fid), _| {
-                    if !affected_set.contains(&fid) {
-                        return true;
+        if !overrides_touched && (!affected_set.is_empty() || !touched_parent_keys.is_empty()) {
+            st.running_sum_cache.retain(|&(parent_opt, fid), prefix| {
+                if touched_parent_keys.contains(&parent_opt) {
+                    return false;
+                }
+                if !affected_set.contains(&fid) {
+                    return true;
+                }
+                if global_fids.contains(&fid)
+                    || descendant_dependent_fids.contains(&fid)
+                    || same_parent_fids.contains(&fid)
+                {
+                    return false;
+                }
+                if let Some(&min_idx) = min_touched_idx_by_parent.get(&parent_opt) {
+                    if min_idx == 0 {
+                        return false;
                     }
-                    match parent_opt {
-                        Some((pid, _)) => doc
-                            .root_ancestor(pid)
-                            .is_some_and(|r| !touched_roots.contains(&r)),
-                        None => false,
-                    }
-                });
-            } else {
-                st.running_sum_cache
-                    .retain(|&(_, fid), _| !affected_set.contains(&fid));
-            }
+                    prefix.truncate_to(min_idx);
+                }
+                true
+            });
         }
 
-        if inv.touched_collections.is_empty()
-            && !any_global_or_sibling_affected
-            && !has_descendant_dependent
-            && !has_override_descendant
+        let affected_global_or_desc = has_override_descendant
+            || affected_set
+                .iter()
+                .any(|fid| global_fids.contains(fid) || descendant_dependent_fids.contains(fid));
+        let affected_sibling_fids: Vec<FieldId> = affected_set
+            .iter()
+            .copied()
+            .filter(|fid| sibling_pos_fids.contains(fid) || same_parent_fids.contains(fid))
+            .collect();
+
+        let small_direct_removal = if inv.touched_collections.is_empty()
+            && !affected_global_or_desc
             && touched_ancestors.len() <= 64
         {
+            if affected_sibling_fids.is_empty() {
+                Some(0usize)
+            } else {
+                let mut est = 0usize;
+                for (&parent_opt, &min_idx) in &min_touched_idx_by_parent {
+                    let sib_len = match parent_opt {
+                        Some((pid, cfid)) => {
+                            doc.record(pid).map(|p| p.children(cfid).len()).unwrap_or(0)
+                        }
+                        None => doc.root_records.len(),
+                    };
+                    let span = sib_len.saturating_sub(min_idx);
+                    let has_same_parent = affected_sibling_fids
+                        .iter()
+                        .any(|fid| same_parent_fids.contains(fid));
+                    let count_per_fid = if has_same_parent { sib_len } else { span };
+                    est = est.saturating_add(count_per_fid * affected_sibling_fids.len());
+                }
+                (est <= 256).then_some(est)
+            }
+        } else {
+            None
+        };
+
+        if small_direct_removal.is_some() {
             for &rid in &touched_ancestors {
                 for &fid in &affected_set {
                     st.values.remove(&CellAddress::new(rid, fid));
+                }
+            }
+            if !affected_sibling_fids.is_empty() {
+                for (&parent_opt, &min_idx) in &min_touched_idx_by_parent {
+                    let sibs: &[RecordId] = match parent_opt {
+                        Some((pid, cfid)) => {
+                            doc.record(pid).map(|p| p.children(cfid)).unwrap_or(&[])
+                        }
+                        None => &doc.root_records,
+                    };
+                    for &fid in &affected_sibling_fids {
+                        let start = if same_parent_fids.contains(&fid) {
+                            0
+                        } else {
+                            min_idx
+                        };
+                        for &sid in sibs.get(start..).unwrap_or(&[]) {
+                            st.values.remove(&CellAddress::new(sid, fid));
+                        }
+                    }
                 }
             }
         } else {
@@ -420,8 +543,29 @@ impl EvalCache {
                 if !affected_set.contains(&addr.field_id) {
                     return true;
                 }
-                if sibling_pos_fids.contains(&addr.field_id) || has_descendant_dependent {
+                if has_override_descendant
+                    || global_fids.contains(&addr.field_id)
+                    || descendant_dependent_fids.contains(&addr.field_id)
+                {
                     return false;
+                }
+                if same_parent_fids.contains(&addr.field_id)
+                    || sibling_pos_fids.contains(&addr.field_id)
+                {
+                    let Some(rec) = doc.record(addr.record_id) else {
+                        return false;
+                    };
+                    let Some(&min_idx) = min_touched_idx_by_parent.get(&rec.parent) else {
+                        return !touched_ancestors.contains(&addr.record_id);
+                    };
+                    if same_parent_fids.contains(&addr.field_id)
+                        || touched_parent_keys.contains(&rec.parent)
+                    {
+                        return false;
+                    }
+                    return doc
+                        .record_position_in_parent(addr.record_id)
+                        .is_some_and(|(_, pos)| pos < min_idx);
                 }
                 !touched_ancestors.contains(&addr.record_id)
             });
@@ -470,6 +614,22 @@ impl EvalCache {
             .unwrap_or_else(|e| e.into_inner())
             .running_sum_cache
             .is_empty()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn running_sum_prefix_len(
+        &self,
+        parent: Option<(RecordId, FieldId)>,
+        fid: FieldId,
+    ) -> usize {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .running_sum_cache
+            .get(&(parent, fid))
+            .map(|p| p.values.len())
+            .unwrap_or(0)
     }
 
     #[cfg(test)]
@@ -2449,27 +2609,6 @@ fn eval_stats_fn(
     }
 }
 
-fn ensure_sibling_positions(
-    st: &mut EvalCacheState,
-    doc: &Document,
-    parent_opt: ParentScopeKey,
-) -> Arc<SiblingPosMap> {
-    if let Some(cached) = st.sibling_positions.get(&parent_opt) {
-        return Arc::clone(cached);
-    }
-    let siblings: &[RecordId] = match parent_opt {
-        Some((pid, fid)) => doc.record(pid).map(|p| p.children(fid)).unwrap_or(&[]),
-        None => &doc.root_records,
-    };
-    let mut map = HashMap::with_capacity(siblings.len());
-    for (i, &rid) in siblings.iter().enumerate() {
-        map.insert(rid, i);
-    }
-    let arc = Arc::new(map);
-    st.sibling_positions.insert(parent_opt, Arc::clone(&arc));
-    arc
-}
-
 fn eval_positional_fn(
     st: &mut EvalCacheState,
     doc: &Document,
@@ -2480,45 +2619,61 @@ fn eval_positional_fn(
     is_en: bool,
     stack: &mut Vec<CellAddress>,
 ) -> EvalValue {
-    let Some(rec) = doc.record(record_id) else {
-        return EvalValue::Error(FormulaError::Ref);
-    };
-    let parent_opt = rec.parent;
-    let pos_map = ensure_sibling_positions(st, doc, parent_opt);
-    let Some(&idx) = pos_map.get(&record_id) else {
-        return EvalValue::Error(FormulaError::Ref);
-    };
     match func {
-        FuncId::RowNum => EvalValue::Number(Decimal::from_i64((idx + 1) as i64)),
-        FuncId::Siblings => EvalValue::Number(Decimal::from_i64(pos_map.len() as i64)),
+        FuncId::RowNum => match doc.record_position_in_parent(record_id) {
+            Some((_, idx)) => EvalValue::Number(Decimal::from_i64((idx + 1) as i64)),
+            None => EvalValue::Error(FormulaError::Ref),
+        },
+        FuncId::Siblings => match doc.sibling_count(record_id) {
+            Some(cnt) => EvalValue::Number(Decimal::from_i64(cnt as i64)),
+            None => EvalValue::Error(FormulaError::Ref),
+        },
         FuncId::RunningSum => {
             let Some(CompiledExpr::Ref(FieldRef::SameRow(fid))) = args.first() else {
                 return EvalValue::Error(FormulaError::Value);
             };
             let target_fid = *fid;
-            if let Some(prefix) = st.running_sum_cache.get(&(parent_opt, target_fid)) {
-                return prefix
-                    .get(idx)
-                    .cloned()
-                    .unwrap_or(EvalValue::Error(FormulaError::Ref));
-            }
-            let siblings: Vec<RecordId> = match parent_opt {
-                Some((pid, cfid)) => doc
-                    .record(pid)
-                    .map(|p| p.children(cfid))
-                    .unwrap_or(&[])
-                    .to_vec(),
-                None => doc.root_records.clone(),
+            let Some((parent_opt, idx)) = doc.record_position_in_parent(record_id) else {
+                return EvalValue::Error(FormulaError::Ref);
             };
-            let mut prefix = Vec::with_capacity(siblings.len());
-            let mut sum = Decimal::ZERO;
-            let mut sticky_err: Option<EvalValue> = None;
+            if let Some(prefix) = st.running_sum_cache.get(&(parent_opt, target_fid)) {
+                if let Some(cached) = prefix.values.get(idx) {
+                    return cached.clone();
+                }
+            }
+            let siblings_len = match parent_opt {
+                Some((pid, cfid)) => doc.record(pid).map(|p| p.children(cfid).len()).unwrap_or(0),
+                None => doc.root_records.len(),
+            };
+            if idx >= siblings_len {
+                return EvalValue::Error(FormulaError::Ref);
+            }
+
+            let mut prefix = st
+                .running_sum_cache
+                .remove(&(parent_opt, target_fid))
+                .unwrap_or_default();
+            let start = prefix.values.len();
+            prefix.values.reserve((idx + 1).saturating_sub(start));
             let mut had_circular = false;
-            for sid in siblings {
-                if let Some(err) = &sticky_err {
-                    prefix.push(err.clone());
+
+            for pos in start..=idx {
+                if let Some(err) = &prefix.sticky_err {
+                    prefix.values.push(err.clone());
                     continue;
                 }
+                let Some(sid) = (match parent_opt {
+                    Some((pid, cfid)) => doc
+                        .record(pid)
+                        .and_then(|p| p.children(cfid).get(pos).copied()),
+                    None => doc.root_records.get(pos).copied(),
+                }) else {
+                    let err = EvalValue::Error(FormulaError::Ref);
+                    prefix.sticky_err = Some(err.clone());
+                    prefix.values.push(err);
+                    continue;
+                };
+
                 let v = eval_cell_inner(
                     st,
                     doc,
@@ -2533,35 +2688,41 @@ fn eval_positional_fn(
                             had_circular = true;
                         }
                         let err = EvalValue::Error(e);
-                        sticky_err = Some(err.clone());
-                        prefix.push(err);
+                        prefix.sticky_err = Some(err.clone());
+                        prefix.values.push(err);
                     }
-                    EvalValue::Null => prefix.push(EvalValue::Number(sum)),
-                    EvalValue::Number(d) => match sum.checked_add(d) {
+                    EvalValue::Null => prefix.values.push(EvalValue::Number(prefix.running_sum)),
+                    EvalValue::Number(d) => match prefix.running_sum.checked_add(d) {
                         Ok(next) => {
-                            sum = next;
-                            prefix.push(EvalValue::Number(sum));
+                            prefix.running_sum = next;
+                            prefix.values.push(EvalValue::Number(prefix.running_sum));
                         }
                         Err(_) => {
                             let err = EvalValue::Error(FormulaError::Num);
-                            sticky_err = Some(err.clone());
-                            prefix.push(err);
+                            prefix.sticky_err = Some(err.clone());
+                            prefix.values.push(err);
                         }
                     },
                     _ => {
                         let err = EvalValue::Error(FormulaError::Type);
-                        sticky_err = Some(err.clone());
-                        prefix.push(err);
+                        prefix.sticky_err = Some(err.clone());
+                        prefix.values.push(err);
                     }
                 }
             }
+
             let out = prefix
+                .values
                 .get(idx)
                 .cloned()
                 .unwrap_or(EvalValue::Error(FormulaError::Ref));
             if !had_circular {
                 st.running_sum_cache
-                    .insert((parent_opt, target_fid), Arc::new(prefix));
+                    .insert((parent_opt, target_fid), prefix);
+            } else if start > 0 {
+                prefix.truncate_to(start);
+                st.running_sum_cache
+                    .insert((parent_opt, target_fid), prefix);
             }
             out
         }

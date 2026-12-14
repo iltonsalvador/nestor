@@ -753,6 +753,7 @@ fn apply_data_forward(
                     let list = rec.child_lists.entry(*fid).or_default();
                     *list = new_order.clone();
                 }
+                doc.reindex_sibling_slice(*parent, 0);
                 old
             } else {
                 if !is_exact_permutation(&doc.root_records, new_order) {
@@ -762,6 +763,7 @@ fn apply_data_forward(
                 }
                 let old = doc.root_records.clone();
                 doc.root_records = new_order.clone();
+                doc.reindex_sibling_slice(None, 0);
                 old
             };
             Ok((
@@ -1724,6 +1726,7 @@ fn apply_inverse(
             } else {
                 doc.root_records = old_order.clone();
             }
+            doc.reindex_sibling_slice(*parent, 0);
             Ok(ChangeInvalidation {
                 full_rebuild: true,
                 ..Default::default()
@@ -2066,6 +2069,7 @@ fn detach_record(
                 v.retain(|id| *id != record_id);
             }
         }
+        doc.reindex_sibling_slice(old_parent, idx);
         idx
     } else {
         let idx = doc
@@ -2074,6 +2078,7 @@ fn detach_record(
             .position(|id| *id == record_id)
             .unwrap_or(0);
         doc.root_records.retain(|id| *id != record_id);
+        doc.reindex_sibling_slice(None, idx);
         idx
     }
 }
@@ -2088,14 +2093,19 @@ fn attach_record(
         rec.parent = new_parent;
     }
     if let Some((pid, fid)) = new_parent {
-        if let Some(p) = doc.record_mut(pid) {
+        let pos = if let Some(p) = doc.record_mut(pid) {
             let list = p.child_lists.entry(fid).or_default();
             let pos = new_index.min(list.len());
             list.insert(pos, record_id);
-        }
+            pos
+        } else {
+            return;
+        };
+        doc.reindex_sibling_slice(new_parent, pos);
     } else {
         let pos = new_index.min(doc.root_records.len());
         doc.root_records.insert(pos, record_id);
+        doc.reindex_sibling_slice(None, pos);
     }
 }
 

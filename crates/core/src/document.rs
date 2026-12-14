@@ -220,37 +220,103 @@ impl Document {
         subtree: RecordSubtree,
     ) {
         let root_id = subtree.id;
-        self.insert_subtree_nodes(parent, subtree);
-        if let Some((pid, fid)) = parent {
+        let pos = if let Some((pid, fid)) = parent {
+            let len_before = self.record(pid).map(|r| r.children(fid).len()).unwrap_or(0);
+            let pos = index.min(len_before);
+            self.insert_subtree_nodes(parent, pos, subtree);
             if let Some(parent_rec) = self.record_mut(pid) {
                 let list = parent_rec.child_lists.entry(fid).or_default();
-                let pos = index.min(list.len());
                 list.insert(pos, root_id);
             }
+            if pos < len_before {
+                self.reindex_sibling_slice(parent, pos + 1);
+            }
+            pos
         } else {
-            let pos = index.min(self.root_records.len());
+            let len_before = self.root_records.len();
+            let pos = index.min(len_before);
+            self.insert_subtree_nodes(None, pos, subtree);
             self.root_records.insert(pos, root_id);
-        }
+            if pos < len_before {
+                self.reindex_sibling_slice(None, pos + 1);
+            }
+            pos
+        };
+        let _ = pos;
     }
 
     fn insert_subtree_nodes(
         &mut self,
         parent: Option<(RecordId, FieldId)>,
+        sibling_index: usize,
         subtree: RecordSubtree,
     ) {
         let rec_id = subtree.id;
         let mut rec = Record::new(rec_id, subtree.type_id, parent);
+        rec.sibling_index = sibling_index;
         rec.scalar_values = subtree.scalar_values;
         for (fid, child_subs) in subtree.children {
             let mut ids = Vec::with_capacity(child_subs.len());
-            for child_sub in child_subs {
+            for (c_idx, child_sub) in child_subs.into_iter().enumerate() {
                 let cid = child_sub.id;
                 ids.push(cid);
-                self.insert_subtree_nodes(Some((rec_id, fid)), child_sub);
+                self.insert_subtree_nodes(Some((rec_id, fid)), c_idx, child_sub);
             }
             rec.child_lists.insert(fid, ids);
         }
         self.insert_raw_record(rec);
+    }
+
+    /// Atualiza `sibling_index` dos registros a partir de `start_idx` na coleção `parent`.
+    pub fn reindex_sibling_slice(&mut self, parent: Option<(RecordId, FieldId)>, start_idx: usize) {
+        match parent {
+            None => {
+                if start_idx >= self.root_records.len() {
+                    return;
+                }
+                for (offset, &rid) in self.root_records[start_idx..].iter().enumerate() {
+                    if let Some(&key) = self.id_index.get(&rid) {
+                        if let Some(rec) = self.records.get_mut(key) {
+                            rec.sibling_index = start_idx + offset;
+                        }
+                    }
+                }
+            }
+            Some((pid, fid)) => {
+                let Some(slice) = self
+                    .record(pid)
+                    .and_then(|p| p.child_lists.get(&fid))
+                    .filter(|v| start_idx < v.len())
+                    .map(|v| v[start_idx..].to_vec())
+                else {
+                    return;
+                };
+                for (offset, rid) in slice.into_iter().enumerate() {
+                    if let Some(rec) = self.record_mut(rid) {
+                        rec.sibling_index = start_idx + offset;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Recalcula `sibling_index` de todo o documento (ex.: após carregar `.eda`).
+    pub fn refresh_sibling_indices(&mut self) {
+        self.reindex_sibling_slice(None, 0);
+        let child_updates: Vec<(RecordId, usize)> = self
+            .records
+            .values()
+            .flat_map(|r| {
+                r.child_lists
+                    .values()
+                    .flat_map(|list| list.iter().enumerate().map(|(i, &cid)| (cid, i)))
+            })
+            .collect();
+        for (cid, idx) in child_updates {
+            if let Some(rec) = self.record_mut(cid) {
+                rec.sibling_index = idx;
+            }
+        }
     }
 
     /// Remove um registro e todos os seus descendentes (e exceções de formato dessas células).
@@ -293,6 +359,7 @@ impl Document {
         for rid in removed_ids {
             self.remove_raw_record(rid);
         }
+        self.reindex_sibling_slice(parent, index);
         Some((parent, index, snap))
     }
 
@@ -457,27 +524,33 @@ impl Document {
         count
     }
 
-    /// Retorna `(parent, index)` físico de `record_id` em `root_records` ou na lista filha do pai.
+    /// Retorna `(parent, index)` físico de `record_id` em `root_records` ou na lista filha do pai em O(1).
     #[must_use]
     pub fn record_position_in_parent(
         &self,
         record_id: RecordId,
     ) -> Option<(Option<(RecordId, FieldId)>, usize)> {
         let rec = self.record(record_id)?;
-        match rec.parent {
-            Some((pid, fid)) => {
-                let idx = self
-                    .record(pid)?
-                    .children(fid)
-                    .iter()
-                    .position(|id| *id == record_id)?;
-                Some((Some((pid, fid)), idx))
-            }
-            None => {
-                let idx = self.root_records.iter().position(|id| *id == record_id)?;
-                Some((None, idx))
-            }
+        let siblings: &[RecordId] = match rec.parent {
+            Some((pid, fid)) => self.record(pid)?.children(fid),
+            None => &self.root_records,
+        };
+        if siblings.get(rec.sibling_index) == Some(&record_id) {
+            return Some((rec.parent, rec.sibling_index));
         }
+        let idx = siblings.iter().position(|id| *id == record_id)?;
+        Some((rec.parent, idx))
+    }
+
+    /// Retorna o total de irmãos (incluindo o próprio `record_id`) no bloco pai em O(1).
+    #[must_use]
+    pub fn sibling_count(&self, record_id: RecordId) -> Option<usize> {
+        let rec = self.record(record_id)?;
+        let siblings: &[RecordId] = match rec.parent {
+            Some((pid, fid)) => self.record(pid)?.children(fid),
+            None => &self.root_records,
+        };
+        Some(siblings.len())
     }
 
     /// Verifica se existem registros em `type_id` e retorna quantos valores não nulos existem em `field_id`.

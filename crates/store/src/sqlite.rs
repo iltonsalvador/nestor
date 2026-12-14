@@ -820,6 +820,7 @@ impl SqliteStore {
             }
         }
 
+        doc.refresh_sibling_indices();
         Ok((doc, view))
     }
 }

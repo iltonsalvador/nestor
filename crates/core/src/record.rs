@@ -27,14 +27,29 @@ use std::collections::HashMap;
 
 static NULL_VALUE: Value = Value::Null;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Record {
     pub id: RecordId,
     pub type_id: TypeId,
     pub parent: Option<(RecordId, FieldId)>,
     pub scalar_values: HashMap<FieldId, Value>,
     pub child_lists: HashMap<FieldId, Vec<RecordId>>,
+    /// Índice físico em `parent` (ou `root_records`), mantido em memória para consulta O(1) (`[B01]`).
+    #[serde(skip, default)]
+    pub(crate) sibling_index: usize,
 }
+
+impl PartialEq for Record {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.type_id == other.type_id
+            && self.parent == other.parent
+            && self.scalar_values == other.scalar_values
+            && self.child_lists == other.child_lists
+    }
+}
+
+impl Eq for Record {}
 
 impl Record {
     #[must_use]
@@ -45,6 +60,7 @@ impl Record {
             parent,
             scalar_values: HashMap::new(),
             child_lists: HashMap::new(),
+            sibling_index: 0,
         }
     }
 

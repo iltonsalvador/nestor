@@ -1352,4 +1352,435 @@ mod tests {
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].field_id, Some(area_fid));
     }
+
+    #[test]
+    fn positional_formulas_match_naive_oracle_on_1000_siblings_and_mutations_b01() {
+        use nestor_core::{
+            DataOp, FieldDef, Operation, RecordId, RecordSubtree, ScalarKind, Schema, TypeDef,
+            UndoHistory,
+        };
+        use std::collections::HashMap;
+
+        let mut schema = Schema::new_empty_with_root_name("Pedido");
+        let root_tid = schema.root_type;
+
+        let item_val_f = FieldDef::scalar("Valor", ScalarKind::Number);
+        let item_val_fid = item_val_f.id;
+        let item_rn_f = FieldDef::scalar("NumReg", ScalarKind::Number);
+        let item_rn_fid = item_rn_f.id;
+        let item_sib_f = FieldDef::scalar("Irmaos", ScalarKind::Number);
+        let item_sib_fid = item_sib_f.id;
+        let item_acum_f = FieldDef::scalar("Acum", ScalarKind::Number);
+        let item_acum_fid = item_acum_f.id;
+        let item_td = TypeDef::new(
+            "Itens",
+            vec![item_val_f, item_rn_f, item_sib_f, item_acum_f],
+        );
+        let item_tid = item_td.id;
+        schema.types.insert(item_tid, item_td);
+
+        let root_val_f = FieldDef::scalar("Valor", ScalarKind::Number);
+        let root_val_fid = root_val_f.id;
+        let root_rn_f = FieldDef::scalar("NumReg", ScalarKind::Number);
+        let root_rn_fid = root_rn_f.id;
+        let root_sib_f = FieldDef::scalar("Irmaos", ScalarKind::Number);
+        let root_sib_fid = root_sib_f.id;
+        let root_acum_f = FieldDef::scalar("Acum", ScalarKind::Number);
+        let root_acum_fid = root_acum_f.id;
+        let root_itens_f = FieldDef::list("Itens", item_tid);
+        let root_itens_fid = root_itens_f.id;
+        let root_td = schema.type_def_mut(root_tid).unwrap();
+        root_td
+            .fields
+            .extend([root_val_f, root_rn_f, root_sib_f, root_acum_f, root_itens_f]);
+
+        let dag0 = DependencyGraph::from_schema(&schema);
+        for (tid, fid, src) in [
+            (root_tid, root_rn_fid, "=NUM.REG()"),
+            (root_tid, root_sib_fid, "=QTD.IRMÃOS()"),
+            (root_tid, root_acum_fid, "=ACUMULADO([Valor])"),
+            (item_tid, item_rn_fid, "=NUM.REG()"),
+            (item_tid, item_sib_fid, "=QTD.IRMÃOS()"),
+            (item_tid, item_acum_fid, "=ACUMULADO([Valor])"),
+        ] {
+            let comp =
+                compile_user_formula(src, tid, Some(fid), &schema, &dag0, FormulaLocale::PtBr)
+                    .unwrap();
+            schema
+                .type_def_mut(tid)
+                .unwrap()
+                .field_mut(fid)
+                .unwrap()
+                .formula = Some(comp.canonical);
+        }
+
+        let mut doc = Document::from_parts("oracle-b01", schema);
+        for i in 0..1_000usize {
+            let mut rsub =
+                RecordSubtree::new_empty(RecordId::from_u128(100_000 + i as u128), root_tid);
+            rsub.scalar_values.insert(
+                root_val_fid,
+                Value::Number(Decimal::from_i64(((i % 13) + 1) as i64)),
+            );
+            if i < 2 {
+                let mut children = Vec::with_capacity(12);
+                for j in 0..12usize {
+                    let mut csub = RecordSubtree::new_empty(
+                        RecordId::from_u128(200_000 + (i * 100 + j) as u128),
+                        item_tid,
+                    );
+                    csub.scalar_values.insert(
+                        item_val_fid,
+                        Value::Number(Decimal::from_i64(((j % 5) + 1) as i64)),
+                    );
+                    children.push(csub);
+                }
+                rsub.children.insert(root_itens_fid, children);
+            }
+            doc.insert_subtree_at(None, i, rsub);
+        }
+
+        struct FilteredReversedScope {
+            roots: Vec<RecordId>,
+            children: HashMap<(RecordId, FieldId), Vec<RecordId>>,
+        }
+        impl VisibilityScope for FilteredReversedScope {
+            fn visible_roots<'a>(&'a self, _doc: &'a Document) -> &'a [RecordId] {
+                &self.roots
+            }
+            fn visible_children<'a>(
+                &'a self,
+                doc: &'a Document,
+                parent_id: RecordId,
+                collection_field: FieldId,
+            ) -> &'a [RecordId] {
+                self.children
+                    .get(&(parent_id, collection_field))
+                    .map(Vec::as_slice)
+                    .unwrap_or_else(|| {
+                        doc.record(parent_id)
+                            .map(|r| r.children(collection_field))
+                            .unwrap_or(&[])
+                    })
+            }
+        }
+
+        let assert_matches_oracle =
+            |doc: &Document, cache: &EvalCache, scope: &dyn VisibilityScope| {
+                let n = doc.root_records.len();
+                for idx in 0..n {
+                    let rid = doc.root_records[idx];
+                    // Oráculo ingênuo O(N²)
+                    let expected_sum: i64 = (0..=idx)
+                        .map(|k| {
+                            match doc
+                                .record(doc.root_records[k])
+                                .unwrap()
+                                .get_scalar(root_val_fid)
+                            {
+                                Value::Number(d) => {
+                                    d.mantissa() as i64 / 10i64.pow(d.scale() as u32)
+                                }
+                                _ => 0,
+                            }
+                        })
+                        .sum();
+                    assert_eq!(
+                        cache.eval_cell(doc, scope, CellAddress::new(rid, root_rn_fid), false),
+                        EvalValue::Number(Decimal::from_i64((idx + 1) as i64))
+                    );
+                    assert_eq!(
+                        cache.eval_cell(doc, scope, CellAddress::new(rid, root_sib_fid), false),
+                        EvalValue::Number(Decimal::from_i64(n as i64))
+                    );
+                    assert_eq!(
+                        cache.eval_cell(doc, scope, CellAddress::new(rid, root_acum_fid), false),
+                        EvalValue::Number(Decimal::from_i64(expected_sum))
+                    );
+                }
+                for &pid in doc.root_records.iter().take(2) {
+                    let kids = doc.record(pid).unwrap().children(root_itens_fid);
+                    for kidx in 0..kids.len() {
+                        let kid = kids[kidx];
+                        let expected_sum: i64 = (0..=kidx)
+                            .map(
+                                |k| match doc.record(kids[k]).unwrap().get_scalar(item_val_fid) {
+                                    Value::Number(d) => {
+                                        d.mantissa() as i64 / 10i64.pow(d.scale() as u32)
+                                    }
+                                    _ => 0,
+                                },
+                            )
+                            .sum();
+                        assert_eq!(
+                            cache.eval_cell(doc, scope, CellAddress::new(kid, item_rn_fid), false),
+                            EvalValue::Number(Decimal::from_i64((kidx + 1) as i64))
+                        );
+                        assert_eq!(
+                            cache.eval_cell(doc, scope, CellAddress::new(kid, item_sib_fid), false),
+                            EvalValue::Number(Decimal::from_i64(kids.len() as i64))
+                        );
+                        assert_eq!(
+                            cache.eval_cell(
+                                doc,
+                                scope,
+                                CellAddress::new(kid, item_acum_fid),
+                                false
+                            ),
+                            EvalValue::Number(Decimal::from_i64(expected_sum))
+                        );
+                    }
+                }
+            };
+
+        let mut hist = UndoHistory::new();
+        let cache = EvalCache::new(&doc);
+        let all_scope = AllRecordsScope;
+        assert_matches_oracle(&doc, &cache, &all_scope);
+
+        // Com filtro e ordenação simulados no VisibilityScope, fórmulas posicionais ainda seguem ordem física
+        let rev_roots: Vec<RecordId> = doc.root_records.iter().copied().step_by(2).rev().collect();
+        let mut rev_children = HashMap::new();
+        let p0 = doc.root_records[0];
+        rev_children.insert(
+            (p0, root_itens_fid),
+            doc.record(p0)
+                .unwrap()
+                .children(root_itens_fid)
+                .iter()
+                .copied()
+                .rev()
+                .collect(),
+        );
+        let vis_scope = FilteredReversedScope {
+            roots: rev_roots,
+            children: rev_children,
+        };
+        assert_matches_oracle(&doc, &cache, &vis_scope);
+
+        // Mutações: editar, inserir, mover e excluir (raízes e filhos)
+        let r_edit = doc.root_records[500];
+        let inv1 = hist
+            .apply(
+                &mut doc,
+                Operation::Data(DataOp::SetCellValue {
+                    address: CellAddress::new(r_edit, root_val_fid),
+                    value: Value::Number(Decimal::from_i64(77)),
+                }),
+                "edit root",
+            )
+            .unwrap();
+        cache.invalidate_on_change(&doc, &inv1);
+        assert_matches_oracle(&doc, &cache, &all_scope);
+
+        let mut ins_sub = RecordSubtree::new_empty(RecordId::from_u128(999_001), root_tid);
+        ins_sub
+            .scalar_values
+            .insert(root_val_fid, Value::Number(Decimal::from_i64(50)));
+        let inv2 = hist
+            .apply(
+                &mut doc,
+                Operation::Data(DataOp::InsertRecord {
+                    record: ins_sub,
+                    index: 250,
+                }),
+                "insert root",
+            )
+            .unwrap();
+        cache.invalidate_on_change(&doc, &inv2);
+        assert_matches_oracle(&doc, &cache, &all_scope);
+
+        let r_move = doc.root_records[800];
+        let inv3 = hist
+            .apply(
+                &mut doc,
+                Operation::Data(DataOp::MoveRecord {
+                    record_id: r_move,
+                    new_parent: None,
+                    new_index: 100,
+                }),
+                "move root",
+            )
+            .unwrap();
+        cache.invalidate_on_change(&doc, &inv3);
+        assert_matches_oracle(&doc, &cache, &all_scope);
+
+        let r_del = doc.root_records[400];
+        let inv4 = hist
+            .apply(
+                &mut doc,
+                Operation::Data(DataOp::DeleteRecord { record_id: r_del }),
+                "delete root",
+            )
+            .unwrap();
+        cache.invalidate_on_change(&doc, &inv4);
+        assert_matches_oracle(&doc, &cache, &all_scope);
+
+        // Mutações em filho
+        let kid_del = doc.record(p0).unwrap().children(root_itens_fid)[3];
+        let inv5 = hist
+            .apply(
+                &mut doc,
+                Operation::Data(DataOp::DeleteChildRecord {
+                    parent_id: p0,
+                    collection_field: root_itens_fid,
+                    record_id: kid_del,
+                }),
+                "delete child",
+            )
+            .unwrap();
+        cache.invalidate_on_change(&doc, &inv5);
+        assert_matches_oracle(&doc, &cache, &all_scope);
+    }
+
+    #[test]
+    fn running_sum_and_rownum_are_lazy_and_scoped_per_parent_block_b01() {
+        use nestor_core::{
+            DataOp, FieldDef, Operation, RecordId, RecordSubtree, ScalarKind, Schema, TypeDef,
+            UndoHistory,
+        };
+
+        let mut schema = Schema::new_empty_with_root_name("Pedido");
+        let root_tid = schema.root_type;
+
+        let item_val_f = FieldDef::scalar("Valor", ScalarKind::Number);
+        let item_val_fid = item_val_f.id;
+        let item_acum_f = FieldDef::scalar("AcumItem", ScalarKind::Number);
+        let item_acum_fid = item_acum_f.id;
+        let item_td = TypeDef::new("Itens", vec![item_val_f, item_acum_f]);
+        let item_tid = item_td.id;
+        schema.types.insert(item_tid, item_td);
+
+        let root_val_f = FieldDef::scalar("Valor", ScalarKind::Number);
+        let root_val_fid = root_val_f.id;
+        let root_acum_f = FieldDef::scalar("AcumRaiz", ScalarKind::Number);
+        let root_acum_fid = root_acum_f.id;
+        let root_itens_f = FieldDef::list("Itens", item_tid);
+        let root_itens_fid = root_itens_f.id;
+        schema.type_def_mut(root_tid).unwrap().fields.extend([
+            root_val_f,
+            root_acum_f,
+            root_itens_f,
+        ]);
+
+        let dag0 = DependencyGraph::from_schema(&schema);
+        for (tid, fid, src) in [
+            (root_tid, root_acum_fid, "=ACUMULADO([Valor])"),
+            (item_tid, item_acum_fid, "=ACUMULADO([Valor])"),
+        ] {
+            let comp =
+                compile_user_formula(src, tid, Some(fid), &schema, &dag0, FormulaLocale::PtBr)
+                    .unwrap();
+            schema
+                .type_def_mut(tid)
+                .unwrap()
+                .field_mut(fid)
+                .unwrap()
+                .formula = Some(comp.canonical);
+        }
+
+        let mut doc = Document::from_parts("lazy-b01", schema);
+        for i in 0..500usize {
+            let mut rsub =
+                RecordSubtree::new_empty(RecordId::from_u128(10_000 + i as u128), root_tid);
+            rsub.scalar_values
+                .insert(root_val_fid, Value::Number(Decimal::from_i64(1)));
+            if i < 2 {
+                let mut kids = Vec::with_capacity(500);
+                for j in 0..500usize {
+                    let mut csub = RecordSubtree::new_empty(
+                        RecordId::from_u128(50_000 + (i * 1_000 + j) as u128),
+                        item_tid,
+                    );
+                    csub.scalar_values
+                        .insert(item_val_fid, Value::Number(Decimal::from_i64(2)));
+                    kids.push(csub);
+                }
+                rsub.children.insert(root_itens_fid, kids);
+            }
+            doc.insert_subtree_at(None, i, rsub);
+        }
+
+        let cache = EvalCache::new(&doc);
+        let scope = AllRecordsScope;
+        let r0 = doc.root_records[0];
+        let r1 = doc.root_records[1];
+
+        // 1. Avaliar índice 0 da raiz NÃO pode materializar prefixo até o índice 499
+        assert_eq!(
+            cache.eval_cell(&doc, &scope, CellAddress::new(r0, root_acum_fid), false),
+            EvalValue::Number(Decimal::from_i64(1))
+        );
+        assert_eq!(cache.running_sum_prefix_len(None, root_val_fid), 1);
+
+        // 2. Avaliar filhos de p1 e p2 e editar apenas p1 não pode invalidar p2
+        let p1_last = doc.record(r0).unwrap().children(root_itens_fid)[499];
+        let p2_last = doc.record(r1).unwrap().children(root_itens_fid)[499];
+        assert_eq!(
+            cache.eval_cell(
+                &doc,
+                &scope,
+                CellAddress::new(p1_last, item_acum_fid),
+                false
+            ),
+            EvalValue::Number(Decimal::from_i64(1000))
+        );
+        assert_eq!(
+            cache.eval_cell(
+                &doc,
+                &scope,
+                CellAddress::new(p2_last, item_acum_fid),
+                false
+            ),
+            EvalValue::Number(Decimal::from_i64(1000))
+        );
+        let p1_first = doc.record(r0).unwrap().children(root_itens_fid)[0];
+        let mut hist = UndoHistory::new();
+        let inv_p1 = hist
+            .apply(
+                &mut doc,
+                Operation::Data(DataOp::SetCellValue {
+                    address: CellAddress::new(p1_first, item_val_fid),
+                    value: Value::Number(Decimal::from_i64(10)),
+                }),
+                "edit p1",
+            )
+            .unwrap();
+        cache.invalidate_on_change(&doc, &inv_p1);
+        assert_eq!(
+            cache.running_sum_prefix_len(Some((r1, root_itens_fid)), item_val_fid),
+            500,
+            "prefixo de bloco irmão p2 não deve ser reconstruído nem invalidado"
+        );
+        assert!(
+            cache.has_cached_value(&CellAddress::new(p2_last, item_acum_fid)),
+            "valores cacheados do bloco p2 não devem ser invalidados"
+        );
+
+        // 3. Avaliar todas as 500 raízes e editar raiz 250 preserva prefixo 0..250
+        let r_last = doc.root_records[499];
+        assert_eq!(
+            cache.eval_cell(&doc, &scope, CellAddress::new(r_last, root_acum_fid), false),
+            EvalValue::Number(Decimal::from_i64(500))
+        );
+        assert_eq!(cache.running_sum_prefix_len(None, root_val_fid), 500);
+
+        let r250 = doc.root_records[250];
+        let inv_r250 = hist
+            .apply(
+                &mut doc,
+                Operation::Data(DataOp::SetCellValue {
+                    address: CellAddress::new(r250, root_val_fid),
+                    value: Value::Number(Decimal::from_i64(5)),
+                }),
+                "edit r250",
+            )
+            .unwrap();
+        cache.invalidate_on_change(&doc, &inv_r250);
+        assert_eq!(
+            cache.running_sum_prefix_len(None, root_val_fid),
+            250,
+            "editar índice 250 deve truncar o prefixo apenas em 250, mantendo 0..250"
+        );
+    }
 }
