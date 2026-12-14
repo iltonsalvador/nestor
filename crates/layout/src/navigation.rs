@@ -22,7 +22,7 @@
 //! preserva a linha/coluna âncora ao atravessar blocos (`docs/02-interface-e-interacao.md`).
 
 use crate::columns::{ColumnLayout, LeafKind};
-use crate::metrics::{LayoutMetrics, ROW_HEIGHT};
+use crate::metrics::LayoutMetrics;
 use crate::viewport::{
     compute_cell_bounds, compute_viewport, record_y_bounds, ViewportPlan, VisibleRecordBar,
 };
@@ -207,7 +207,7 @@ pub fn move_visual(
                 .iter()
                 .max_by(|a, b| a.y_top.cmp(&b.y_top).then(a.x.total_cmp(&b.x)))
             {
-                anchor.anchor_y = Some(last.y_top + ROW_HEIGHT / 2);
+                anchor.anchor_y = Some(last.y_top + metrics.default_row_height / 2);
                 anchor.anchor_x = Some(last.x + last.width * 0.5);
                 return Some((last.target.clone(), last.y_top, last.x));
             }
@@ -260,7 +260,9 @@ pub fn move_visual(
         .cloned()
         .unwrap_or_else(|| items[0].clone());
 
-    let cur_anchor_y = anchor.anchor_y.unwrap_or(cur_item.y_top + ROW_HEIGHT / 2);
+    let cur_anchor_y = anchor
+        .anchor_y
+        .unwrap_or(cur_item.y_top + metrics.default_row_height / 2);
     let cur_anchor_x = anchor.anchor_x.unwrap_or(cur_item.x + cur_item.width * 0.5);
 
     let chosen = match dir {
@@ -339,12 +341,13 @@ pub fn move_visual(
                     })
             });
             candidates.into_iter().next().cloned().inspect(|it| {
-                let clamped_y = (it.y_top + ROW_HEIGHT / 2).min(it.y_top + it.height - 1);
+                let clamped_y =
+                    (it.y_top + metrics.default_row_height / 2).min(it.y_top + it.height - 1);
                 anchor.anchor_y = Some(clamped_y);
             })
         }
         MoveDirection::PageUp | MoveDirection::PageDown => {
-            let delta = (page_height as i64).max(ROW_HEIGHT * 4);
+            let delta = (page_height as i64).max(metrics.default_row_height * 4);
             let target_y = if dir == MoveDirection::PageDown {
                 (cur_anchor_y + delta).min(metrics.root_fenwick.total().saturating_sub(1))
             } else {
@@ -403,7 +406,7 @@ pub fn move_visual(
                 };
                 next.inspect(|it| {
                     anchor.anchor_x = Some(it.x + it.width * 0.5);
-                    anchor.anchor_y = Some(it.y_top + ROW_HEIGHT / 2);
+                    anchor.anchor_y = Some(it.y_top + metrics.default_row_height / 2);
                 })
             } else {
                 None
@@ -446,7 +449,8 @@ pub fn move_visual(
                     cell_has_data(doc, cache, &col_items[idx].target)
                 });
                 picked.map(|idx| col_items.swap_remove(idx)).inspect(|it| {
-                    let clamped_y = (it.y_top + ROW_HEIGHT / 2).min(it.y_top + it.height - 1);
+                    let clamped_y =
+                        (it.y_top + metrics.default_row_height / 2).min(it.y_top + it.height - 1);
                     anchor.anchor_y = Some(clamped_y);
                 })
             } else {
@@ -572,7 +576,7 @@ fn jump_vertical_column(
         let target_rid = cache.visible_roots[target_idx];
         let y_top = metrics.root_fenwick.prefix_sum(target_idx);
         let h = metrics.root_heights[target_idx];
-        anchor.anchor_y = Some((y_top + ROW_HEIGHT / 2).min(y_top + h - 1));
+        anchor.anchor_y = Some((y_top + metrics.default_row_height / 2).min(y_top + h - 1));
         return Some((
             GridTarget::Cell(CellAddress::new(target_rid, addr.field_id)),
             y_top,
@@ -597,8 +601,9 @@ fn jump_vertical_column(
             metrics,
             CellAddress::new(target_rid, addr.field_id),
         )?;
-        anchor.anchor_y =
-            Some((bounds.y_top + ROW_HEIGHT / 2).min(bounds.y_top + bounds.height - 1));
+        anchor.anchor_y = Some(
+            (bounds.y_top + metrics.default_row_height / 2).min(bounds.y_top + bounds.height - 1),
+        );
         return Some((
             GridTarget::Cell(CellAddress::new(target_rid, addr.field_id)),
             bounds.y_top,
@@ -638,8 +643,10 @@ fn jump_vertical_column(
                 metrics,
                 CellAddress::new(picked_rid, addr.field_id),
             )?;
-            anchor.anchor_y =
-                Some((bounds.y_top + ROW_HEIGHT / 2).min(bounds.y_top + bounds.height - 1));
+            anchor.anchor_y = Some(
+                (bounds.y_top + metrics.default_row_height / 2)
+                    .min(bounds.y_top + bounds.height - 1),
+            );
             return Some((
                 GridTarget::Cell(CellAddress::new(picked_rid, addr.field_id)),
                 bounds.y_top,

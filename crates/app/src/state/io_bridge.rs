@@ -425,6 +425,8 @@ impl EditorApp {
         let doc_snap = self.document.clone();
         let view_snap = self.view.clone();
         let collapsed_w = self.collapsed_block_width;
+        let row_h = self.layout.default_row_height();
+        let sub_h = self.layout.subtotal_height();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cancel_bg = std::sync::Arc::clone(&cancel);
         let wake_ctx = ctx.cloned();
@@ -434,11 +436,13 @@ impl EditorApp {
         let join = std::thread::spawn(move || {
             let mut new_cache = ViewCache::default();
             let res = if new_cache.rebuild_with_cancel(&doc_snap, &view_snap, &cancel_bg) {
-                LayoutEngine::build_with_collapsed_width_and_cancel(
+                LayoutEngine::build_with_options_and_cancel(
                     &doc_snap,
                     &view_snap,
                     &new_cache,
                     collapsed_w,
+                    row_h,
+                    sub_h,
                     &cancel_bg,
                 )
                 .map(|new_layout| BackgroundViewRebuildResult {
@@ -956,10 +960,11 @@ impl EditorApp {
     pub fn ensure_visible(&mut self, x: f32, y_top: i64) {
         let y_f = y_top as f64;
         let vp_h = f64::from(self.last_viewport_h);
+        let row_h = self.layout.default_row_height() as f64;
         if y_f < self.scroll_y {
             self.scroll_y = y_f;
-        } else if y_f + (ROW_HEIGHT as f64) > self.scroll_y + vp_h - 10.0 {
-            self.scroll_y = (y_f + (ROW_HEIGHT as f64) - vp_h + 24.0).max(0.0);
+        } else if y_f + row_h > self.scroll_y + vp_h - 10.0 {
+            self.scroll_y = (y_f + row_h - vp_h + row_h).max(0.0);
         }
         if x < self.scroll_x {
             self.scroll_x = x;

@@ -38,7 +38,7 @@ use nestor_i18n::{fmt1, fmt2, Locale};
 use nestor_layout::{
     collapsed_block_lane_widths, hit_test, hit_test_record_bar, CellBounds, GridTarget, LeafColumn,
     LeafKind, MoveDirection, ViewportPlan, COLLAPSED_BLOCK_MAX_WIDTH, COLLAPSED_BLOCK_MIN_WIDTH,
-    MAX_ROW_HEIGHT, MIN_ROW_HEIGHT, RECORD_BAR_WIDTH, ROW_HEIGHT,
+    MAX_ROW_HEIGHT, MIN_ROW_HEIGHT, RECORD_BAR_WIDTH,
 };
 use nestor_view::{AggKind, CellRange, Selection, SortDirection};
 
@@ -367,6 +367,8 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
     let active_rec = app.active_record_id();
     let related_hl = app.related_highlight(selected_set);
 
+    let default_row_h = app.layout.default_row_height() as f32;
+    let default_sub_h = app.layout.subtotal_height() as f32;
     for band in &plan.bands {
         let y_top_screen = body_rect.top() + (band.y_top as f64 - app.scroll_y) as f32;
         let band_rect = egui::Rect::from_min_size(
@@ -409,7 +411,7 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
         );
         let sticky_m_y = (y_top_screen + 4.0)
             .max(margin_rect.top() + 4.0)
-            .min((band_rect.bottom() - ROW_HEIGHT as f32 + 4.0).max(y_top_screen + 4.0));
+            .min((band_rect.bottom() - default_row_h + 4.0).max(y_top_screen + 4.0));
         margin_painter.text(
             egui::pos2(m_rect.center().x, sticky_m_y),
             egui::Align2::CENTER_TOP,
@@ -426,7 +428,7 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
             let sy_screen = body_rect.top() + (sub_y as f64 - app.scroll_y) as f32;
             let sub_rect = egui::Rect::from_min_size(
                 egui::pos2(body_rect.left(), sy_screen),
-                egui::vec2(body_rect.width(), ROW_HEIGHT as f32),
+                egui::vec2(body_rect.width(), default_sub_h),
             );
             body_painter.rect_filled(sub_rect, egui::CornerRadius::ZERO, pal.subtotal_bg);
             body_painter.line_segment(
@@ -736,7 +738,7 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                 } else {
                     pal.fonts.body_font()
                 };
-                let text_top_pad = ((ROW_HEIGHT as f32 - pal.fonts.body) * 0.4).max(2.0);
+                let text_top_pad = ((default_row_h - pal.fonts.body) * 0.4).max(2.0);
                 let sticky_screen_y = body_rect.top()
                     + (cell.sticky_text_y as f64 - app.scroll_y) as f32
                     + text_top_pad;
@@ -989,7 +991,7 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
             egui::StrokeKind::Inside,
         );
 
-        let ideal_cy = sy + (ROW_HEIGHT as f32) * 0.5;
+        let ideal_cy = sy + (app.layout.default_row_height() as f32) * 0.5;
         let pill_cy = ideal_cy
             .max(body_rect.top() + 12.0)
             .min((pill_cell_rect.bottom() - 12.0).max(ideal_cy));

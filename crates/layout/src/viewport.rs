@@ -22,7 +22,7 @@
 //! ao tamanho total do documento (`docs/04-grade-layout-e-desempenho.md`).
 
 use crate::columns::{ColumnLayout, LeafKind, RECORD_BAR_WIDTH};
-use crate::metrics::{LayoutMetrics, ROW_HEIGHT, SUBTOTAL_HEIGHT};
+use crate::metrics::LayoutMetrics;
 use nestor_core::{CellAddress, Document, FieldId, RecordId, ScalarKind, TypeId};
 use nestor_view::{ViewCache, ViewState};
 use std::collections::HashSet;
@@ -153,8 +153,10 @@ pub fn compute_viewport(
         return plan;
     }
 
-    let min_y = (scroll_y.floor() as i64 - ROW_HEIGHT).max(0);
-    let max_y = (scroll_y + f64::from(viewport_h)).ceil() as i64 + ROW_HEIGHT;
+    let row_h = metrics.default_row_height;
+    let sub_h = metrics.subtotal_height;
+    let min_y = (scroll_y.floor() as i64 - row_h).max(0);
+    let max_y = (scroll_y + f64::from(viewport_h)).ceil() as i64 + row_h;
     let scroll_y_i64 = scroll_y.max(0.0).floor() as i64;
 
     let visible_types: HashSet<TypeId> = columns.leaves[col_range.clone()]
@@ -175,7 +177,7 @@ pub fn compute_viewport(
         let band_index = first_root + offset;
         let band_h = metrics.root_heights[band_index];
         let body_h = if metrics.has_root_subtotals {
-            (band_h - SUBTOTAL_HEIGHT).max(ROW_HEIGHT)
+            (band_h - sub_h).max(row_h)
         } else {
             band_h
         };
@@ -241,7 +243,7 @@ pub(crate) fn record_y_bounds(
     let mut cur_y = metrics.root_fenwick.prefix_sum(root_idx);
     let band_h = metrics.root_heights[root_idx];
     let mut cur_h = if metrics.has_root_subtotals {
-        (band_h - SUBTOTAL_HEIGHT).max(ROW_HEIGHT)
+        (band_h - metrics.subtotal_height).max(metrics.default_row_height)
     } else {
         band_h
     };
@@ -339,7 +341,7 @@ fn emit_record_visible(
         // Mantém o texto da célula pai preso ao topo visível quando a faixa é mais alta que a janela.
         let sticky = y_top
             .max(scroll_y_i64)
-            .min((y_bottom - ROW_HEIGHT).max(y_top));
+            .min((y_bottom - metrics.default_row_height).max(y_top));
         for col in &columns.leaves[col_range.clone()] {
             if col.owner_type == rec.type_id {
                 if let LeafKind::Scalar {
@@ -409,7 +411,7 @@ fn emit_record_visible(
                         x: block.x,
                         width: block.width,
                         y_top,
-                        height: ROW_HEIGHT.min(height),
+                        height: metrics.default_row_height.min(height),
                     });
                 }
             }

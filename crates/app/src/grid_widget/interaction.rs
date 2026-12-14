@@ -38,7 +38,7 @@ pub(super) fn draw_inline_cell_editor(
         egui::pos2(sx + 1.0, sy + 1.0),
         egui::vec2(
             (cell.width - 2.0).max(40.0),
-            (ROW_HEIGHT as f32 - 2.0).max(20.0),
+            (app.layout.default_row_height() as f32 - 2.0).max(20.0),
         ),
     );
 

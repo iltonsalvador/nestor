@@ -394,7 +394,7 @@ impl EditorApp {
 
     pub fn set_row_height(&mut self, record_id: RecordId, height: i64) {
         let clamped = height.clamp(MIN_ROW_HEIGHT, MAX_ROW_HEIGHT);
-        if clamped == ROW_HEIGHT {
+        if clamped == self.layout.default_row_height() {
             self.view.row_heights.remove(&record_id);
         } else {
             self.view.row_heights.insert(record_id, clamped);
@@ -450,7 +450,9 @@ impl EditorApp {
             }
             max_lines = max_lines.max(lines.max(1));
         }
-        let target_h = ((max_lines as i64) * 18 + 6).clamp(ROW_HEIGHT, MAX_ROW_HEIGHT);
+        let default_h = self.layout.default_row_height();
+        let line_step = ((self.fonts.body.ceil() as i64) + 4).max(16);
+        let target_h = ((max_lines as i64) * line_step + 6).clamp(default_h, MAX_ROW_HEIGHT);
         self.set_row_height(record_id, target_h);
         self.status_message = fmt1(&self.t().messages.row_height_adjusted, target_h);
     }

@@ -681,11 +681,12 @@ pub(super) fn draw_active_dialog(ctx: &egui::Context, app: &mut EditorApp, pal: 
                                 keep = false;
                             }
                         }
+                        let default_h = app.layout.default_row_height();
                         if ui
-                            .button(fmt1(&t.dialogs.default_height_btn, ROW_HEIGHT))
+                            .button(fmt1(&t.dialogs.default_height_btn, default_h))
                             .clicked()
                         {
-                            app.set_row_height(*record_id, ROW_HEIGHT);
+                            app.set_row_height(*record_id, default_h);
                             keep = false;
                         }
                         if ui.button(&t.dialogs.cancel_btn).clicked() {

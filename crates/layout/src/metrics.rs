@@ -36,7 +36,7 @@ const PREFIX_INDEX_THRESHOLD: usize = 16;
 
 type ListFieldMetaMap = HashMap<TypeId, Vec<(FieldId, bool)>>;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct LayoutMetrics {
     pub root_heights: Vec<i64>,
     pub root_index: HashMap<RecordId, usize>,
@@ -50,6 +50,27 @@ pub struct LayoutMetrics {
     /// Tabela pré-computada de campos `List` por tipo e flag `child_has_lists` (`[C01]`).
     list_fields_by_type: Arc<ListFieldMetaMap>,
     pub has_root_subtotals: bool,
+    /// Altura padrão de linha derivada das métricas da fonte ativa (`[D10]`).
+    pub default_row_height: i64,
+    /// Altura padrão da faixa de subtotal derivada das métricas da fonte ativa (`[D10]`).
+    pub subtotal_height: i64,
+}
+
+impl Default for LayoutMetrics {
+    fn default() -> Self {
+        Self {
+            root_heights: Vec::new(),
+            root_index: HashMap::new(),
+            root_fenwick: FenwickTree::default(),
+            record_heights: HashMap::new(),
+            large_collection_prefixes: HashMap::new(),
+            types_with_lists: HashSet::new(),
+            list_fields_by_type: Arc::new(HashMap::new()),
+            has_root_subtotals: false,
+            default_row_height: ROW_HEIGHT,
+            subtotal_height: SUBTOTAL_HEIGHT,
+        }
+    }
 }
 
 impl LayoutMetrics {
@@ -146,9 +167,9 @@ impl LayoutMetrics {
         self.root_heights.reserve(roots.len());
         self.root_index.reserve(roots.len());
         let fallback_h = if self.has_root_subtotals {
-            ROW_HEIGHT + SUBTOTAL_HEIGHT
+            self.default_row_height + self.subtotal_height
         } else {
-            ROW_HEIGHT
+            self.default_row_height
         };
         for (idx, &root_id) in roots.iter().enumerate() {
             let h = self
@@ -164,14 +185,23 @@ impl LayoutMetrics {
 
     #[must_use]
     pub fn base_row_height(view: &ViewState, record_id: RecordId) -> i64 {
+        Self::base_row_height_with_default(view, record_id, ROW_HEIGHT)
+    }
+
+    #[must_use]
+    pub fn base_row_height_with_default(
+        view: &ViewState,
+        record_id: RecordId,
+        default_row_height: i64,
+    ) -> i64 {
         if view.row_heights.is_empty() {
-            return ROW_HEIGHT;
+            return default_row_height;
         }
         view.row_heights
             .get(&record_id)
             .copied()
             .map(|h| h.clamp(MIN_ROW_HEIGHT, MAX_ROW_HEIGHT))
-            .unwrap_or(ROW_HEIGHT)
+            .unwrap_or(default_row_height)
     }
 
     #[must_use]
@@ -179,7 +209,7 @@ impl LayoutMetrics {
         if let Some(&h) = self.record_heights.get(&record_id) {
             return h;
         }
-        ROW_HEIGHT
+        self.default_row_height
     }
 
     #[must_use]
@@ -316,20 +346,20 @@ impl LayoutMetrics {
         any_collapsed: bool,
     ) -> i64 {
         let Some(rec) = doc.record(record_id) else {
-            return ROW_HEIGHT;
+            return self.default_row_height;
         };
         let base_h = if no_custom_row_heights {
-            ROW_HEIGHT
+            self.default_row_height
         } else {
-            Self::base_row_height(view, record_id)
+            Self::base_row_height_with_default(view, record_id, self.default_row_height)
         };
         let Some(list_fields) = meta.get(&rec.type_id) else {
             let total = if is_root && self.has_root_subtotals {
-                base_h + SUBTOTAL_HEIGHT
+                base_h + self.subtotal_height
             } else {
                 base_h
             };
-            if total != ROW_HEIGHT {
+            if total != self.default_row_height {
                 self.record_heights.insert(record_id, total);
             } else if !is_full_rebuild {
                 self.record_heights.remove(&record_id);
@@ -350,7 +380,7 @@ impl LayoutMetrics {
             };
             if children.is_empty() {
                 // Espaço de adição ocupa 1 linha.
-                max_child_block_h = max_child_block_h.max(ROW_HEIGHT);
+                max_child_block_h = max_child_block_h.max(self.default_row_height);
                 if !is_full_rebuild {
                     self.large_collection_prefixes.remove(&(record_id, fid));
                 }
@@ -360,9 +390,11 @@ impl LayoutMetrics {
             // Fast-path O(1) para blocos folha sem alturas customizadas (`[C01]`).
             if !child_has_lists && no_custom_row_heights {
                 let len = children.len();
-                let sum = (len as i64) * ROW_HEIGHT;
+                let sum = (len as i64) * self.default_row_height;
                 if len > PREFIX_INDEX_THRESHOLD {
-                    let prefixes: Vec<i64> = (0..=len).map(|i| (i as i64) * ROW_HEIGHT).collect();
+                    let prefixes: Vec<i64> = (0..=len)
+                        .map(|i| (i as i64) * self.default_row_height)
+                        .collect();
                     self.large_collection_prefixes
                         .insert((record_id, fid), prefixes);
                 } else if !is_full_rebuild {
@@ -417,7 +449,7 @@ impl LayoutMetrics {
         }
 
         let total = if is_root && self.has_root_subtotals {
-            max_child_block_h + SUBTOTAL_HEIGHT
+            max_child_block_h + self.subtotal_height
         } else {
             max_child_block_h
         };

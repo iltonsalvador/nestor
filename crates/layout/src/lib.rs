@@ -91,13 +91,69 @@ impl LayoutEngine {
         collapsed_block_width: f32,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Option<Self> {
+        Self::build_with_options_and_cancel(
+            doc,
+            view,
+            cache,
+            collapsed_block_width,
+            ROW_HEIGHT,
+            SUBTOTAL_HEIGHT,
+            cancel,
+        )
+    }
+
+    #[must_use]
+    pub fn build_with_options_and_cancel(
+        doc: &Document,
+        view: &ViewState,
+        cache: &ViewCache,
+        collapsed_block_width: f32,
+        default_row_height: i64,
+        subtotal_height: i64,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Option<Self> {
         let mut engine = Self {
             collapsed_block_width: clamp_collapsed_block_width(collapsed_block_width),
             ..Self::default()
         };
+        engine.metrics.default_row_height =
+            default_row_height.clamp(MIN_ROW_HEIGHT, MAX_ROW_HEIGHT);
+        engine.metrics.subtotal_height = subtotal_height.clamp(MIN_ROW_HEIGHT, MAX_ROW_HEIGHT);
         engine
             .rebuild_with_cancel(doc, view, cache, cancel)
             .then_some(engine)
+    }
+
+    #[must_use]
+    pub fn default_row_height(&self) -> i64 {
+        self.metrics.default_row_height
+    }
+
+    #[must_use]
+    pub fn subtotal_height(&self) -> i64 {
+        self.metrics.subtotal_height
+    }
+
+    /// Atualiza as alturas padrão derivadas das métricas da fonte ativa e reconstrói o layout quando mudar (`[D10]`).
+    pub fn set_font_row_heights(
+        &mut self,
+        doc: &Document,
+        view: &ViewState,
+        cache: &ViewCache,
+        row_height: i64,
+        subtotal_height: i64,
+    ) -> bool {
+        let clamped_row = row_height.clamp(MIN_ROW_HEIGHT, MAX_ROW_HEIGHT);
+        let clamped_sub = subtotal_height.clamp(MIN_ROW_HEIGHT, MAX_ROW_HEIGHT);
+        if self.metrics.default_row_height == clamped_row
+            && self.metrics.subtotal_height == clamped_sub
+        {
+            return false;
+        }
+        self.metrics.default_row_height = clamped_row;
+        self.metrics.subtotal_height = clamped_sub;
+        self.metrics.rebuild(doc, view, cache);
+        true
     }
 
     pub fn set_collapsed_block_width(
@@ -1088,5 +1144,56 @@ mod tests {
         let fresh = LayoutEngine::build(&doc, &view, &cache);
         assert_eq!(engine.total_height(), fresh.total_height());
         assert_eq!(engine.metrics.root_heights, fresh.metrics.root_heights);
+    }
+
+    #[test]
+    fn font_row_height_change_rebuilds_layout_without_overlap_d10() {
+        let (doc, ids) = build_demo_document();
+        let mut view = ViewState::new();
+        view.aggregations
+            .insert(ids.item_qtde, vec![nestor_view::AggKind::Sum]);
+        let cache = ViewCache::build(&doc, &view);
+        let mut engine = LayoutEngine::build(&doc, &view, &cache);
+
+        let base_total = engine.total_height();
+        assert_eq!(engine.default_row_height(), ROW_HEIGHT);
+        assert_eq!(engine.subtotal_height(), SUBTOTAL_HEIGHT);
+        assert!(!engine.set_font_row_heights(&doc, &view, &cache, ROW_HEIGHT, SUBTOTAL_HEIGHT));
+
+        // Simula fonte alta / CJK que exige 34 px por linha.
+        assert!(engine.set_font_row_heights(&doc, &view, &cache, 34, 34));
+        assert_eq!(engine.default_row_height(), 34);
+        assert!(engine.total_height() > base_total);
+
+        let plan = engine.viewport(&doc, &view, &cache, 0.0, 0.0, 2000.0, 1200.0);
+        for band in &plan.bands {
+            assert!(band.height >= 34);
+            if let Some(sub_y) = band.subtotal_y {
+                assert!(sub_y >= band.y_top + band.body_height);
+            }
+        }
+        // Irmãos na mesma coluna não devem se sobrepor em Y.
+        let mut item_ys: Vec<(i64, i64)> = plan
+            .cells
+            .iter()
+            .filter(|c| c.address.field_id == ids.item_prod)
+            .map(|c| (c.y_top, c.y_top + c.height))
+            .collect();
+        item_ys.sort_by_key(|p| p.0);
+        for pair in item_ys.windows(2) {
+            assert!(
+                pair[0].1 <= pair[1].0,
+                "sobreposição vertical após mudança de altura de fonte: {:?} vs {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        for c in &plan.cells {
+            assert!(c.height >= 34);
+        }
+
+        // Voltar para (24, 24) restaura o total exato.
+        assert!(engine.set_font_row_heights(&doc, &view, &cache, ROW_HEIGHT, SUBTOTAL_HEIGHT));
+        assert_eq!(engine.total_height(), base_total);
     }
 }

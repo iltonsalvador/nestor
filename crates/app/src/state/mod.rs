@@ -853,12 +853,40 @@ impl EditorApp {
         }
     }
 
+    pub fn sync_layout_font_metrics(&mut self, ctx: &egui::Context) -> bool {
+        let row_h = ctx.fonts(|f| {
+            let body = f.row_height(&self.fonts.body_font());
+            let mono = f.row_height(&self.fonts.mono_font());
+            let small = f.row_height(&self.fonts.small_font());
+            body.max(mono).max(small)
+        });
+        let target_h = Self::row_height_for_font_px(row_h);
+        self.layout.set_font_row_heights(
+            &self.document,
+            &self.view,
+            &self.view_cache,
+            target_h,
+            target_h,
+        )
+    }
+
+    #[must_use]
+    pub(crate) fn row_height_for_font_px(font_row_h: f32) -> i64 {
+        let px = if font_row_h.is_finite() {
+            (font_row_h.ceil() as i64).saturating_add(8)
+        } else {
+            ROW_HEIGHT
+        };
+        px.clamp(ROW_HEIGHT, MAX_ROW_HEIGHT)
+    }
+
     pub fn set_grid_font_override(&mut self, ctx: &egui::Context, size: Option<f32>, mono: bool) {
         self.grid_font_size =
             size.map(|s| s.clamp(crate::fonts::MIN_FONT_PT, crate::fonts::MAX_FONT_PT));
         self.grid_monospace = mono;
         self.fonts = UiFonts::with_user_override(self.env_fonts, self.grid_font_size);
         self.fonts.apply_to_context(ctx);
+        self.sync_layout_font_metrics(ctx);
         self.save_prefs();
     }
 
@@ -1893,5 +1921,31 @@ mod tests {
         let expected = ViewCache::build(&app.document, &app.view);
         assert_eq!(app.view_cache.visible_roots, expected.visible_roots);
         assert_eq!(app.view_cache.grand_totals, expected.grand_totals);
+    }
+
+    #[test]
+    fn sync_layout_font_metrics_preserves_24_for_default_and_grows_on_larger_font_d10() {
+        let mut app = EditorApp::new_headless_bench(Locale::PtBr);
+        let (doc, _ids) = nestor_core::synthetic::build_demo_document();
+        app.document = doc;
+        app.rebuild_view_and_layout();
+        let ctx = crate::fonts::new_embedded_only_egui_context(&app.fonts);
+        // Garante ao menos um frame de layout de fontes no egui headless.
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+
+        assert!(!app.sync_layout_font_metrics(&ctx));
+        assert_eq!(app.layout.default_row_height(), ROW_HEIGHT);
+        let base_total = app.layout.total_height();
+        assert!(base_total > 0);
+
+        // Aumentar o tamanho para 20pt exige linhas maiores e invalida o layout imediatamente.
+        app.set_grid_font_override(&ctx, Some(20.0), false);
+        assert!(app.layout.default_row_height() > ROW_HEIGHT);
+        assert!(app.layout.total_height() > base_total);
+
+        // Restaurar para o padrão volta exatamente a 24 px.
+        app.set_grid_font_override(&ctx, None, false);
+        assert_eq!(app.layout.default_row_height(), ROW_HEIGHT);
+        assert_eq!(app.layout.total_height(), base_total);
     }
 }

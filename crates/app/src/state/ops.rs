@@ -253,8 +253,8 @@ impl EditorApp {
             let scroll_x = rect.0.max(0.0);
             let scroll_y = rect.2.max(0) as f64;
             let vp_w = (rect.1 - scroll_x + 64.0).max(1.0);
-            let vp_h = ((rect.3 - rect.2.max(0)) as f32 + nestor_layout::ROW_HEIGHT as f32 * 2.0)
-                .max(nestor_layout::ROW_HEIGHT as f32);
+            let row_h = self.layout.default_row_height() as f32;
+            let vp_h = ((rect.3 - rect.2.max(0)) as f32 + row_h * 2.0).max(row_h);
             let plan = self.layout.viewport(
                 &self.document,
                 &self.view,

@@ -44,7 +44,7 @@ use nestor_i18n::{fmt1, fmt2, fmt3, Locale};
 use nestor_import_export::{build_paste_batch, MAX_IMPORT_BYTES};
 use nestor_layout::{
     GridTarget, LayoutMetrics, COLLAPSED_BLOCK_MAX_WIDTH, COLLAPSED_BLOCK_MIN_WIDTH,
-    COLLAPSED_BLOCK_WIDTH, MAX_ROW_HEIGHT, MIN_ROW_HEIGHT, ROW_HEIGHT,
+    COLLAPSED_BLOCK_WIDTH, MAX_ROW_HEIGHT, MIN_ROW_HEIGHT,
 };
 use nestor_store::Store;
 use nestor_view::{
