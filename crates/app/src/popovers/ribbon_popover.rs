@@ -430,7 +430,7 @@ pub(super) fn draw_ribbon_popover(ctx: &egui::Context, app: &mut EditorApp, pal:
                     .1
                     {
                         app.view.clear_all_filters();
-                        app.rebuild_view_and_layout();
+                        app.rebuild_view_and_layout_responsive(Some(ctx));
                         keep_open = false;
                     }
                     menu_separator(ui, pal);
@@ -443,7 +443,7 @@ pub(super) fn draw_ribbon_popover(ctx: &egui::Context, app: &mut EditorApp, pal:
                     .1
                     {
                         app.view.include_filtered_in_totals = !app.view.include_filtered_in_totals;
-                        app.rebuild_view_and_layout();
+                        app.rebuild_view_and_layout_responsive(Some(ctx));
                     }
                     if menu_item(
                         ui,

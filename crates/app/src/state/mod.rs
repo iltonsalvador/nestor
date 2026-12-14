@@ -361,6 +361,8 @@ pub struct BlockDragState {
     pub active: bool,
 }
 
+pub const ASYNC_VIEW_REBUILD_MIN_ROOTS: usize = 25_000;
+
 struct BackgroundSaveResult {
     path: PathBuf,
     revision: u64,
@@ -376,6 +378,20 @@ struct BackgroundSaveHandle {
 struct BackgroundRecoveryHandle {
     rx: std::sync::mpsc::Receiver<Result<(), StoreError>>,
     join: std::thread::JoinHandle<()>,
+}
+
+struct BackgroundViewRebuildResult {
+    generation: u64,
+    doc_revision: u64,
+    view_cache: ViewCache,
+    layout: LayoutEngine,
+}
+
+struct BackgroundViewRebuildHandle {
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    rx: std::sync::mpsc::Receiver<Option<BackgroundViewRebuildResult>>,
+    join: std::thread::JoinHandle<()>,
+    prev_status: String,
 }
 
 pub struct EditorApp {
@@ -470,6 +486,8 @@ pub struct EditorApp {
     pub(crate) doc_revision: u64,
     background_save: Option<BackgroundSaveHandle>,
     background_recovery: Option<BackgroundRecoveryHandle>,
+    background_view_rebuild: Option<BackgroundViewRebuildHandle>,
+    pub(super) view_rebuild_generation: u64,
     pub merge_highlight_cells: HashSet<CellAddress>,
     pub merge_highlight_records: HashSet<RecordId>,
     /// Caminho da última planilha importada apenas nesta sessão (I98: nunca gravado em disco).
@@ -645,6 +663,8 @@ impl EditorApp {
             doc_revision: 0,
             background_save: None,
             background_recovery: None,
+            background_view_rebuild: None,
+            view_rebuild_generation: 0,
             merge_highlight_cells: HashSet::new(),
             merge_highlight_records: HashSet::new(),
             last_excel_import_path: None,
@@ -1820,5 +1840,58 @@ mod tests {
         assert!(!vis_part.selected_records.contains(&r_last));
         assert!(app.quick_summary.is_some());
         assert_ne!(app.quick_summary.as_ref(), Some(&summary_all));
+    }
+
+    #[test]
+    fn background_view_rebuild_completes_and_cancels_cleanly_c05() {
+        use nestor_core::synthetic::build_synthetic_benchmark;
+
+        let mut app = EditorApp::new_with_prefs(
+            Locale::PtBr,
+            UserPrefs::default(),
+            AppSessionState::default(),
+            None,
+        );
+        let (doc, ids) = build_synthetic_benchmark(64, 91);
+        app.document = doc;
+        app.rebuild_view_and_layout();
+        let orig_len = app.view_cache.visible_roots.len();
+
+        // Filtro ativo em segundo plano mantém a grade antiga até terminar, e cancelamento descarta o anterior.
+        app.view.filters.insert(
+            ids.item_qtde,
+            nestor_view::ColumnFilter {
+                condition: Some(nestor_view::FilterCondition {
+                    op: nestor_view::FilterOp::Ge,
+                    operand: "99".into(),
+                }),
+                show_empty_parents: false,
+                ..Default::default()
+            },
+        );
+        app.spawn_background_view_rebuild(None);
+        assert!(app.has_background_tasks());
+        // Enquanto em andamento, a grade antiga ainda permanece visível.
+        assert_eq!(app.view_cache.visible_roots.len(), orig_len);
+
+        // Nova requisição cancela a anterior e prevalece com filtro real.
+        app.view.filters.insert(
+            ids.item_qtde,
+            nestor_view::ColumnFilter {
+                condition: Some(nestor_view::FilterCondition {
+                    op: nestor_view::FilterOp::Ge,
+                    operand: "5".into(),
+                }),
+                show_empty_parents: false,
+                ..Default::default()
+            },
+        );
+        app.spawn_background_view_rebuild(None);
+        app.flush_background_tasks();
+        assert!(!app.has_background_tasks());
+
+        let expected = ViewCache::build(&app.document, &app.view);
+        assert_eq!(app.view_cache.visible_roots, expected.visible_roots);
+        assert_eq!(app.view_cache.grand_totals, expected.grand_totals);
     }
 }

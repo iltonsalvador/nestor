@@ -396,7 +396,7 @@ pub(super) fn draw_filter_popover(ctx: &egui::Context, app: &mut EditorApp, pal:
                     direction: dir,
                 },
             );
-            app.rebuild_view_and_layout();
+            app.rebuild_view_and_layout_responsive(Some(ctx));
         }
     } else if clear_col_filter {
         app.view.filters.remove(&st.field_id);
@@ -410,7 +410,7 @@ pub(super) fn draw_filter_popover(ctx: &egui::Context, app: &mut EditorApp, pal:
                 app.view.sorts.remove(&tid);
             }
         }
-        app.rebuild_view_and_layout();
+        app.rebuild_view_and_layout_responsive(Some(ctx));
     } else if apply_filter {
         let condition = if st.cond_op_idx > 0 {
             Some(FilterCondition {
@@ -438,7 +438,7 @@ pub(super) fn draw_filter_popover(ctx: &egui::Context, app: &mut EditorApp, pal:
         } else {
             app.view.filters.insert(st.field_id, cf);
         }
-        app.rebuild_view_and_layout();
+        app.rebuild_view_and_layout_responsive(Some(ctx));
     }
 
     if keep_open {
@@ -482,7 +482,7 @@ pub(super) fn draw_agg_popover(ctx: &egui::Context, app: &mut EditorApp, pal: &P
                 .1
                 {
                     app.view.include_filtered_in_totals = !app.view.include_filtered_in_totals;
-                    app.rebuild_view_and_layout();
+                    app.rebuild_view_and_layout_responsive(Some(ctx));
                 }
                 menu_separator(ui, pal);
                 if secondary_button(ui, &t.aggregations.close, pal).clicked() {

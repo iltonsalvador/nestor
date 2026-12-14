@@ -501,6 +501,7 @@
     "redone": "已重做",
     "opened_path": "已打开：{0}",
     "saved_path": "已保存到 {0}",
+    "rebuilding_view": "正在更新筛选与排序…",
     "saved_as_path": "已另存为 {0}",
     "invalid_cell_inline": "{0} 的值无效：'{1}'（按 Esc 取消）",
     "invalid_cell_bar": "{0} 的值无效：'{1}'",

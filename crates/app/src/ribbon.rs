@@ -1062,7 +1062,7 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                     .clicked()
                     {
                         app.view.clear_all_filters();
-                        app.rebuild_view_and_layout();
+                        app.rebuild_view_and_layout_responsive(Some(ui.ctx()));
                     }
 
                     let more_open = app

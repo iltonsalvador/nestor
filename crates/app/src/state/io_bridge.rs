@@ -293,6 +293,7 @@ impl EditorApp {
     }
 
     pub fn apply_op(&mut self, op: Operation, label: &str) {
+        self.cancel_background_view_rebuild();
         match self.history.apply(&mut self.document, op, label) {
             Ok(inv) => {
                 let report = self
@@ -391,11 +392,84 @@ impl EditorApp {
     }
 
     pub fn rebuild_view_and_layout(&mut self) {
+        self.cancel_background_view_rebuild();
         self.view_cache.rebuild(&self.document, &self.view);
         self.layout
             .rebuild(&self.document, &self.view, &self.view_cache);
         self.formula_errors_dirty = true;
         self.update_quick_summary();
+    }
+
+    pub fn cancel_background_view_rebuild(&mut self) {
+        if let Some(handle) = self.background_view_rebuild.take() {
+            handle
+                .cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.view_rebuild_generation = self.view_rebuild_generation.wrapping_add(1);
+            let _ = handle.join.join();
+            self.status_message = handle.prev_status;
+        }
+    }
+
+    pub fn spawn_background_view_rebuild(&mut self, ctx: Option<&egui::Context>) {
+        let prev_status = if let Some(old) = self.background_view_rebuild.take() {
+            old.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = old.join.join();
+            old.prev_status
+        } else {
+            self.status_message.clone()
+        };
+        self.view_rebuild_generation = self.view_rebuild_generation.wrapping_add(1);
+        let generation = self.view_rebuild_generation;
+        let doc_revision = self.doc_revision;
+        let doc_snap = self.document.clone();
+        let view_snap = self.view.clone();
+        let collapsed_w = self.collapsed_block_width;
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_bg = std::sync::Arc::clone(&cancel);
+        let wake_ctx = ctx.cloned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.status_message = self.t().messages.rebuilding_view.clone();
+
+        let join = std::thread::spawn(move || {
+            let mut new_cache = ViewCache::default();
+            let res = if new_cache.rebuild_with_cancel(&doc_snap, &view_snap, &cancel_bg) {
+                LayoutEngine::build_with_collapsed_width_and_cancel(
+                    &doc_snap,
+                    &view_snap,
+                    &new_cache,
+                    collapsed_w,
+                    &cancel_bg,
+                )
+                .map(|new_layout| BackgroundViewRebuildResult {
+                    generation,
+                    doc_revision,
+                    view_cache: new_cache,
+                    layout: new_layout,
+                })
+            } else {
+                None
+            };
+            let _ = tx.send(res);
+            if let Some(c) = wake_ctx {
+                c.request_repaint();
+            }
+        });
+
+        self.background_view_rebuild = Some(BackgroundViewRebuildHandle {
+            cancel,
+            rx,
+            join,
+            prev_status,
+        });
+    }
+
+    pub fn rebuild_view_and_layout_responsive(&mut self, ctx: Option<&egui::Context>) {
+        if self.document.root_records.len() >= ASYNC_VIEW_REBUILD_MIN_ROOTS {
+            self.spawn_background_view_rebuild(ctx);
+        } else {
+            self.rebuild_view_and_layout();
+        }
     }
 
     pub fn new_document(&mut self) {
@@ -616,7 +690,9 @@ impl EditorApp {
 
     #[must_use]
     pub fn has_background_tasks(&self) -> bool {
-        self.background_save.is_some() || self.background_recovery.is_some()
+        self.background_save.is_some()
+            || self.background_recovery.is_some()
+            || self.background_view_rebuild.is_some()
     }
 
     pub(super) fn apply_background_save_result(&mut self, res: BackgroundSaveResult) {
@@ -664,6 +740,33 @@ impl EditorApp {
                 }
             }
         }
+        if let Some(handle) = self.background_view_rebuild.take() {
+            match handle.rx.try_recv() {
+                Ok(maybe_res) => {
+                    let _ = handle.join.join();
+                    self.status_message = handle.prev_status;
+                    if let Some(res) = maybe_res {
+                        self.apply_background_view_rebuild(res);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.background_view_rebuild = Some(handle);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    let _ = handle.join.join();
+                    self.status_message = handle.prev_status;
+                }
+            }
+        }
+    }
+
+    fn apply_background_view_rebuild(&mut self, res: BackgroundViewRebuildResult) {
+        if res.generation == self.view_rebuild_generation && res.doc_revision == self.doc_revision {
+            self.view_cache = res.view_cache;
+            self.layout = res.layout;
+            self.formula_errors_dirty = true;
+            self.update_quick_summary();
+        }
     }
 
     pub fn flush_background_tasks(&mut self) {
@@ -679,6 +782,14 @@ impl EditorApp {
             let _ = handle.join.join();
             if let Some(Err(e)) = received {
                 self.error_banner = Some(self.format_store_error(&e));
+            }
+        }
+        if let Some(handle) = self.background_view_rebuild.take() {
+            let received = handle.rx.recv().ok().flatten();
+            let _ = handle.join.join();
+            self.status_message = handle.prev_status;
+            if let Some(res) = received {
+                self.apply_background_view_rebuild(res);
             }
         }
     }

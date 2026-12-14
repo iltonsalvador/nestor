@@ -81,6 +81,10 @@ pub fn sort_record_ids_direct(doc: &Document, ids: &mut [RecordId], sort: BlockS
     if ids.len() <= 1 {
         return;
     }
+    if ids.len() <= 16 {
+        ids.sort_by(|&a, &b| cmp_record_values_direct(doc, a, b, sort));
+        return;
+    }
     let mut lower_cache: HashMap<&str, Rc<str>> = HashMap::new();
     let mut keyed: Vec<(RecordId, DirectKey<'_>)> = Vec::with_capacity(ids.len());
     for &rid in ids.iter() {
@@ -139,16 +143,20 @@ pub fn sort_record_ids_direct(doc: &Document, ids: &mut [RecordId], sort: BlockS
     }
 }
 
-/// Compara dois registros de mesmo bloco usando leitura direta e desempate canônico
-/// pela ordem física em `Document` (`O(1)` via `record_position_in_parent`).
+/// Compara apenas o valor escalar do campo entre dois registros (`sort_by` já é estável).
 #[must_use]
-pub fn cmp_records_direct(doc: &Document, a: RecordId, b: RecordId, sort: BlockSort) -> Ordering {
+pub fn cmp_record_values_direct(
+    doc: &Document,
+    a: RecordId,
+    b: RecordId,
+    sort: BlockSort,
+) -> Ordering {
     if a == b {
         return Ordering::Equal;
     }
     let va = doc.record(a).map(|r| r.get_scalar(sort.field_id));
     let vb = doc.record(b).map(|r| r.get_scalar(sort.field_id));
-    let ord = match (va, vb) {
+    match (va, vb) {
         (None | Some(Value::Null), None | Some(Value::Null)) => Ordering::Equal,
         (None | Some(Value::Null), _) => Ordering::Greater,
         (_, None | Some(Value::Null)) => Ordering::Less,
@@ -186,7 +194,14 @@ pub fn cmp_records_direct(doc: &Document, a: RecordId, b: RecordId, sort: BlockS
                 SortDirection::Desc => base.reverse(),
             }
         }
-    };
+    }
+}
+
+/// Compara dois registros de mesmo bloco usando leitura direta e desempate canônico
+/// pela ordem física em `Document` (`O(1)` via `record_position_in_parent`).
+#[must_use]
+pub fn cmp_records_direct(doc: &Document, a: RecordId, b: RecordId, sort: BlockSort) -> Ordering {
+    let ord = cmp_record_values_direct(doc, a, b, sort);
     if ord != Ordering::Equal {
         return ord;
     }

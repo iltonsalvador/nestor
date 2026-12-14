@@ -1584,7 +1584,7 @@ impl EditorApp {
         } else {
             list.push(agg);
         }
-        self.rebuild_view_and_layout();
+        self.rebuild_view_and_layout_responsive(None);
     }
 
     /// Formata cor RGBA do núcleo para `Color32`.

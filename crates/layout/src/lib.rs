@@ -83,6 +83,23 @@ impl LayoutEngine {
         engine
     }
 
+    #[must_use]
+    pub fn build_with_collapsed_width_and_cancel(
+        doc: &Document,
+        view: &ViewState,
+        cache: &ViewCache,
+        collapsed_block_width: f32,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Option<Self> {
+        let mut engine = Self {
+            collapsed_block_width: clamp_collapsed_block_width(collapsed_block_width),
+            ..Self::default()
+        };
+        engine
+            .rebuild_with_cancel(doc, view, cache, cancel)
+            .then_some(engine)
+    }
+
     pub fn set_collapsed_block_width(
         &mut self,
         doc: &Document,
@@ -97,6 +114,18 @@ impl LayoutEngine {
         self.columns =
             ColumnLayout::build_with_collapsed_width(&doc.schema, view, self.collapsed_block_width);
         self.metrics.rebuild(doc, view, cache);
+    }
+
+    pub fn rebuild_with_cancel(
+        &mut self,
+        doc: &Document,
+        view: &ViewState,
+        cache: &ViewCache,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> bool {
+        self.columns =
+            ColumnLayout::build_with_collapsed_width(&doc.schema, view, self.collapsed_block_width);
+        self.metrics.rebuild_with_cancel(doc, view, cache, cancel)
     }
 
     pub fn rebuild_columns_only(&mut self, doc: &Document, view: &ViewState) {

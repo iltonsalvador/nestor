@@ -803,6 +803,7 @@ pub struct MessageStrings {
     pub redone: String,
     pub opened_path: String,
     pub saved_path: String,
+    pub rebuilding_view: String,
     pub saved_as_path: String,
     pub invalid_cell_inline: String,
     pub invalid_cell_bar: String,

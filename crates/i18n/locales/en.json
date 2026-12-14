@@ -501,6 +501,7 @@
     "redone": "Redone",
     "opened_path": "Opened: {0}",
     "saved_path": "Saved to {0}",
+    "rebuilding_view": "Updating filter and sort…",
     "saved_as_path": "Saved as {0}",
     "invalid_cell_inline": "Invalid value for {0}: '{1}' (Esc cancels)",
     "invalid_cell_bar": "Invalid value for {0}: '{1}'",

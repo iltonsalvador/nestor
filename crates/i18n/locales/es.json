@@ -501,6 +501,7 @@
     "redone": "Rehecho",
     "opened_path": "Abierto: {0}",
     "saved_path": "Guardado en {0}",
+    "rebuilding_view": "Actualizando filtros y ordenación…",
     "saved_as_path": "Guardado como {0}",
     "invalid_cell_inline": "Valor no válido para {0}: '{1}' (Esc cancela)",
     "invalid_cell_bar": "Valor no válido para {0}: '{1}'",

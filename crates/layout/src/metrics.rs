@@ -74,6 +74,17 @@ impl LayoutMetrics {
     }
 
     pub fn rebuild(&mut self, doc: &Document, view: &ViewState, cache: &ViewCache) {
+        let never_cancel = std::sync::atomic::AtomicBool::new(false);
+        let _ = self.rebuild_with_cancel(doc, view, cache, &never_cancel);
+    }
+
+    pub fn rebuild_with_cancel(
+        &mut self,
+        doc: &Document,
+        view: &ViewState,
+        cache: &ViewCache,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> bool {
         self.root_heights.clear();
         self.root_index.clear();
         self.record_heights.clear();
@@ -103,6 +114,9 @@ impl LayoutMetrics {
         let any_collapsed = !view.collapsed_blocks.is_empty();
 
         for (idx, &root_id) in roots.iter().enumerate() {
+            if (idx & 2047) == 0 && cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return false;
+            }
             let h = self.compute_record_height_fast(
                 doc,
                 view,
@@ -121,6 +135,7 @@ impl LayoutMetrics {
         }
 
         self.root_fenwick.rebuild(&self.root_heights);
+        true
     }
 
     /// Reordena alturas de raízes existentes a partir de `record_heights` sem reconstruir subárvores (`[C01]`).

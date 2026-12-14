@@ -501,6 +501,7 @@
     "redone": "Rétabli",
     "opened_path": "Ouvert : {0}",
     "saved_path": "Enregistré sous {0}",
+    "rebuilding_view": "Mise à jour des filtres et du tri…",
     "saved_as_path": "Enregistré sous {0}",
     "invalid_cell_inline": "Valeur invalide pour {0} : '{1}' (Échap annule)",
     "invalid_cell_bar": "Valeur invalide pour {0} : '{1}'",
