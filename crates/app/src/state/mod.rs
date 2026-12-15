@@ -418,6 +418,7 @@ pub struct EditorApp {
     system_font_rx: Option<std::sync::mpsc::Receiver<Option<crate::fonts::ResolvedSystemFont>>>,
     cjk_fallback_font: Option<std::sync::Arc<[u8]>>,
     system_font_probed: bool,
+    font_metrics_dirty: bool,
     pub show_ribbon_hints: bool,
     pub ui_zoom: f32,
     pub grid_font_size: Option<f32>,
@@ -610,6 +611,7 @@ impl EditorApp {
             system_font_rx: None,
             cjk_fallback_font: None,
             system_font_probed: false,
+            font_metrics_dirty: false,
             show_ribbon_hints,
             ui_zoom,
             grid_font_size,
@@ -904,7 +906,9 @@ impl EditorApp {
             self.cjk_fallback_font.as_ref(),
         ));
         self.fonts.apply_to_context(ctx);
-        self.sync_layout_font_metrics(ctx);
+        // `ctx.fonts(...)` só fica disponível após o primeiro `Context::run()`,
+        // quando `egui` carrega `new_font_definitions` em `begin_pass`.
+        self.font_metrics_dirty = true;
         if self.font_source == crate::prefs::FontSource::System && !self.system_font_probed {
             self.system_font_probed = true;
             self.system_font_rx = Some(crate::fonts::spawn_system_font_detection(ctx.clone()));
@@ -929,6 +933,10 @@ impl EditorApp {
     }
 
     pub fn poll_system_font_task(&mut self, ctx: &egui::Context) {
+        if self.font_metrics_dirty {
+            self.font_metrics_dirty = false;
+            self.sync_layout_font_metrics(ctx);
+        }
         let Some(rx) = self.system_font_rx.take() else {
             return;
         };
@@ -939,7 +947,7 @@ impl EditorApp {
                     && self.system_ui_font.is_some()
                 {
                     self.apply_active_font_definitions(ctx);
-                    self.sync_layout_font_metrics(ctx);
+                    self.font_metrics_dirty = true;
                     ctx.request_repaint();
                 }
             }
@@ -963,7 +971,7 @@ impl EditorApp {
             self.system_font_rx = Some(crate::fonts::spawn_system_font_detection(ctx.clone()));
         }
         self.apply_active_font_definitions(ctx);
-        self.sync_layout_font_metrics(ctx);
+        self.font_metrics_dirty = true;
         self.save_prefs();
         ctx.request_repaint();
     }
@@ -2061,13 +2069,16 @@ mod tests {
 
         app.set_font_source(&ctx, crate::prefs::FontSource::System);
         let _ = ctx.run(egui::RawInput::default(), |c| {
+            app.poll_system_font_task(c);
             let _ = c.fonts(|f| f.row_height(&app.fonts.body_font()));
         });
         assert_eq!(app.font_source, crate::prefs::FontSource::System);
 
         // Alterna para Embutida na hora sem reiniciar e mantém total_height determinístico.
         app.set_font_source(&ctx, crate::prefs::FontSource::Embedded);
-        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let _ = ctx.run(egui::RawInput::default(), |c| {
+            app.poll_system_font_task(c);
+        });
         assert_eq!(app.font_source, crate::prefs::FontSource::Embedded);
         assert_eq!(app.layout.total_height(), base_total);
 
@@ -2075,5 +2086,24 @@ mod tests {
         assert!(crate::about::LIBERATION_FONTS_OFL_LICENSE.contains("SIL OPEN FONT LICENSE"));
         let bench_app = EditorApp::new_headless_bench(Locale::PtBr);
         assert_eq!(bench_app.font_source, crate::prefs::FontSource::Embedded);
+    }
+
+    #[test]
+    fn init_fonts_on_startup_does_not_panic_before_first_egui_pass_d13() {
+        let mut app = EditorApp::new_headless_bench(Locale::PtBr);
+        let (doc, _ids) = nestor_core::synthetic::build_demo_document();
+        app.document = doc;
+        app.rebuild_view_and_layout();
+
+        // Contexto recém-criado sem nenhuma chamada prévia a Context::run() (igual ao callback do eframe).
+        let ctx = egui::Context::default();
+        app.init_fonts_on_startup(&ctx);
+        assert!(app.font_metrics_dirty);
+
+        let _ = ctx.run(egui::RawInput::default(), |c| {
+            app.poll_system_font_task(c);
+        });
+        assert!(!app.font_metrics_dirty);
+        assert_eq!(app.layout.default_row_height(), ROW_HEIGHT);
     }
 }
