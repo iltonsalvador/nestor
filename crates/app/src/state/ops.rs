@@ -1417,7 +1417,7 @@ impl EditorApp {
         ) {
             Ok((doc, report)) => {
                 self.release_current_lock();
-                self.document = doc;
+                self.document = std::sync::Arc::new(doc);
                 self.history.clear();
                 self.view = ViewState::new();
                 self.current_path = None;
@@ -1523,7 +1523,7 @@ impl EditorApp {
             Ok(rep) => {
                 let count = rep.rows_imported;
                 self.release_current_lock();
-                self.document = rep.document;
+                self.document = std::sync::Arc::new(rep.document);
                 self.history.clear();
                 self.view = ViewState::new();
                 self.current_path = None;

@@ -32,10 +32,10 @@ impl EditorApp {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let now_str = format!("unix:{secs}");
+        self.cancel_background_view_rebuild();
         let trimmed = name.trim().to_string();
-        if let Some(existing) = self
-            .document
-            .import_profiles
+        let profiles = &mut std::sync::Arc::make_mut(&mut self.document).import_profiles;
+        if let Some(existing) = profiles
             .iter_mut()
             .find(|p| p.name.eq_ignore_ascii_case(&trimmed))
         {
@@ -44,18 +44,16 @@ impl EditorApp {
             existing.format_version = cfg.version;
             existing.config_json = config_json;
         } else {
-            self.document
-                .import_profiles
-                .push(nestor_core::ImportProfileRecord {
-                    id: format!("prof-{}-{secs}", RecordId::new().0),
-                    name: trimmed,
-                    kind: "importacao".to_string(),
-                    target_block: target_block.to_string(),
-                    created_at: now_str.clone(),
-                    updated_at: now_str,
-                    format_version: cfg.version,
-                    config_json,
-                });
+            profiles.push(nestor_core::ImportProfileRecord {
+                id: format!("prof-{}-{secs}", RecordId::new().0),
+                name: trimmed,
+                kind: "importacao".to_string(),
+                target_block: target_block.to_string(),
+                created_at: now_str.clone(),
+                updated_at: now_str,
+                format_version: cfg.version,
+                config_json,
+            });
         }
     }
 
@@ -76,21 +74,24 @@ impl EditorApp {
             .type_def(target_type)
             .map(|t| t.name.clone())
             .unwrap_or_default();
-        self.document.import_history.insert(
-            0,
-            nestor_import_export::make_import_history_entry(
-                source_path,
-                "mesclar",
-                vec![block_name],
-                outcome.inserted,
-                outcome.updated,
-                outcome.deleted,
-                outcome.ignored,
-                outcome.error_count,
-                profile_used,
-                backup_path,
-            ),
-        );
+        self.cancel_background_view_rebuild();
+        std::sync::Arc::make_mut(&mut self.document)
+            .import_history
+            .insert(
+                0,
+                nestor_import_export::make_import_history_entry(
+                    source_path,
+                    "mesclar",
+                    vec![block_name],
+                    outcome.inserted,
+                    outcome.updated,
+                    outcome.deleted,
+                    outcome.ignored,
+                    outcome.error_count,
+                    profile_used,
+                    backup_path,
+                ),
+            );
         if !outcome.operations.is_empty() {
             self.apply_op(Operation::Batch(outcome.operations), &lbl);
         }
@@ -294,7 +295,10 @@ impl EditorApp {
 
     pub fn apply_op(&mut self, op: Operation, label: &str) {
         self.cancel_background_view_rebuild();
-        match self.history.apply(&mut self.document, op, label) {
+        match self
+            .history
+            .apply(std::sync::Arc::make_mut(&mut self.document), op, label)
+        {
             Ok(inv) => {
                 let report = self
                     .view_cache
@@ -327,9 +331,13 @@ impl EditorApp {
     }
 
     pub fn undo(&mut self) {
+        self.cancel_background_view_rebuild();
         self.edit_session = None;
         self.undo_toast = None;
-        match self.history.undo(&mut self.document) {
+        match self
+            .history
+            .undo(std::sync::Arc::make_mut(&mut self.document))
+        {
             Ok(Some(inv)) => {
                 let report = self
                     .view_cache
@@ -360,8 +368,12 @@ impl EditorApp {
     }
 
     pub fn redo(&mut self) {
+        self.cancel_background_view_rebuild();
         self.edit_session = None;
-        match self.history.redo(&mut self.document) {
+        match self
+            .history
+            .redo(std::sync::Arc::make_mut(&mut self.document))
+        {
             Ok(Some(inv)) => {
                 let report = self
                     .view_cache
@@ -422,7 +434,7 @@ impl EditorApp {
         self.view_rebuild_generation = self.view_rebuild_generation.wrapping_add(1);
         let generation = self.view_rebuild_generation;
         let doc_revision = self.doc_revision;
-        let doc_snap = self.document.clone();
+        let doc_snap = std::sync::Arc::clone(&self.document);
         let view_snap = self.view.clone();
         let collapsed_w = self.collapsed_block_width;
         let row_h = self.layout.default_row_height();
@@ -480,8 +492,10 @@ impl EditorApp {
         self.flush_background_tasks();
         self.release_current_lock();
         let t = self.t();
-        self.document =
-            Document::new_empty_with_root(&t.app.untitled, &t.schema_defaults.root_type_name);
+        self.document = std::sync::Arc::new(Document::new_empty_with_root(
+            &t.app.untitled,
+            &t.schema_defaults.root_type_name,
+        ));
         self.history.clear();
         self.view = ViewState::new();
         self.current_path = None;
@@ -558,7 +572,7 @@ impl EditorApp {
                 self.release_current_lock();
                 self.doc_lock = Some(lock);
                 self.sync_warning = detect_sync_or_network_path(&path);
-                self.document = doc;
+                self.document = std::sync::Arc::new(doc);
                 self.view = view;
                 self.history.clear();
                 self.view_dirty = false;
@@ -590,7 +604,7 @@ impl EditorApp {
     pub fn save(&mut self) {
         if let Some(path) = self.current_path.clone() {
             self.flush_background_tasks();
-            let doc_snap = self.document.clone();
+            let doc_snap = std::sync::Arc::clone(&self.document);
             let view_snap = self.view.clone();
             let revision = self.doc_revision;
             let history_pos = self.history.position();
@@ -642,7 +656,7 @@ impl EditorApp {
                 }
             };
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                self.document.title = stem.to_string();
+                std::sync::Arc::make_mut(&mut self.document).title = stem.to_string();
             }
             match self.store.save(&path, &self.document, &self.view) {
                 Ok(()) => {

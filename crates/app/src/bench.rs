@@ -913,7 +913,7 @@ fn benchmark_formulas_all_roots(
 
 fn make_headless_app_with_doc(doc: Document) -> (EditorApp, egui::Context) {
     let mut app = EditorApp::new_headless_bench(Locale::PtBr);
-    app.document = doc;
+    app.document = Arc::new(doc);
     app.rebuild_view_and_layout();
     app.select_first_cell();
     let ctx = fonts::new_embedded_only_egui_context(&app.fonts);

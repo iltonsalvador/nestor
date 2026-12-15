@@ -158,6 +158,20 @@ impl Document {
         true
     }
 
+    /// Pré-reserva capacidade interna de registros para carga em streaming (`.eda`).
+    pub fn reserve_records(&mut self, additional: usize) {
+        self.records.reserve(additional);
+        self.id_index.reserve(additional);
+    }
+
+    /// Insere diretamente um `Record` carregado do armazenamento com seu `sibling_index`.
+    ///
+    /// Retorna `false` se o `RecordId` já existir no documento (evita duplicatas/ciclos).
+    pub fn insert_loaded_record(&mut self, mut record: Record, sibling_index: usize) -> bool {
+        record.sibling_index = sibling_index;
+        self.insert_raw_record(record)
+    }
+
     /// Verifica se uma subárvore contém algum `RecordId` já existente no documento ou repetido internamente.
     #[must_use]
     pub fn validate_new_subtree_ids(&self, subtree: &RecordSubtree) -> Option<RecordId> {

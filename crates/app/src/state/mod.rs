@@ -395,7 +395,7 @@ struct BackgroundViewRebuildHandle {
 }
 
 pub struct EditorApp {
-    pub document: Document,
+    pub document: std::sync::Arc<Document>,
     pub history: UndoHistory,
     pub view: ViewState,
     pub view_cache: ViewCache,
@@ -590,7 +590,7 @@ impl EditorApp {
         });
 
         let mut app = Self {
-            document,
+            document: std::sync::Arc::new(document),
             history: UndoHistory::new(),
             view,
             view_cache,
@@ -785,12 +785,10 @@ impl EditorApp {
             && self.document.root_records.is_empty()
             && self.document.title == prev_t.app.untitled
         {
-            self.document.title = next_t.app.untitled.clone();
-            if let Some(root_td) = self
-                .document
-                .schema
-                .type_def_mut(self.document.schema.root_type)
-            {
+            self.cancel_background_view_rebuild();
+            let doc = std::sync::Arc::make_mut(&mut self.document);
+            doc.title = next_t.app.untitled.clone();
+            if let Some(root_td) = doc.schema.type_def_mut(doc.schema.root_type) {
                 if root_td.name == prev_t.schema_defaults.root_type_name {
                     root_td.name = next_t.schema_defaults.root_type_name.clone();
                 }
@@ -1005,14 +1003,22 @@ impl EditorApp {
 
     pub fn set_column_width(&mut self, field_id: FieldId, width: f32) {
         let w = width.clamp(52.0, 600.0);
+        let rounded = Some(w.round() as u32);
         self.view.column_widths.insert(field_id, w);
-        if self
+        let needs_doc_update = self
             .document
             .schema
-            .set_field_width(field_id, Some(w.round() as u32))
-        {
-            self.view_dirty = true;
-            self.doc_revision = self.doc_revision.wrapping_add(1);
+            .find_field(field_id)
+            .is_some_and(|(_, f)| f.width != rounded);
+        if needs_doc_update {
+            self.cancel_background_view_rebuild();
+            if std::sync::Arc::make_mut(&mut self.document)
+                .schema
+                .set_field_width(field_id, rounded)
+            {
+                self.view_dirty = true;
+                self.doc_revision = self.doc_revision.wrapping_add(1);
+            }
         }
         self.layout.rebuild_columns_only(&self.document, &self.view);
     }
@@ -1158,7 +1164,7 @@ impl EditorApp {
                     rep.cols_imported,
                 );
                 self.release_current_lock();
-                self.document = rep.document;
+                self.document = std::sync::Arc::new(rep.document);
                 self.history.clear();
                 self.view = ViewState::new();
                 self.current_path = None;
@@ -1392,7 +1398,7 @@ mod tests {
             None,
         );
         let (demo_doc, _) = build_demo_document();
-        app.document = demo_doc;
+        app.document = std::sync::Arc::new(demo_doc);
         app.rebuild_view_and_layout();
         let items_tid = app
             .document
@@ -1565,7 +1571,7 @@ mod tests {
             None,
         );
         let (demo_doc, ids) = build_demo_document();
-        app.document = demo_doc;
+        app.document = std::sync::Arc::new(demo_doc);
         app.rebuild_view_and_layout();
         app.select_first_cell();
         let initial_target = app.active_target.clone();
@@ -1668,7 +1674,7 @@ mod tests {
             .unwrap()
             .fields
             .push(div_f);
-        app.document = doc;
+        app.document = std::sync::Arc::new(doc);
         app.rebuild_view_and_layout();
 
         assert!(app.formula_error_cells().is_empty());
@@ -1703,7 +1709,7 @@ mod tests {
             None,
         );
         let (doc, ids) = nestor_core::synthetic::build_giant_band_benchmark(2500, 0);
-        app.document = doc;
+        app.document = std::sync::Arc::new(doc);
         app.rebuild_view_and_layout();
 
         let r0 = app.document.root_records[0];
@@ -1760,7 +1766,7 @@ mod tests {
             None,
         );
         let (demo_doc, ids) = nestor_core::synthetic::build_demo_document();
-        app.document = demo_doc;
+        app.document = std::sync::Arc::new(demo_doc);
         app.rebuild_view_and_layout();
         app.store.save(&doc_path, &app.document, &app.view).unwrap();
         app.current_path = Some(doc_path.clone());
@@ -1802,7 +1808,7 @@ mod tests {
             None,
         );
         let (demo_doc, ids) = nestor_core::synthetic::build_demo_document();
-        app.document = demo_doc;
+        app.document = std::sync::Arc::new(demo_doc);
         app.rebuild_view_and_layout();
 
         let r0 = app.document.root_records[0];
@@ -1889,7 +1895,7 @@ mod tests {
         );
         // > 256 raízes para exercitar também o fast-path de grandes seleções sem alocações globais.
         let (doc, ids) = build_synthetic_benchmark(320, 42);
-        app.document = doc;
+        app.document = std::sync::Arc::new(doc);
         app.rebuild_view_and_layout();
 
         let plan = app.layout.viewport(
@@ -1977,7 +1983,7 @@ mod tests {
             None,
         );
         let (doc, ids) = build_synthetic_benchmark(64, 91);
-        app.document = doc;
+        app.document = std::sync::Arc::new(doc);
         app.rebuild_view_and_layout();
         let orig_len = app.view_cache.visible_roots.len();
 
@@ -2023,7 +2029,7 @@ mod tests {
     fn sync_layout_font_metrics_preserves_24_for_default_and_grows_on_larger_font_d10() {
         let mut app = EditorApp::new_headless_bench(Locale::PtBr);
         let (doc, _ids) = nestor_core::synthetic::build_demo_document();
-        app.document = doc;
+        app.document = std::sync::Arc::new(doc);
         app.rebuild_view_and_layout();
         let ctx = crate::fonts::new_embedded_only_egui_context(&app.fonts);
         // Garante ao menos um frame de layout de fontes no egui headless.
@@ -2050,7 +2056,7 @@ mod tests {
         let mut app = EditorApp::new_headless_bench(Locale::PtBr);
         assert_eq!(app.font_source, crate::prefs::FontSource::Embedded);
         let (doc, _ids) = nestor_core::synthetic::build_demo_document();
-        app.document = doc.clone();
+        app.document = std::sync::Arc::new(doc);
         app.rebuild_view_and_layout();
         let base_total = app.layout.total_height();
 
@@ -2092,7 +2098,7 @@ mod tests {
     fn init_fonts_on_startup_does_not_panic_before_first_egui_pass_d13() {
         let mut app = EditorApp::new_headless_bench(Locale::PtBr);
         let (doc, _ids) = nestor_core::synthetic::build_demo_document();
-        app.document = doc;
+        app.document = std::sync::Arc::new(doc);
         app.rebuild_view_and_layout();
 
         // Contexto recém-criado sem nenhuma chamada prévia a Context::run() (igual ao callback do eframe).
@@ -2105,5 +2111,61 @@ mod tests {
         });
         assert!(!app.font_metrics_dirty);
         assert_eq!(app.layout.default_row_height(), ROW_HEIGHT);
+    }
+
+    #[test]
+    fn arc_snapshot_shares_allocation_and_open_close_cycles_preserve_state_e01() {
+        use nestor_core::synthetic::build_synthetic_benchmark;
+        use nestor_store::Store;
+
+        let mut app = EditorApp::new_headless_bench(Locale::PtBr);
+        let (doc, ids) = build_synthetic_benchmark(80, 42);
+        app.document = std::sync::Arc::new(doc);
+        app.rebuild_view_and_layout();
+        let doc_ptr = std::sync::Arc::as_ptr(&app.document);
+        assert_eq!(std::sync::Arc::strong_count(&app.document), 1);
+
+        // Snapshot em segundo plano deve compartilhar o mesmo Arc<Document>, sem clonar todo o documento.
+        app.view.sorts.insert(
+            ids.root_type,
+            nestor_view::BlockSort {
+                field_id: ids.ped_cliente,
+                direction: nestor_view::SortDirection::Asc,
+            },
+        );
+        app.spawn_background_view_rebuild(None);
+        assert!(std::sync::Arc::strong_count(&app.document) >= 2);
+        assert_eq!(std::sync::Arc::as_ptr(&app.document), doc_ptr);
+        app.flush_background_tasks();
+        assert_eq!(std::sync::Arc::strong_count(&app.document), 1);
+
+        // Edição após concluir o worker muta in-place sem realocar Arc.
+        let r0 = app.document.root_records[0];
+        app.apply_op(
+            Operation::Data(DataOp::SetCellValue {
+                address: CellAddress::new(r0, ids.ped_cliente),
+                value: Value::Text("Cliente Arc".into()),
+            }),
+            "edit e01",
+        );
+        assert_eq!(std::sync::Arc::as_ptr(&app.document), doc_ptr);
+
+        // 20 ciclos de salvar/abrir/construir visão+layout/descartar mantendo integridade.
+        let tmp_dir =
+            std::env::temp_dir().join(format!("nestor_e01_cycles_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let eda_path = tmp_dir.join("cycle.eda");
+        let store = nestor_store::SqliteStore::new();
+        store.save(&eda_path, &app.document, &app.view).unwrap();
+        let expected_records = app.document.total_records();
+        let expected_roots = app.document.root_records.len();
+        for _ in 0..20 {
+            let (loaded, lview) = store.load(&eda_path).unwrap();
+            assert_eq!(loaded.total_records(), expected_records);
+            assert_eq!(loaded.root_records.len(), expected_roots);
+            let vc = ViewCache::build(&loaded, &lview);
+            let _ly = LayoutEngine::build(&loaded, &lview, &vc);
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

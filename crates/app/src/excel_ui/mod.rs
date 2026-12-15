@@ -618,7 +618,7 @@ fn draw_import_wizard(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
                 wiz.step = ExcelImportStep::Done;
 
                 app.release_current_lock();
-                app.document = rep.document;
+                app.document = std::sync::Arc::new(rep.document);
                 app.history.clear();
                 app.view = ViewState::new();
                 app.current_path = None;

@@ -624,7 +624,7 @@ pub(super) fn draw_active_dialog(ctx: &egui::Context, app: &mut EditorApp, pal: 
                     ui.horizontal(|ui| {
                         if ui.button(&t.dialogs.restore_btn).clicked() {
                             if let Ok(Some((rdoc, rview))) = app.store.load_recovery(path) {
-                                app.document = rdoc;
+                                app.document = std::sync::Arc::new(rdoc);
                                 app.view = rview;
                                 app.rebuild_view_and_layout();
                                 app.select_first_cell();

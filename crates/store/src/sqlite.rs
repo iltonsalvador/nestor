@@ -26,8 +26,8 @@ use crate::{Store, StoreError, DOCUMENT_MODE_LOCAL, FORMAT_VERSION, SQLITE_APP_I
 use nestor_core::{
     format_duration_hms, format_time_hms, parse_duration_seconds, parse_time_seconds, CellAddress,
     CellOverride, ColumnGroup, ColumnGroupId, CustomFormatDef, CustomFormatId, Decimal, Document,
-    FieldDef, FieldId, FieldKind, Format, ListOption, NaiveDate, RecordId, RecordSubtree,
-    ScalarKind, Schema, TypeDef, TypeId, UniquePolicy, UniqueScope, Value,
+    FieldDef, FieldId, FieldKind, Format, ListOption, NaiveDate, Record, RecordId, ScalarKind,
+    Schema, TypeDef, TypeId, UniquePolicy, UniqueScope, Value,
 };
 use nestor_view::ViewState;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
@@ -539,63 +539,30 @@ impl SqliteStore {
             .validate_strict_tree()
             .map_err(|e| StoreError::CorruptedDocument(e.to_string()))?;
 
-        // Carrega todos os valores escalares agrupados por RecordId.
-        let mut values_by_rec: HashMap<RecordId, HashMap<FieldId, Value>> = HashMap::new();
-        {
-            let mut stmt = conn.prepare(
-                "SELECT record_id, field_id, value_kind, value_text, invalid_target FROM scalar_values",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                ))
-            })?;
-            for row in rows {
-                let (rid_s, fid_s, vkind, vtext, inv_target) = row?;
-                let rid = RecordId::parse_str(&rid_s)
-                    .map_err(|_| StoreError::CorruptedDocument("record_id inválido".into()))?;
-                let fid = FieldId::parse_str(&fid_s)
-                    .map_err(|_| StoreError::CorruptedDocument("field_id inválido".into()))?;
-                let val = decode_value(&vkind, &vtext, inv_target.as_deref())?;
-                values_by_rec.entry(rid).or_default().insert(fid, val);
-            }
-        }
-
         struct RawRec {
             id: RecordId,
             type_id: TypeId,
         }
         let mut roots = Vec::new();
         let mut children_map: HashMap<(RecordId, FieldId), Vec<RawRec>> = HashMap::new();
+        let mut total_rec_count = 0usize;
 
         {
             let mut stmt = conn.prepare(
                 "SELECT id, type_id, parent_id, parent_field_id FROM records ORDER BY position ASC",
             )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                ))
-            })?;
-            for row in rows {
-                let (id_s, tid_s, pid_s, pfid_s) = row?;
-                let id = RecordId::parse_str(&id_s)
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let id = RecordId::parse_str(row_str(r, 0)?)
                     .map_err(|_| StoreError::CorruptedDocument("record id inválido".into()))?;
-                let type_id = TypeId::parse_str(&tid_s)
+                let type_id = TypeId::parse_str(row_str(r, 1)?)
                     .map_err(|_| StoreError::CorruptedDocument("record type_id inválido".into()))?;
-                let parent = match (pid_s, pfid_s) {
+                let parent = match (row_opt_str(r, 2)?, row_opt_str(r, 3)?) {
                     (Some(ps), Some(fs)) => Some((
-                        RecordId::parse_str(&ps).map_err(|_| {
+                        RecordId::parse_str(ps).map_err(|_| {
                             StoreError::CorruptedDocument("parent_id inválido".into())
                         })?,
-                        FieldId::parse_str(&fs).map_err(|_| {
+                        FieldId::parse_str(fs).map_err(|_| {
                             StoreError::CorruptedDocument("parent_field_id inválido".into())
                         })?,
                     )),
@@ -606,6 +573,7 @@ impl SqliteStore {
                         ))
                     }
                 };
+                total_rec_count += 1;
                 let raw = RawRec { id, type_id };
                 if let Some(p) = parent {
                     children_map.entry(p).or_default().push(raw);
@@ -615,56 +583,66 @@ impl SqliteStore {
             }
         }
 
-        fn build_subtree(
+        let list_fields_by_type: HashMap<TypeId, Vec<FieldId>> = schema
+            .types
+            .iter()
+            .map(|(&tid, td)| (tid, td.list_fields().map(|f| f.id).collect()))
+            .collect();
+
+        fn insert_loaded_subtree(
+            doc: &mut Document,
+            list_fields_by_type: &HashMap<TypeId, Vec<FieldId>>,
             raw: RawRec,
-            schema: &Schema,
-            values_by_rec: &mut HashMap<RecordId, HashMap<FieldId, Value>>,
+            parent: Option<(RecordId, FieldId)>,
+            sibling_index: usize,
             children_map: &mut HashMap<(RecordId, FieldId), Vec<RawRec>>,
-            visited: &mut HashSet<RecordId>,
-        ) -> Result<RecordSubtree, StoreError> {
-            if !visited.insert(raw.id) {
+        ) -> Result<(), StoreError> {
+            let mut rec = Record::new(raw.id, raw.type_id, parent);
+            let mut pending_children: Vec<(FieldId, Vec<RawRec>)> = Vec::new();
+            if let Some(list_fids) = list_fields_by_type.get(&raw.type_id) {
+                for &fid in list_fids {
+                    if let Some(child_raws) = children_map.remove(&(raw.id, fid)) {
+                        let ids: Vec<RecordId> = child_raws.iter().map(|c| c.id).collect();
+                        rec.child_lists.insert(fid, ids);
+                        pending_children.push((fid, child_raws));
+                    }
+                }
+            }
+            if !doc.insert_loaded_record(rec, sibling_index) {
                 return Err(StoreError::CorruptedDocument(format!(
                     "ciclo ou RecordId duplicado em records: {}",
                     raw.id
                 )));
             }
-            let mut sub = RecordSubtree::new_empty(raw.id, raw.type_id);
-            if let Some(vals) = values_by_rec.remove(&raw.id) {
-                sub.scalar_values = vals;
-            }
-            if let Some(td) = schema.type_def(raw.type_id) {
-                for f in td.list_fields() {
-                    if let Some(child_raws) = children_map.remove(&(raw.id, f.id)) {
-                        let mut subs = Vec::with_capacity(child_raws.len());
-                        for ch in child_raws {
-                            subs.push(build_subtree(
-                                ch,
-                                schema,
-                                values_by_rec,
-                                children_map,
-                                visited,
-                            )?);
-                        }
-                        if !subs.is_empty() {
-                            sub.children.insert(f.id, subs);
-                        }
-                    }
+            for (fid, child_raws) in pending_children {
+                for (c_idx, ch) in child_raws.into_iter().enumerate() {
+                    insert_loaded_subtree(
+                        doc,
+                        list_fields_by_type,
+                        ch,
+                        Some((raw.id, fid)),
+                        c_idx,
+                        children_map,
+                    )?;
                 }
             }
-            Ok(sub)
+            Ok(())
         }
 
         let mut doc = Document::from_parts(title, schema);
-        let mut visited_recs = HashSet::new();
+        doc.reserve_records(total_rec_count);
+        doc.root_records.reserve(roots.len());
         for (idx, r) in roots.into_iter().enumerate() {
-            let sub = build_subtree(
+            let rid = r.id;
+            insert_loaded_subtree(
+                &mut doc,
+                &list_fields_by_type,
                 r,
-                &doc.schema,
-                &mut values_by_rec,
+                None,
+                idx,
                 &mut children_map,
-                &mut visited_recs,
             )?;
-            doc.insert_subtree_at(None, idx, sub);
+            doc.root_records.push(rid);
         }
         if !children_map.is_empty() {
             return Err(StoreError::CorruptedDocument(format!(
@@ -672,11 +650,30 @@ impl SqliteStore {
                 children_map.len()
             )));
         }
-        if !values_by_rec.is_empty() {
-            return Err(StoreError::CorruptedDocument(format!(
-                "valores escalares órfãos detectados ({} registro(s))",
-                values_by_rec.len()
-            )));
+        drop(children_map);
+
+        // Carrega todos os valores escalares em streaming direto no `Record` sem mapa intermediário.
+        {
+            let mut stmt = conn.prepare(
+                "SELECT record_id, field_id, value_kind, value_text, invalid_target FROM scalar_values",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let rid = RecordId::parse_str(row_str(r, 0)?)
+                    .map_err(|_| StoreError::CorruptedDocument("record_id inválido".into()))?;
+                let fid = FieldId::parse_str(row_str(r, 1)?)
+                    .map_err(|_| StoreError::CorruptedDocument("field_id inválido".into()))?;
+                let vkind = row_str(r, 2)?;
+                let vtext = row_str(r, 3)?;
+                let inv_target = row_opt_str(r, 4)?;
+                let val = decode_value(vkind, vtext, inv_target)?;
+                let Some(rec) = doc.record_mut(rid) else {
+                    return Err(StoreError::CorruptedDocument(
+                        "valores escalares órfãos detectados (registro inexistente)".into(),
+                    ));
+                };
+                rec.set_scalar(fid, val);
+            }
         }
 
         // Formatos de célula
@@ -820,9 +817,23 @@ impl SqliteStore {
             }
         }
 
-        doc.refresh_sibling_indices();
         Ok((doc, view))
     }
+}
+
+fn row_str<'a>(r: &'a rusqlite::Row<'_>, idx: usize) -> Result<&'a str, rusqlite::Error> {
+    r.get_ref(idx)?.as_str().map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Text, Box::new(e))
+    })
+}
+
+fn row_opt_str<'a>(
+    r: &'a rusqlite::Row<'_>,
+    idx: usize,
+) -> Result<Option<&'a str>, rusqlite::Error> {
+    r.get_ref(idx)?.as_str_or_null().map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Text, Box::new(e))
+    })
 }
 
 impl Store for SqliteStore {
@@ -1248,7 +1259,9 @@ mod tests {
     use super::*;
     use crate::{detect_sync_or_network_path, DocumentLock};
     use nestor_core::synthetic::build_demo_document;
-    use nestor_core::{CellAddress, CellOverride, DataOp, Operation, ScalarKind, UndoHistory};
+    use nestor_core::{
+        CellAddress, CellOverride, DataOp, Operation, RecordSubtree, ScalarKind, UndoHistory,
+    };
     use nestor_view::{AggKind, SortDirection};
     use std::time::{SystemTime, UNIX_EPOCH};
 
