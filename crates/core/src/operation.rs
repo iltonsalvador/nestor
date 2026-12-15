@@ -199,6 +199,9 @@ pub struct ChangeInvalidation {
     pub touched_records: Vec<RecordId>,
     pub touched_fields: Vec<FieldId>,
     pub touched_collections: Vec<(Option<RecordId>, FieldId)>,
+    pub inserted_records: Vec<(TypeId, RecordId)>,
+    pub removed_records: Vec<(TypeId, RecordId)>,
+    pub touched_root_index: Option<usize>,
 }
 
 impl ChangeInvalidation {
@@ -217,5 +220,11 @@ impl ChangeInvalidation {
         self.touched_records.extend(other.touched_records);
         self.touched_fields.extend(other.touched_fields);
         self.touched_collections.extend(other.touched_collections);
+        self.inserted_records.extend(other.inserted_records);
+        self.removed_records.extend(other.removed_records);
+        self.touched_root_index = match (self.touched_root_index, other.touched_root_index) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
     }
 }

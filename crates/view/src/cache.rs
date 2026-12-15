@@ -541,9 +541,46 @@ impl ViewCache {
         let needs_filter_or_sort = all_touched_fields.iter().any(|fid| {
             view.filters.get(fid).is_some_and(|f| !f.is_noop())
                 || view.sorts.values().any(|s| s.field_id == *fid)
-        }) || !inv.touched_collections.is_empty();
+        }) || !inv.touched_collections.is_empty()
+            || !inv.inserted_records.is_empty()
+            || !inv.removed_records.is_empty()
+            || inv.touched_root_index.is_some();
 
         let mut visibility_changed_roots: Vec<RecordId> = Vec::new();
+        let mut removed_roots: Vec<RecordId> = Vec::new();
+        if !inv.removed_records.is_empty() {
+            for &(rem_tid, rem_id) in &inv.removed_records {
+                for &agg_fid in view.aggregations.keys() {
+                    self.subtotals.remove(&(rem_id, agg_fid));
+                }
+                if !self.visible_children.is_empty() {
+                    if let Some(td) = doc.schema.type_def(rem_tid) {
+                        for lf in td.list_fields() {
+                            self.visible_children.remove(&(rem_id, lf.id));
+                        }
+                    }
+                }
+                if rem_tid == doc.schema.root_type {
+                    if let Some(prev) = self.root_hidden_counts.remove(&rem_id) {
+                        for (tid, cnt) in prev {
+                            if let Some(entry) = self.hidden_counts.get_mut(&tid) {
+                                *entry = entry.saturating_sub(cnt);
+                                if *entry == 0 {
+                                    self.hidden_counts.remove(&tid);
+                                }
+                            }
+                        }
+                    }
+                    if self.visible_root_set.remove(&rem_id) {
+                        self.visible_roots.retain(|id| *id != rem_id);
+                        report.roots_changed = true;
+                        visibility_changed_roots.push(rem_id);
+                    }
+                    removed_roots.push(rem_id);
+                }
+            }
+        }
+
         if needs_filter_or_sort {
             let mut roots_to_refresh: HashSet<RecordId> = HashSet::new();
             for &rid in &inv.touched_records {
@@ -559,7 +596,7 @@ impl ViewCache {
                 }
             }
 
-            if roots_to_refresh.is_empty() {
+            if roots_to_refresh.is_empty() && inv.removed_records.is_empty() {
                 self.rebuild(doc, view);
                 return ViewChangeReport {
                     roots_changed: true,
@@ -573,57 +610,64 @@ impl ViewCache {
                 && doc.cell_overrides.is_empty()
                 && root_sort.is_none_or(|s| !self.eval_cache.is_calculated_field(s.field_id));
 
-            let filter_ctx =
-                FilterContext::build(doc, view, &self.eval_cache, &self.active_filter_types, None);
-            let mut local_hidden_buf: Vec<(TypeId, usize)> = Vec::with_capacity(4);
-            for &root_id in &roots_to_refresh {
-                self.clear_subtree_entries(doc, root_id, &view.aggregations);
-                let visible = self.eval_root_with_hidden_tracking(
+            if !roots_to_refresh.is_empty() {
+                let filter_ctx = FilterContext::build(
                     doc,
                     view,
-                    root_id,
-                    &filter_ctx,
-                    &mut local_hidden_buf,
+                    &self.eval_cache,
+                    &self.active_filter_types,
+                    None,
                 );
-                let currently_in_roots = self.visible_root_set.contains(&root_id);
-                if visible && !currently_in_roots {
-                    if can_incremental_root_pos {
-                        let insert_idx = if let Some(sort) = root_sort {
-                            self.visible_roots.partition_point(|&other| {
-                                cmp_records_direct(doc, other, root_id, sort).is_lt()
-                            })
-                        } else {
-                            let target_pos = doc
-                                .record_position_in_parent(root_id)
-                                .map(|(_, i)| i)
-                                .unwrap_or(usize::MAX);
-                            self.visible_roots.partition_point(|&other| {
-                                doc.record_position_in_parent(other)
+                let mut local_hidden_buf: Vec<(TypeId, usize)> = Vec::with_capacity(4);
+                for &root_id in &roots_to_refresh {
+                    self.clear_subtree_entries(doc, root_id, &view.aggregations);
+                    let visible = self.eval_root_with_hidden_tracking(
+                        doc,
+                        view,
+                        root_id,
+                        &filter_ctx,
+                        &mut local_hidden_buf,
+                    );
+                    let currently_in_roots = self.visible_root_set.contains(&root_id);
+                    if visible && !currently_in_roots {
+                        if can_incremental_root_pos {
+                            let insert_idx = if let Some(sort) = root_sort {
+                                self.visible_roots.partition_point(|&other| {
+                                    cmp_records_direct(doc, other, root_id, sort).is_lt()
+                                })
+                            } else {
+                                let target_pos = doc
+                                    .record_position_in_parent(root_id)
                                     .map(|(_, i)| i)
-                                    .unwrap_or(usize::MAX)
-                                    < target_pos
-                            })
-                        };
-                        self.visible_roots.insert(insert_idx, root_id);
-                        self.visible_root_set.insert(root_id);
+                                    .unwrap_or(usize::MAX);
+                                self.visible_roots.partition_point(|&other| {
+                                    doc.record_position_in_parent(other)
+                                        .map(|(_, i)| i)
+                                        .unwrap_or(usize::MAX)
+                                        < target_pos
+                                })
+                            };
+                            self.visible_roots.insert(insert_idx, root_id);
+                            self.visible_root_set.insert(root_id);
+                            report.roots_changed = true;
+                            visibility_changed_roots.push(root_id);
+                        } else {
+                            // Recoloca em ordem canônica quando volta a ficar visível com fórmula calculada no sort.
+                            self.rebuild(doc, view);
+                            return ViewChangeReport {
+                                roots_changed: true,
+                                roots_reordered_only: false,
+                                affected_roots: Vec::new(),
+                            };
+                        }
+                    } else if !visible && currently_in_roots {
+                        self.visible_roots.retain(|id| *id != root_id);
+                        self.visible_root_set.remove(&root_id);
                         report.roots_changed = true;
                         visibility_changed_roots.push(root_id);
-                    } else {
-                        // Recoloca em ordem canônica quando volta a ficar visível com fórmula calculada no sort.
-                        self.rebuild(doc, view);
-                        return ViewChangeReport {
-                            roots_changed: true,
-                            roots_reordered_only: false,
-                            affected_roots: Vec::new(),
-                        };
+                    } else if visible {
+                        report.affected_roots.push(root_id);
                     }
-                } else if !visible && currently_in_roots {
-                    self.visible_roots.retain(|id| *id != root_id);
-                    self.visible_root_set.remove(&root_id);
-                    report.roots_changed = true;
-                    visibility_changed_roots.push(root_id);
-                } else if visible {
-                    report.affected_roots.push(root_id);
                 }
             }
             self.eval_cache.invalidate_visible_dependents();
@@ -723,6 +767,7 @@ impl ViewCache {
                 .iter()
                 .any(|fid| view.aggregations.get(fid).is_some_and(|v| !v.is_empty()))
                 || !inv.touched_collections.is_empty()
+                || !removed_roots.is_empty()
                 || report.roots_changed
                 || !report.affected_roots.is_empty();
             if agg_touched {
@@ -744,6 +789,9 @@ impl ViewCache {
                     touched_roots.insert(root_id);
                 }
                 for &root_id in &visibility_changed_roots {
+                    touched_roots.insert(root_id);
+                }
+                for &root_id in &removed_roots {
                     touched_roots.insert(root_id);
                 }
 

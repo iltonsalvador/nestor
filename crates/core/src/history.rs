@@ -486,6 +486,15 @@ fn validate_all_enforced_uniqueness(doc: &Document) -> Result<(), OperationError
     Ok(())
 }
 
+fn collect_subtree_typed_ids(sub: &RecordSubtree, out: &mut Vec<(TypeId, RecordId)>) {
+    out.push((sub.type_id, sub.id));
+    for children in sub.children.values() {
+        for ch in children {
+            collect_subtree_typed_ids(ch, out);
+        }
+    }
+}
+
 fn apply_data_forward(
     doc: &mut Document,
     op: &DataOp,
@@ -508,11 +517,17 @@ fn apply_data_forward(
                 check_subtree_uniqueness(doc, record, None, &mut intra_seen)?;
             }
             let id = record.id;
+            let clamped_idx = (*index).min(doc.root_records.len());
+            let mut inserted_records = Vec::new();
+            collect_subtree_typed_ids(record, &mut inserted_records);
             doc.insert_subtree_at(None, *index, record.clone());
             Ok((
                 InverseAction::DeleteInsertedRecord { record_id: id },
                 ChangeInvalidation {
-                    full_rebuild: true,
+                    full_rebuild: false,
+                    touched_records: vec![id],
+                    inserted_records,
+                    touched_root_index: Some(clamped_idx),
                     ..Default::default()
                 },
             ))
@@ -536,6 +551,8 @@ fn apply_data_forward(
                 check_subtree_uniqueness(doc, record, Some(*parent_id), &mut intra_seen)?;
             }
             let id = record.id;
+            let mut inserted_records = Vec::new();
+            collect_subtree_typed_ids(record, &mut inserted_records);
             doc.insert_subtree_at(
                 Some((*parent_id, *collection_field)),
                 *index,
@@ -546,6 +563,7 @@ fn apply_data_forward(
                 ChangeInvalidation {
                     touched_records: vec![*parent_id, id],
                     touched_collections: vec![(Some(*parent_id), *collection_field)],
+                    inserted_records,
                     ..Default::default()
                 },
             ))
@@ -556,6 +574,13 @@ fn apply_data_forward(
             let (parent, index, subtree) = doc
                 .remove_subtree(*record_id)
                 .ok_or(OperationError::RecordNotFound(*record_id))?;
+            let mut removed_records = Vec::new();
+            collect_subtree_typed_ids(&subtree, &mut removed_records);
+            let touched_root_index = parent.is_none().then_some(index);
+            let touched_records = match parent {
+                Some((p, _)) => vec![p],
+                None => vec![*record_id],
+            };
             Ok((
                 InverseAction::ReinsertRemovedSubtree {
                     parent,
@@ -565,11 +590,13 @@ fn apply_data_forward(
                     saved_cell_overrides: overrides,
                 },
                 ChangeInvalidation {
-                    full_rebuild: parent.is_none(),
-                    touched_records: parent.map(|(p, _)| vec![p]).unwrap_or_default(),
+                    full_rebuild: false,
+                    touched_records,
                     touched_collections: parent
                         .map(|(p, f)| vec![(Some(p), f)])
                         .unwrap_or_default(),
+                    removed_records,
+                    touched_root_index,
                     ..Default::default()
                 },
             ))
@@ -587,6 +614,8 @@ fn apply_data_forward(
             let (parent, index, subtree) = doc
                 .remove_subtree(*record_id)
                 .ok_or(OperationError::RecordNotFound(*record_id))?;
+            let mut removed_records = Vec::new();
+            collect_subtree_typed_ids(&subtree, &mut removed_records);
             Ok((
                 InverseAction::ReinsertRemovedSubtree {
                     parent,
@@ -598,6 +627,7 @@ fn apply_data_forward(
                 ChangeInvalidation {
                     touched_records: vec![*parent_id],
                     touched_collections: vec![(Some(*parent_id), *collection_field)],
+                    removed_records,
                     ..Default::default()
                 },
             ))
@@ -1675,12 +1705,22 @@ fn apply_inverse(
             })
         }
         InverseAction::DeleteInsertedRecord { record_id } => {
-            let parent = doc.record(*record_id).and_then(|r| r.parent);
-            doc.remove_subtree(*record_id);
+            let Some((parent, index, subtree)) = doc.remove_subtree(*record_id) else {
+                return Ok(ChangeInvalidation::default());
+            };
+            let mut removed_records = Vec::new();
+            collect_subtree_typed_ids(&subtree, &mut removed_records);
+            let touched_root_index = parent.is_none().then_some(index);
+            let touched_records = match parent {
+                Some((p, _)) => vec![p],
+                None => vec![*record_id],
+            };
             Ok(ChangeInvalidation {
-                full_rebuild: parent.is_none(),
-                touched_records: parent.map(|(p, _)| vec![p]).unwrap_or_default(),
+                full_rebuild: false,
+                touched_records,
                 touched_collections: parent.map(|(p, f)| vec![(Some(p), f)]).unwrap_or_default(),
+                removed_records,
+                touched_root_index,
                 ..Default::default()
             })
         }
@@ -1691,6 +1731,11 @@ fn apply_inverse(
             saved_cell_formats,
             saved_cell_overrides,
         } => {
+            let clamped_root_idx = parent
+                .is_none()
+                .then(|| (*index).min(doc.root_records.len()));
+            let mut inserted_records = Vec::new();
+            collect_subtree_typed_ids(subtree, &mut inserted_records);
             doc.insert_subtree_at(*parent, *index, subtree.clone());
             for (addr, fmt) in saved_cell_formats {
                 doc.cell_formats.insert(*addr, fmt.clone());
@@ -1698,10 +1743,16 @@ fn apply_inverse(
             for (addr, ovr) in saved_cell_overrides {
                 doc.cell_overrides.insert(*addr, ovr.clone());
             }
+            let touched_records = match parent {
+                Some((p, _)) => vec![*p, subtree.id],
+                None => vec![subtree.id],
+            };
             Ok(ChangeInvalidation {
-                full_rebuild: parent.is_none(),
-                touched_records: parent.map(|(p, _)| vec![p]).unwrap_or_default(),
+                full_rebuild: false,
+                touched_records,
                 touched_collections: parent.map(|(p, f)| vec![(Some(p), f)]).unwrap_or_default(),
+                inserted_records,
+                touched_root_index: clamped_root_idx,
                 ..Default::default()
             })
         }

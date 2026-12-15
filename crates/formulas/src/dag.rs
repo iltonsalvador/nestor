@@ -32,6 +32,7 @@ pub struct ColumnMeta {
     pub deps: HashSet<FieldId>,
     pub uses_visible_scope: bool,
     pub uses_sibling_position: bool,
+    pub uses_sibling_count: bool,
     pub is_volatile: bool,
     pub all_blocks: HashSet<TypeId>,
     pub same_parent_blocks: HashSet<TypeId>,
@@ -104,6 +105,7 @@ impl DependencyGraph {
                     entry.deps.extend(m.deps);
                     entry.uses_visible_scope |= m.uses_visible_scope;
                     entry.uses_sibling_position |= m.uses_sibling_position;
+                    entry.uses_sibling_count |= m.uses_sibling_count;
                     entry.is_volatile |= m.is_volatile;
                     entry.all_blocks.extend(m.all_blocks);
                     entry.same_parent_blocks.extend(m.same_parent_blocks);
@@ -298,6 +300,7 @@ fn walk_expr(expr: &CompiledExpr, context_type: TypeId, schema: &Schema, meta: &
             let fm = func_meta(*func);
             meta.uses_visible_scope |= fm.uses_visible_scope;
             meta.uses_sibling_position |= fm.uses_sibling_position;
+            meta.uses_sibling_count |= *func == crate::catalog::FuncId::Siblings;
             meta.is_volatile |= fm.is_volatile;
             if *func == crate::catalog::FuncId::RunningSum {
                 meta.uses_sibling_position = true;
