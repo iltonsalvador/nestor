@@ -209,7 +209,7 @@ struct KeyBucket {
 /// Índice invertido incremental mantido por delta de edição/inserção/exclusão (`[E02]`).
 #[derive(Clone, Debug, Default)]
 struct DeltaLookupIndex {
-    by_key: HashMap<IndexKey, KeyBucket>,
+    by_key: FastMap<IndexKey, KeyBucket>,
     by_record: FastMap<RecordId, Option<IndexKey>>,
     dirty_records: FastSet<RecordId>,
     order_dirty: bool,
@@ -367,12 +367,14 @@ struct EvalCacheState {
     dag: DependencyGraph,
     schema_built: bool,
     last_is_en: Option<bool>,
-    column_exprs: HashMap<FieldId, (TypeId, String, Arc<CompiledExpr>)>,
+    column_exprs: FastMap<FieldId, (TypeId, String, Arc<CompiledExpr>)>,
+    /// Colunas puras `=BUSCAR([campo]; TUDO(T[chave]); TUDO(T[res]))` elegíveis a invalidação por chave (`[E02]`).
+    pure_all_lookups: FastMap<FieldId, (TypeId, FieldId, TypeId, FieldId, FieldId)>,
     override_exprs: HashMap<CellAddress, (TypeId, String, Arc<CompiledExpr>)>,
     override_addrs: HashSet<CellAddress>,
     values: FastMap<CellAddress, EvalValue>,
     records_by_type: HashMap<TypeId, Arc<Vec<RecordId>>>,
-    lookup_indexes: HashMap<(TypeId, FieldId), DeltaLookupIndex>,
+    lookup_indexes: FastMap<(TypeId, FieldId), DeltaLookupIndex>,
     all_agg_cache: HashMap<(FuncId, TypeId, FieldId), EvalValue>,
     running_sum_cache: HashMap<(ParentScopeKey, FieldId), RunningSumPrefix>,
     eval_stack: Vec<CellAddress>,
@@ -387,12 +389,13 @@ impl Default for EvalCacheState {
             dag: DependencyGraph::default(),
             schema_built: false,
             last_is_en: None,
-            column_exprs: HashMap::new(),
+            column_exprs: FastMap::default(),
+            pure_all_lookups: FastMap::default(),
             override_exprs: HashMap::new(),
             override_addrs: HashSet::new(),
             values: FastMap::default(),
             records_by_type: HashMap::new(),
-            lookup_indexes: HashMap::new(),
+            lookup_indexes: FastMap::default(),
             all_agg_cache: HashMap::new(),
             running_sum_cache: HashMap::new(),
             eval_stack: Vec::with_capacity(16),
@@ -432,6 +435,7 @@ impl EvalCache {
         let mut st = self.inner.write().unwrap_or_else(|e| e.into_inner());
         st.dag = DependencyGraph::from_document(doc);
         st.column_exprs.clear();
+        st.pure_all_lookups.clear();
         for (tid, td) in &doc.schema.types {
             for f in td.scalar_fields() {
                 if let Some(canon) = &f.formula {
@@ -439,6 +443,27 @@ impl EvalCache {
                         .ok()
                         .and_then(|p| compile_parsed_expr(&p, *tid, &doc.schema).ok())
                         .unwrap_or(CompiledExpr::Error(FormulaError::Value));
+                    if let CompiledExpr::Call {
+                        func: FuncId::Lookup,
+                        args,
+                    } = &expr
+                    {
+                        if args.len() == 3 {
+                            if let (
+                                CompiledExpr::Ref(FieldRef::SameRow(needle_fid)),
+                                Some((key_tid, key_fid)),
+                                Some((res_tid, res_fid)),
+                            ) = (&args[0], all_expr_ids(&args[1]), all_expr_ids(&args[2]))
+                            {
+                                if key_tid == res_tid {
+                                    st.pure_all_lookups.insert(
+                                        f.id,
+                                        (*tid, *needle_fid, key_tid, key_fid, res_fid),
+                                    );
+                                }
+                            }
+                        }
+                    }
                     st.column_exprs
                         .insert(f.id, (*tid, canon.clone(), Arc::new(expr)));
                 }
@@ -833,6 +858,180 @@ impl EvalCache {
                 .iter()
                 .any(|a| affected_set.contains(&a.field_id));
 
+        let structural_collection_change = !inv.touched_collections.is_empty()
+            || inv.touched_root_index.is_some()
+            || !inv.inserted_records.is_empty()
+            || !inv.removed_records.is_empty();
+
+        // Identifica colunas `=BUSCAR([campo]; TUDO(T[chave]); TUDO(T[res]))` elegíveis à invalidação
+        // seletiva apenas dos registros afetados e das chaves cujo primeiro representante mudou (`[E02]`).
+        let mut selective_lookup_evictions: Vec<(Vec<FieldId>, FastSet<RecordId>)> = Vec::new();
+        let mut selective_lookup_fields: FastSet<FieldId> = FastSet::default();
+        let non_selective_global_seeds: Vec<FieldId> = st
+            .dag
+            .meta
+            .iter()
+            .filter(|(fid, m)| !m.all_blocks.is_empty() && !st.pure_all_lookups.contains_key(fid))
+            .map(|(fid, _)| *fid)
+            .collect();
+        let mut non_selective_global_fids: FastSet<FieldId> =
+            non_selective_global_seeds.iter().copied().collect();
+        for dep in st.dag.transitive_dependents(&non_selective_global_seeds) {
+            non_selective_global_fids.insert(dep);
+        }
+
+        if !structural_collection_change
+            && !overrides_touched
+            && !has_override_descendant
+            && touched_ancestors.len() <= 64
+        {
+            let mut lower_scratch: FastMap<String, Arc<str>> = FastMap::default();
+            for (&lookup_fid, &(col_tid, needle_fid, target_tid, key_fid, res_fid)) in
+                &st.pure_all_lookups
+            {
+                if !affected_set.contains(&lookup_fid)
+                    || selective_lookup_fields.contains(&lookup_fid)
+                {
+                    continue;
+                }
+                let key_changed = affected_set.contains(&key_fid);
+                let res_changed = affected_set.contains(&res_fid);
+                if (key_changed || res_changed) && (col_tid != target_tid || needle_fid != key_fid)
+                {
+                    continue;
+                }
+                if non_selective_global_fids.contains(&needle_fid)
+                    || same_parent_fids.contains(&needle_fid)
+                    || sibling_pos_fids.contains(&needle_fid)
+                    || sibling_count_fids.contains(&needle_fid)
+                    || descendant_dependent_fids.contains(&needle_fid)
+                {
+                    continue;
+                }
+                if key_changed
+                    && (st.column_exprs.contains_key(&key_fid)
+                        || non_selective_global_fids.contains(&key_fid)
+                        || same_parent_fids.contains(&key_fid)
+                        || sibling_pos_fids.contains(&key_fid)
+                        || sibling_count_fids.contains(&key_fid)
+                        || descendant_dependent_fids.contains(&key_fid))
+                {
+                    continue;
+                }
+                if res_changed
+                    && (non_selective_global_fids.contains(&res_fid)
+                        || same_parent_fids.contains(&res_fid)
+                        || sibling_pos_fids.contains(&res_fid)
+                        || sibling_count_fids.contains(&res_fid)
+                        || descendant_dependent_fids.contains(&res_fid))
+                {
+                    continue;
+                }
+                if st.override_addrs.iter().any(|a| {
+                    a.field_id == needle_fid || a.field_id == key_fid || a.field_id == res_fid
+                }) {
+                    continue;
+                }
+                let trans_deps = st.dag.transitive_dependents(&[lookup_fid]);
+                let deps_compatible = trans_deps.iter().all(|dep| {
+                    st.column_exprs
+                        .get(dep)
+                        .is_some_and(|(dt, _, _)| *dt == col_tid)
+                        && !non_selective_global_fids.contains(dep)
+                        && !same_parent_fids.contains(dep)
+                        && !sibling_pos_fids.contains(dep)
+                        && !sibling_count_fids.contains(dep)
+                        && !descendant_dependent_fids.contains(dep)
+                });
+                if !deps_compatible {
+                    continue;
+                }
+
+                let mut evict_rids: FastSet<RecordId> = FastSet::default();
+                for &rid in &touched_ancestors {
+                    if doc.record(rid).is_some_and(|r| r.type_id == col_tid) {
+                        evict_rids.insert(rid);
+                    }
+                }
+
+                if key_changed || res_changed {
+                    let Some(idx) = st.lookup_indexes.get(&(target_tid, key_fid)) else {
+                        continue;
+                    };
+                    if idx.order_dirty || !idx.dirty_records.is_empty() {
+                        continue;
+                    }
+                    let mut dirty_keys: Vec<IndexKey> = Vec::new();
+                    let mut override_bail = false;
+                    for &rid in &touched_ancestors {
+                        let Some(rec) = doc.record(rid) else {
+                            continue;
+                        };
+                        if rec.type_id != target_tid {
+                            continue;
+                        }
+                        if key_changed {
+                            if doc
+                                .cell_overrides
+                                .contains_key(&CellAddress::new(rid, key_fid))
+                            {
+                                override_bail = true;
+                                break;
+                            }
+                            if let Some(Some(old_k)) = idx.by_record.get(&rid) {
+                                let affects_old = idx.by_key.get(old_k).is_none_or(|b| {
+                                    b.cached_first.is_none() || b.cached_first == Some(rid)
+                                });
+                                if affects_old {
+                                    dirty_keys.push(old_k.clone());
+                                }
+                            }
+                            if let Some(new_k) = IndexKey::from_core_value(
+                                doc.cell_value(CellAddress::new(rid, key_fid)),
+                                &mut lower_scratch,
+                            ) {
+                                let affects_new = idx.by_key.get(&new_k).is_none_or(|b| {
+                                    b.cached_first.is_none_or(|first| {
+                                        !cmp_phys_order(doc, first, rid).is_lt()
+                                    })
+                                });
+                                if affects_new {
+                                    dirty_keys.push(new_k);
+                                }
+                            }
+                        } else if res_changed {
+                            if let Some(Some(cur_k)) = idx.by_record.get(&rid) {
+                                let affects_cur = idx.by_key.get(cur_k).is_none_or(|b| {
+                                    b.cached_first.is_none() || b.cached_first == Some(rid)
+                                });
+                                if affects_cur {
+                                    dirty_keys.push(cur_k.clone());
+                                }
+                            }
+                        }
+                    }
+                    if override_bail {
+                        continue;
+                    }
+                    for dk in dirty_keys {
+                        if let Some(bucket) = idx.by_key.get(&dk) {
+                            evict_rids.extend(bucket.members.iter().copied());
+                        }
+                    }
+                }
+
+                let mut fields = Vec::with_capacity(1 + trans_deps.len());
+                fields.push(lookup_fid);
+                selective_lookup_fields.insert(lookup_fid);
+                for dep in trans_deps {
+                    if selective_lookup_fields.insert(dep) {
+                        fields.push(dep);
+                    }
+                }
+                selective_lookup_evictions.push((fields, evict_rids));
+            }
+        }
+
         // Atualiza `lookup_indexes` apenas por delta (ou descarta só se o campo chave depender de escopo global/posicional/ancestral) (`[E02]`).
         st.lookup_indexes.retain(|&(_, kfid), _| {
             if overrides_touched && (affected_set.contains(&kfid) || global_fids.contains(&kfid)) {
@@ -867,11 +1066,6 @@ impl EvalCache {
                 }
             }
         }
-
-        let structural_collection_change = !inv.touched_collections.is_empty()
-            || inv.touched_root_index.is_some()
-            || !inv.inserted_records.is_empty()
-            || !inv.removed_records.is_empty();
 
         if !overrides_touched
             && (!affected_set.is_empty()
@@ -923,9 +1117,10 @@ impl EvalCache {
         }
 
         let affected_global_or_desc = has_override_descendant
-            || affected_set
-                .iter()
-                .any(|fid| global_fids.contains(fid) || descendant_dependent_fids.contains(fid));
+            || affected_set.iter().any(|fid| {
+                !selective_lookup_fields.contains(fid)
+                    && (global_fids.contains(fid) || descendant_dependent_fids.contains(fid))
+            });
         let affected_sibling_fids: Vec<FieldId> = affected_set
             .iter()
             .copied()
@@ -963,7 +1158,9 @@ impl EvalCache {
         if small_direct_removal.is_some() {
             for &rid in &touched_ancestors {
                 for &fid in &affected_set {
-                    st.values.remove(&CellAddress::new(rid, fid));
+                    if !selective_lookup_fields.contains(&fid) {
+                        st.values.remove(&CellAddress::new(rid, fid));
+                    }
                 }
             }
             if !affected_sibling_fids.is_empty() {
@@ -986,10 +1183,28 @@ impl EvalCache {
                     }
                 }
             }
+            for (fields, evict_rids) in &selective_lookup_evictions {
+                for &rid in evict_rids {
+                    for &fid in fields {
+                        st.values.remove(&CellAddress::new(rid, fid));
+                    }
+                }
+            }
         } else {
+            let mut selective_by_field: FastMap<FieldId, usize> = FastMap::default();
+            for (group_idx, (fields, _)) in selective_lookup_evictions.iter().enumerate() {
+                for &fid in fields {
+                    selective_by_field.insert(fid, group_idx);
+                }
+            }
             st.values.retain(|addr, _| {
                 if !affected_set.contains(&addr.field_id) {
                     return true;
+                }
+                if let Some(&group_idx) = selective_by_field.get(&addr.field_id) {
+                    return !selective_lookup_evictions[group_idx]
+                        .1
+                        .contains(&addr.record_id);
                 }
                 if has_override_descendant
                     || global_fids.contains(&addr.field_id)
@@ -1576,16 +1791,14 @@ fn ensure_lookup_index(
     let pair = (target_type, key_field);
     if !st.lookup_indexes.contains_key(&pair) {
         let rids = ensure_records_by_type(st, doc, target_type);
-        let mut idx = DeltaLookupIndex {
-            by_key: HashMap::with_capacity(rids.len().min(4096)),
+        let mut temp_idx = DeltaLookupIndex {
+            by_key: FastMap::with_capacity_and_hasher(rids.len().min(4096), Default::default()),
             by_record: FastMap::with_capacity_and_hasher(rids.len(), Default::default()),
             dirty_records: FastSet::default(),
             order_dirty: false,
             lower_cache: FastMap::default(),
             raw_text_first: FastMap::default(),
         };
-        let mut temp_idx = DeltaLookupIndex::default();
-        std::mem::swap(&mut temp_idx, &mut idx);
         for &rid in rids.iter() {
             let val = eval_cell_inner(
                 st,
@@ -3800,8 +4013,11 @@ mod tests {
         verify_all(&doc, &cache);
         assert!(cache.has_lookup_index(root_tid, cli_fid));
 
-        // 1. Edita a 1ª ocorrência de "Alfa" (r1) -> r2/r4 deve assumir como 1ª ocorrência sem destruir o índice.
+        // 1. Edita a 1ª ocorrência de "Alfa" (r1) -> r2/r4 deve assumir como 1ª ocorrência sem destruir o índice,
+        // enquanto chaves não afetadas (ex.: "Gama" em pos 3) preservam seu valor já cacheado em BUSCAR.
         let r1 = doc.root_records[1];
+        let untouched_gama_rid = doc.root_records[3]; // clients[3] == "Gama"
+        assert!(cache.has_cached_value(&CellAddress::new(untouched_gama_rid, busca_fid)));
         let inv1 = hist
             .apply(
                 &mut doc,
@@ -3817,6 +4033,30 @@ mod tests {
             cache.has_lookup_index(root_tid, cli_fid),
             "índice de BUSCAR(TUDO) deve ser mantido por delta após edição"
         );
+        assert!(
+            cache.has_cached_value(&CellAddress::new(untouched_gama_rid, busca_fid)),
+            "BUSCAR(TUDO) de chave não afetada ('Gama') deve permanecer cacheado após editar 'Alfa'"
+        );
+        verify_all(&doc, &cache);
+
+        // 1b. Editar Valor de uma ocorrência não-primeira de "Gama" (pos 7) NÃO deve invalidar outras chaves nem outros "Gama".
+        let second_gama_rid = doc.root_records[7];
+        let untouched_beta_rid = doc.root_records[6]; // clients[6] == "Beta"
+        assert!(cache.has_cached_value(&CellAddress::new(untouched_gama_rid, busca_fid)));
+        assert!(cache.has_cached_value(&CellAddress::new(untouched_beta_rid, busca_fid)));
+        let inv1b = hist
+            .apply(
+                &mut doc,
+                Operation::Data(DataOp::SetCellValue {
+                    address: CellAddress::new(second_gama_rid, val_fid),
+                    value: Value::Number(Decimal::from_i64(555)),
+                }),
+                "edit non-first val",
+            )
+            .unwrap();
+        cache.invalidate_on_change(&doc, &inv1b);
+        assert!(cache.has_cached_value(&CellAddress::new(untouched_gama_rid, busca_fid)));
+        assert!(cache.has_cached_value(&CellAddress::new(untouched_beta_rid, busca_fid)));
         verify_all(&doc, &cache);
 
         // 2. Edita valor na posição 5 (ACUMULADO + SOMASE + BUSCAR)
