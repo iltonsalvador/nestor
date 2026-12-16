@@ -153,6 +153,28 @@ pub struct AggStream {
 
 impl AggStream {
     #[must_use]
+    pub fn from_flags(
+        need_sum_or_avg: bool,
+        need_min: bool,
+        need_max: bool,
+        need_distinct: bool,
+    ) -> Self {
+        Self {
+            need_sum_or_avg,
+            need_min,
+            need_max,
+            need_distinct,
+            count: 0,
+            sum: Decimal::ZERO,
+            num_count: 0,
+            overflowed: false,
+            min: None,
+            max: None,
+            distinct: HashSet::new(),
+        }
+    }
+
+    #[must_use]
     pub fn new(kinds: &[AggKind]) -> Self {
         let mut need_sum_or_avg = false;
         let mut need_min = false;
@@ -167,19 +189,7 @@ impl AggStream {
                 AggKind::Distinct => need_distinct = true,
             }
         }
-        Self {
-            need_sum_or_avg,
-            need_min,
-            need_max,
-            need_distinct,
-            count: 0,
-            sum: Decimal::ZERO,
-            num_count: 0,
-            overflowed: false,
-            min: None,
-            max: None,
-            distinct: HashSet::new(),
-        }
+        Self::from_flags(need_sum_or_avg, need_min, need_max, need_distinct)
     }
 
     #[must_use]

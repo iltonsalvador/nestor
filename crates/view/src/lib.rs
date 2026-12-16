@@ -34,6 +34,41 @@ pub use sort::{sort_record_ids, sort_record_ids_with, BlockSort, SortDirection};
 use nestor_core::{CellAddress, ColumnGroupId, FieldId, RecordId, Schema, TypeId};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// Hasher rápido sem dependências externas para chaves inteiras internas (`RecordId`, `FieldId`, `TypeId`).
+#[derive(Clone, Debug, Default)]
+pub struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ (b as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u128(&mut self, i: u128) {
+        let lo = i as u64;
+        let hi = (i >> 64) as u64;
+        self.write_u64(lo);
+        self.write_u64(hi);
+    }
+}
+
+pub type ViewHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+pub type ViewHashSet<K> = HashSet<K, BuildHasherDefault<FastHasher>>;
 
 /// Intervalo retangular de células (âncora e foco).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

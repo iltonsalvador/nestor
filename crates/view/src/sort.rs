@@ -20,11 +20,13 @@
 //! Reordena apenas os `RecordId` visíveis no `ViewCache` sem alterar a ordem física
 //! persistida em `Document`, mantendo erros ao fim e células vazias sempre por último.
 
+use crate::FastHasher;
 use nestor_core::{Decimal, Document, FieldId, NaiveDate, RecordId, Value};
 use nestor_formulas::EvalValue;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::rc::Rc;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -44,7 +46,8 @@ pub fn sort_record_ids(doc: &Document, ids: &mut [RecordId], sort: BlockSort) {
     sort_record_ids_direct(doc, ids, sort);
 }
 
-enum DirectKey<'a> {
+#[derive(Copy, Clone)]
+enum FastDirectKey<'a> {
     Null,
     ErrorValue,
     Number(Decimal),
@@ -53,82 +56,210 @@ enum DirectKey<'a> {
     DateTime(NaiveDate, u32),
     Duration(i64),
     Boolean(bool),
-    Text(Rc<str>, &'a Value),
+    TextRank(u32, &'a Value),
 }
 
-impl DirectKey<'_> {
-    fn to_eval_value(&self) -> EvalValue {
+impl FastDirectKey<'_> {
+    fn to_eval_value(self) -> EvalValue {
         match self {
             Self::Null => EvalValue::Null,
             Self::ErrorValue => EvalValue::Error(nestor_formulas::FormulaError::Value),
-            Self::Number(d) => EvalValue::Number(*d),
-            Self::Date(d) => EvalValue::Date(*d),
-            Self::Time(t) => EvalValue::Time(*t),
+            Self::Number(d) => EvalValue::Number(d),
+            Self::Date(d) => EvalValue::Date(d),
+            Self::Time(t) => EvalValue::Time(t),
             Self::DateTime(d, s) => EvalValue::DateTime {
-                date: *d,
-                seconds: *s,
+                date: d,
+                seconds: s,
             },
-            Self::Duration(d) => EvalValue::Duration(*d),
-            Self::Boolean(b) => EvalValue::Boolean(*b),
-            Self::Text(_, raw) => EvalValue::from_core_value(raw),
+            Self::Duration(d) => EvalValue::Duration(d),
+            Self::Boolean(b) => EvalValue::Boolean(b),
+            Self::TextRank(_, raw) => EvalValue::from_core_value(raw),
+        }
+    }
+}
+
+/// Rede de ordenação estável inline para slices de 2 ou 3 itens (sem alocações nem `Vec::sort_by`).
+#[inline]
+fn sort_small_direct(doc: &Document, ids: &mut [RecordId], sort: BlockSort) {
+    match ids.len() {
+        0 | 1 => {}
+        2 => {
+            if cmp_record_values_direct(doc, ids[0], ids[1], sort) == Ordering::Greater {
+                ids.swap(0, 1);
+            }
+        }
+        3 => {
+            if cmp_record_values_direct(doc, ids[0], ids[1], sort) == Ordering::Greater {
+                ids.swap(0, 1);
+            }
+            if cmp_record_values_direct(doc, ids[1], ids[2], sort) == Ordering::Greater {
+                ids.swap(1, 2);
+                if cmp_record_values_direct(doc, ids[0], ids[1], sort) == Ordering::Greater {
+                    ids.swap(0, 1);
+                }
+            }
+        }
+        _ => {
+            ids.sort_by(|&a, &b| cmp_record_values_direct(doc, a, b, sort));
         }
     }
 }
 
 /// Ordena um slice de `RecordId` lendo `&Value` diretamente de `Document` (sem clones nem `RwLock`),
-/// deduplicando `to_lowercase()` em textos de baixa cardinalidade.
+/// ranqueando textos distintos para comparação inteira O(N log N) em colunas de texto (`[E05]`).
 pub fn sort_record_ids_direct(doc: &Document, ids: &mut [RecordId], sort: BlockSort) {
-    if ids.len() <= 1 {
-        return;
-    }
     if ids.len() <= 16 {
-        ids.sort_by(|&a, &b| cmp_record_values_direct(doc, a, b, sort));
+        sort_small_direct(doc, ids, sort);
         return;
-    }
-    let mut lower_cache: HashMap<&str, Rc<str>> = HashMap::new();
-    let mut keyed: Vec<(RecordId, DirectKey<'_>)> = Vec::with_capacity(ids.len());
-    for &rid in ids.iter() {
-        let key = match doc.record(rid).map(|r| r.get_scalar(sort.field_id)) {
-            None | Some(Value::Null) => DirectKey::Null,
-            Some(Value::Invalid { .. }) => DirectKey::ErrorValue,
-            Some(Value::Number(d)) => DirectKey::Number(*d),
-            Some(Value::Date(d)) => DirectKey::Date(*d),
-            Some(Value::Time(t)) => DirectKey::Time(*t),
-            Some(Value::DateTime { date, seconds }) => DirectKey::DateTime(*date, *seconds),
-            Some(Value::Duration(d)) => DirectKey::Duration(*d),
-            Some(Value::Boolean(b)) => DirectKey::Boolean(*b),
-            Some(v @ Value::Text(s)) => {
-                let low = if let Some(cached) = lower_cache.get(s.as_str()) {
-                    Rc::clone(cached)
-                } else {
-                    let rc: Rc<str> = Rc::from(s.to_lowercase());
-                    lower_cache.insert(s.as_str(), Rc::clone(&rc));
-                    rc
-                };
-                DirectKey::Text(low, v)
-            }
-        };
-        keyed.push((rid, key));
     }
 
-    keyed.sort_by(|(_, a), (_, b)| match (a, b) {
-        (DirectKey::Null, DirectKey::Null) => Ordering::Equal,
-        (DirectKey::Null, _) => Ordering::Greater,
-        (_, DirectKey::Null) => Ordering::Less,
-        (DirectKey::ErrorValue, DirectKey::ErrorValue) => Ordering::Equal,
-        (DirectKey::ErrorValue, _) => Ordering::Greater,
-        (_, DirectKey::ErrorValue) => Ordering::Less,
+    let mut raw_to_uid: HashMap<&str, u32, BuildHasherDefault<FastHasher>> = HashMap::default();
+    let mut unique_texts: Vec<(String, u32)> = Vec::new();
+    let mut uids_or_sentinel: Vec<u32> = Vec::with_capacity(ids.len());
+    let mut all_text_like = ids.len() < (u32::MAX as usize);
+    let mut fallback_keys: Vec<(RecordId, FastDirectKey<'_>)> = Vec::new();
+
+    const SENTINEL_NULL: u32 = u32::MAX;
+    const SENTINEL_ERR: u32 = u32::MAX - 1;
+
+    for (idx, &rid) in ids.iter().enumerate() {
+        let val_opt = doc.record(rid).map(|r| r.get_scalar(sort.field_id));
+        if all_text_like {
+            match val_opt {
+                None | Some(Value::Null) => uids_or_sentinel.push(SENTINEL_NULL),
+                Some(Value::Invalid { .. }) => uids_or_sentinel.push(SENTINEL_ERR),
+                Some(Value::Text(s)) => {
+                    let uid = if let Some(&existing) = raw_to_uid.get(s.as_str()) {
+                        existing
+                    } else {
+                        let next_uid = unique_texts.len() as u32;
+                        if next_uid >= SENTINEL_ERR {
+                            all_text_like = false;
+                            // Fallback raro (>4B únicos).
+                            fallback_keys.reserve(ids.len());
+                            for &r0 in &ids[..idx] {
+                                let k0 = value_to_fast_key(
+                                    doc.record(r0).map(|r| r.get_scalar(sort.field_id)),
+                                    &mut raw_to_uid,
+                                    &mut unique_texts,
+                                );
+                                fallback_keys.push((r0, k0));
+                            }
+                            let k_cur =
+                                value_to_fast_key(val_opt, &mut raw_to_uid, &mut unique_texts);
+                            fallback_keys.push((rid, k_cur));
+                            continue;
+                        }
+                        unique_texts.push((s.to_lowercase(), next_uid));
+                        raw_to_uid.insert(s.as_str(), next_uid);
+                        next_uid
+                    };
+                    uids_or_sentinel.push(uid);
+                }
+                _ => {
+                    all_text_like = false;
+                    fallback_keys.reserve(ids.len());
+                    for (&r0, &u0) in ids[..idx].iter().zip(&uids_or_sentinel) {
+                        let k0 = match u0 {
+                            SENTINEL_NULL => FastDirectKey::Null,
+                            SENTINEL_ERR => FastDirectKey::ErrorValue,
+                            uid => {
+                                let v0 = doc
+                                    .record(r0)
+                                    .map(|r| r.get_scalar(sort.field_id))
+                                    .unwrap_or(&Value::Null);
+                                FastDirectKey::TextRank(uid, v0)
+                            }
+                        };
+                        fallback_keys.push((r0, k0));
+                    }
+                    let k_cur = value_to_fast_key(val_opt, &mut raw_to_uid, &mut unique_texts);
+                    fallback_keys.push((rid, k_cur));
+                }
+            }
+        } else {
+            let k_cur = value_to_fast_key(val_opt, &mut raw_to_uid, &mut unique_texts);
+            fallback_keys.push((rid, k_cur));
+        }
+    }
+
+    // Ordena strings minúsculas únicas uma única vez para mapear uid -> rank canônico em u32.
+    let mut uid_rank: Vec<u32> = Vec::new();
+    if !unique_texts.is_empty() {
+        unique_texts.sort_by(|a, b| a.0.cmp(&b.0));
+        uid_rank.resize(unique_texts.len(), 0);
+        let mut cur_rank: u32 = 0;
+        for i in 0..unique_texts.len() {
+            if i > 0 && unique_texts[i].0 != unique_texts[i - 1].0 {
+                cur_rank += 1;
+            }
+            uid_rank[unique_texts[i].1 as usize] = cur_rank;
+        }
+        let max_rank = cur_rank;
+
+        if all_text_like {
+            let mut packed: Vec<u64> = Vec::with_capacity(ids.len());
+            for (idx, &u) in uids_or_sentinel.iter().enumerate() {
+                let rank = match u {
+                    SENTINEL_NULL => SENTINEL_NULL,
+                    SENTINEL_ERR => SENTINEL_ERR,
+                    uid => {
+                        let r = uid_rank[uid as usize];
+                        match sort.direction {
+                            SortDirection::Asc => r,
+                            SortDirection::Desc => max_rank - r,
+                        }
+                    }
+                };
+                packed.push(((rank as u64) << 32) | (idx as u64));
+            }
+            packed.sort_unstable();
+            let orig = ids.to_vec();
+            for (slot, p) in ids.iter_mut().zip(packed) {
+                *slot = orig[(p & 0xFFFF_FFFF) as usize];
+            }
+            return;
+        }
+    } else if all_text_like {
+        // Todos nulos ou erros.
+        let mut packed: Vec<u64> = Vec::with_capacity(ids.len());
+        for (idx, &u) in uids_or_sentinel.iter().enumerate() {
+            packed.push(((u as u64) << 32) | (idx as u64));
+        }
+        packed.sort_unstable();
+        let orig = ids.to_vec();
+        for (slot, p) in ids.iter_mut().zip(packed) {
+            *slot = orig[(p & 0xFFFF_FFFF) as usize];
+        }
+        return;
+    }
+
+    // Caminho geral (numérico, data, booleano ou misto) usando `FastDirectKey` Copy + ranks resolvidos.
+    if !uid_rank.is_empty() {
+        for (_, k) in &mut fallback_keys {
+            if let FastDirectKey::TextRank(uid, _) = k {
+                *uid = uid_rank[*uid as usize];
+            }
+        }
+    }
+    fallback_keys.sort_by(|(_, a), (_, b)| match (a, b) {
+        (FastDirectKey::Null, FastDirectKey::Null) => Ordering::Equal,
+        (FastDirectKey::Null, _) => Ordering::Greater,
+        (_, FastDirectKey::Null) => Ordering::Less,
+        (FastDirectKey::ErrorValue, FastDirectKey::ErrorValue) => Ordering::Equal,
+        (FastDirectKey::ErrorValue, _) => Ordering::Greater,
+        (_, FastDirectKey::ErrorValue) => Ordering::Less,
         _ => {
             let ord = match (a, b) {
-                (DirectKey::Number(x), DirectKey::Number(y)) => x.cmp(y),
-                (DirectKey::Date(x), DirectKey::Date(y)) => x.cmp(y),
-                (DirectKey::Time(x), DirectKey::Time(y)) => x.cmp(y),
-                (DirectKey::DateTime(dx, sx), DirectKey::DateTime(dy, sy)) => {
+                (FastDirectKey::Number(x), FastDirectKey::Number(y)) => x.cmp(y),
+                (FastDirectKey::Date(x), FastDirectKey::Date(y)) => x.cmp(y),
+                (FastDirectKey::Time(x), FastDirectKey::Time(y)) => x.cmp(y),
+                (FastDirectKey::DateTime(dx, sx), FastDirectKey::DateTime(dy, sy)) => {
                     dx.cmp(dy).then_with(|| sx.cmp(sy))
                 }
-                (DirectKey::Duration(x), DirectKey::Duration(y)) => x.cmp(y),
-                (DirectKey::Boolean(x), DirectKey::Boolean(y)) => x.cmp(y),
-                (DirectKey::Text(x, _), DirectKey::Text(y, _)) => x.cmp(y),
+                (FastDirectKey::Duration(x), FastDirectKey::Duration(y)) => x.cmp(y),
+                (FastDirectKey::Boolean(x), FastDirectKey::Boolean(y)) => x.cmp(y),
+                (FastDirectKey::TextRank(x, _), FastDirectKey::TextRank(y, _)) => x.cmp(y),
                 _ => a.to_eval_value().cmp_for_sort(&b.to_eval_value()),
             };
             match sort.direction {
@@ -138,8 +269,36 @@ pub fn sort_record_ids_direct(doc: &Document, ids: &mut [RecordId], sort: BlockS
         }
     });
 
-    for (slot, (rid, _)) in ids.iter_mut().zip(keyed) {
+    for (slot, (rid, _)) in ids.iter_mut().zip(fallback_keys) {
         *slot = rid;
+    }
+}
+
+fn value_to_fast_key<'a>(
+    val_opt: Option<&'a Value>,
+    raw_to_uid: &mut HashMap<&'a str, u32, BuildHasherDefault<FastHasher>>,
+    unique_texts: &mut Vec<(String, u32)>,
+) -> FastDirectKey<'a> {
+    match val_opt {
+        None | Some(Value::Null) => FastDirectKey::Null,
+        Some(Value::Invalid { .. }) => FastDirectKey::ErrorValue,
+        Some(Value::Number(d)) => FastDirectKey::Number(*d),
+        Some(Value::Date(d)) => FastDirectKey::Date(*d),
+        Some(Value::Time(t)) => FastDirectKey::Time(*t),
+        Some(Value::DateTime { date, seconds }) => FastDirectKey::DateTime(*date, *seconds),
+        Some(Value::Duration(d)) => FastDirectKey::Duration(*d),
+        Some(Value::Boolean(b)) => FastDirectKey::Boolean(*b),
+        Some(v @ Value::Text(s)) => {
+            let uid = if let Some(&existing) = raw_to_uid.get(s.as_str()) {
+                existing
+            } else {
+                let next_uid = unique_texts.len() as u32;
+                unique_texts.push((s.to_lowercase(), next_uid));
+                raw_to_uid.insert(s.as_str(), next_uid);
+                next_uid
+            };
+            FastDirectKey::TextRank(uid, v)
+        }
     }
 }
 

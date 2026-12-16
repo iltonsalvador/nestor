@@ -1498,7 +1498,7 @@ impl EditorApp {
 
 struct QuickSummarySnapshot {
     visible_roots: Vec<RecordId>,
-    visible_children: HashMap<(RecordId, FieldId), Vec<RecordId>>,
+    visible_children: nestor_view::ViewHashMap<(RecordId, FieldId), Vec<RecordId>>,
 }
 
 impl nestor_formulas::VisibilityScope for QuickSummarySnapshot {
