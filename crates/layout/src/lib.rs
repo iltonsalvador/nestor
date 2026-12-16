@@ -204,7 +204,34 @@ impl LayoutEngine {
         if report.roots_changed
             || cache.has_root_subtotals(doc, view) != self.metrics.has_root_subtotals
         {
-            self.metrics.rebuild(doc, view, cache);
+            if report.roots_changed
+                && cache.has_root_subtotals(doc, view) == self.metrics.has_root_subtotals
+                && !report.membership_changed_roots.is_empty()
+                && report.membership_changed_roots.len() <= 64
+            {
+                self.metrics.update_roots_membership_fast(
+                    doc,
+                    view,
+                    cache,
+                    &report.membership_changed_roots,
+                    &report.affected_roots,
+                );
+                if !inv.touched_collections.is_empty() {
+                    for (pid_opt, _) in &inv.touched_collections {
+                        if let Some(pid) = pid_opt {
+                            let already = doc.root_ancestor(*pid).is_some_and(|r| {
+                                report.affected_roots.contains(&r)
+                                    || report.membership_changed_roots.contains(&r)
+                            });
+                            if !already {
+                                self.metrics.update_record_ancestors(doc, view, cache, *pid);
+                            }
+                        }
+                    }
+                }
+            } else {
+                self.metrics.rebuild(doc, view, cache);
+            }
             return;
         }
         for &root_id in &report.affected_roots {
@@ -1195,5 +1222,125 @@ mod tests {
         // Voltar para (24, 24) restaura o total exato.
         assert!(engine.set_font_row_heights(&doc, &view, &cache, ROW_HEIGHT, SUBTOTAL_HEIGHT));
         assert_eq!(engine.total_height(), base_total);
+    }
+
+    #[test]
+    fn incremental_roots_changed_matches_full_rebuild_e04() {
+        use nestor_core::synthetic::build_synthetic_benchmark;
+        use nestor_core::{DataOp, Operation, RecordSubtree, UndoHistory, Value};
+        use nestor_view::{ColumnFilter, FilterCondition, FilterOp};
+
+        let (mut doc, ids) = build_synthetic_benchmark(60, 42);
+        let mut view = ViewState::new();
+        view.filters.insert(
+            ids.item_qtde,
+            ColumnFilter {
+                condition: Some(FilterCondition {
+                    op: FilterOp::Ge,
+                    operand: "5".into(),
+                }),
+                show_empty_parents: false,
+                ..Default::default()
+            },
+        );
+        view.aggregations
+            .insert(ids.item_qtde, vec![nestor_view::AggKind::Sum]);
+        let r0 = doc.root_records[0];
+        let r1 = doc.root_records[1];
+        view.row_heights.insert(r0, 36);
+
+        let mut cache = ViewCache::build(&doc, &view);
+        let mut engine = LayoutEngine::build(&doc, &view, &cache);
+        let mut hist = UndoHistory::new();
+
+        // 1. Faz um item sair e voltar do filtro para alternar roots_changed incrementalmente.
+        let r1_items: Vec<RecordId> = doc.record(r1).unwrap().children(ids.ped_itens).to_vec();
+        let mut ops = Vec::new();
+        for it in &r1_items {
+            ops.push(Operation::Data(DataOp::SetCellValue {
+                address: CellAddress::new(*it, ids.item_qtde),
+                value: Value::Number(nestor_core::Decimal::from_i64(1)),
+            }));
+        }
+        let inv_hide = hist
+            .apply(&mut doc, Operation::Batch(ops), "hide r1")
+            .unwrap();
+        let rep_hide = cache.apply_invalidation(&doc, &view, &inv_hide);
+        assert!(rep_hide.roots_changed);
+        assert_eq!(rep_hide.membership_changed_roots, vec![r1]);
+        engine.apply_invalidation(&doc, &view, &cache, &inv_hide, &rep_hide);
+
+        let fresh_hide = LayoutEngine::build(&doc, &view, &cache);
+        assert_eq!(engine.total_height(), fresh_hide.total_height());
+        assert_eq!(engine.metrics.root_heights, fresh_hide.metrics.root_heights);
+        assert_eq!(engine.metrics.root_index, fresh_hide.metrics.root_index);
+
+        // 2. Restaura via undo -> r1 volta a visible_roots com membership_changed_roots.
+        let inv_undo = hist.undo(&mut doc).unwrap().unwrap();
+        let rep_undo = cache.apply_invalidation(&doc, &view, &inv_undo);
+        assert!(rep_undo.roots_changed);
+        assert_eq!(rep_undo.membership_changed_roots, vec![r1]);
+        engine.apply_invalidation(&doc, &view, &cache, &inv_undo, &rep_undo);
+
+        let fresh_undo = LayoutEngine::build(&doc, &view, &cache);
+        assert_eq!(engine.total_height(), fresh_undo.total_height());
+        assert_eq!(engine.metrics.root_heights, fresh_undo.metrics.root_heights);
+        assert_eq!(engine.metrics.root_index, fresh_undo.metrics.root_index);
+
+        // 3. Insere nova raiz com item visível e depois exclui.
+        let new_root = RecordId::new();
+        let mut sub = RecordSubtree::new_empty(new_root, ids.root_type);
+        let new_item = RecordId::new();
+        let mut item_sub = RecordSubtree::new_empty(new_item, ids.item_type);
+        item_sub.scalar_values.insert(
+            ids.item_qtde,
+            Value::Number(nestor_core::Decimal::from_i64(10)),
+        );
+        sub.children
+            .entry(ids.ped_itens)
+            .or_default()
+            .push(item_sub);
+        let inv_ins = hist
+            .apply(
+                &mut doc,
+                Operation::Data(DataOp::InsertRecord {
+                    record: sub,
+                    index: 2,
+                }),
+                "ins root",
+            )
+            .unwrap();
+        let rep_ins = cache.apply_invalidation(&doc, &view, &inv_ins);
+        assert!(rep_ins.roots_changed);
+        assert_eq!(rep_ins.membership_changed_roots, vec![new_root]);
+        engine.apply_invalidation(&doc, &view, &cache, &inv_ins, &rep_ins);
+
+        let fresh_ins = LayoutEngine::build(&doc, &view, &cache);
+        assert_eq!(engine.total_height(), fresh_ins.total_height());
+        assert_eq!(engine.metrics.root_heights, fresh_ins.metrics.root_heights);
+        assert_eq!(engine.metrics.root_index, fresh_ins.metrics.root_index);
+        let vp_inc = engine.viewport(&doc, &view, &cache, 0.0, 0.0, 1400.0, 600.0);
+        let vp_fresh = fresh_ins.viewport(&doc, &view, &cache, 0.0, 0.0, 1400.0, 600.0);
+        assert_eq!(vp_inc.cells.len(), vp_fresh.cells.len());
+        assert_eq!(vp_inc.bands.len(), vp_fresh.bands.len());
+
+        let inv_del = hist
+            .apply(
+                &mut doc,
+                Operation::Data(DataOp::DeleteRecord {
+                    record_id: new_root,
+                }),
+                "del root",
+            )
+            .unwrap();
+        let rep_del = cache.apply_invalidation(&doc, &view, &inv_del);
+        assert!(rep_del.roots_changed);
+        assert_eq!(rep_del.membership_changed_roots, vec![new_root]);
+        engine.apply_invalidation(&doc, &view, &cache, &inv_del, &rep_del);
+
+        let fresh_del = LayoutEngine::build(&doc, &view, &cache);
+        assert_eq!(engine.total_height(), fresh_del.total_height());
+        assert_eq!(engine.metrics.root_heights, fresh_del.metrics.root_heights);
+        assert_eq!(engine.metrics.root_index, fresh_del.metrics.root_index);
     }
 }

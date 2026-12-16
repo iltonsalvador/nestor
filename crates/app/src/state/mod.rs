@@ -406,6 +406,166 @@ pub(super) struct BackgroundQuickSummaryHandle {
     pub(super) join: std::thread::JoinHandle<()>,
 }
 
+const MAX_FORMATTED_CACHE_ENTRIES: usize = 32_768;
+
+#[derive(Clone, Debug)]
+pub struct CachedFormattedCell {
+    pub styled: nestor_format::FormattedValue,
+    pub is_invalid_value: bool,
+    pub eval_err: Option<nestor_formulas::FormulaError>,
+    pub is_calc_or_override: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct FormattedCellCache {
+    entries: HashMap<CellAddress, CachedFormattedCell>,
+    locale_key: Option<(Locale, bool)>,
+    hits: u64,
+    misses: u64,
+}
+
+impl FormattedCellCache {
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn ensure_locale(&mut self, locale: Locale, follow_system: bool) {
+        let key = Some((locale, follow_system));
+        if self.locale_key != key {
+            self.entries.clear();
+            self.locale_key = key;
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn stats(&self) -> (u64, u64) {
+        (self.hits, self.misses)
+    }
+
+    #[cfg(test)]
+    pub fn reset_stats(&mut self) {
+        self.hits = 0;
+        self.misses = 0;
+    }
+
+    pub fn invalidate_on_change(&mut self, inv: &nestor_core::ChangeInvalidation) {
+        if self.entries.is_empty() {
+            return;
+        }
+        if inv.full_rebuild || inv.schema_changed {
+            self.entries.clear();
+            return;
+        }
+        let mut touched_rec_set: HashSet<RecordId> =
+            HashSet::with_capacity(inv.touched_records.len() + inv.inserted_records.len() + 2);
+        touched_rec_set.extend(inv.touched_records.iter().copied());
+        touched_rec_set.extend(inv.inserted_records.iter().map(|&(_, id)| id));
+        touched_rec_set.extend(inv.removed_records.iter().map(|&(_, id)| id));
+        touched_rec_set.extend(inv.touched_collections.iter().filter_map(|&(pid, _)| pid));
+
+        let col_wide_fields: HashSet<FieldId> =
+            if inv.touched_records.is_empty() && !inv.touched_fields.is_empty() {
+                inv.touched_fields.iter().copied().collect()
+            } else {
+                HashSet::new()
+            };
+
+        self.entries.retain(|addr, entry| {
+            !entry.is_calc_or_override
+                && !touched_rec_set.contains(&addr.record_id)
+                && !col_wide_fields.contains(&addr.field_id)
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_or_format(
+        &mut self,
+        doc: &Document,
+        view_cache: &ViewCache,
+        addr: CellAddress,
+        resolved: &nestor_format::ResolvedFormat,
+        is_calc_col: bool,
+        has_override: bool,
+        locale: Locale,
+        num_locale: NumberLocale,
+        follow_system: bool,
+    ) -> &CachedFormattedCell {
+        self.ensure_locale(locale, follow_system);
+        if self.entries.contains_key(&addr) {
+            self.hits += 1;
+            return &self.entries[&addr];
+        }
+        self.misses += 1;
+        if self.entries.len() >= MAX_FORMATTED_CACHE_ENTRIES {
+            self.entries.clear();
+        }
+        let is_en = locale == Locale::En;
+        let eval_res = view_cache.eval_cell_locale(doc, addr, is_en);
+        let eval_err = eval_res.as_error();
+        let eval_val = eval_res.to_core_value_locale(is_en);
+        let is_invalid_value = eval_val.is_invalid();
+        let mut styled = nestor_format::format_value_styled(&eval_val, resolved, num_locale);
+        if eval_err.is_some() {
+            styled.color_override = None;
+            styled.is_checkbox = None;
+            styled.is_link = false;
+        }
+        self.entries.entry(addr).or_insert(CachedFormattedCell {
+            styled,
+            is_invalid_value,
+            eval_err,
+            is_calc_or_override: is_calc_col || has_override,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct FieldRenderMeta {
+    pub(crate) is_calc: bool,
+    pub(crate) has_list_opts: bool,
+    pub(crate) col_fmt: Format,
+    pub(crate) default_resolved: nestor_format::ResolvedFormat,
+}
+
+impl FieldRenderMeta {
+    pub(crate) fn map_from_schema(schema: &nestor_core::Schema) -> HashMap<FieldId, Self> {
+        let mut map = HashMap::new();
+        for td in schema.types.values() {
+            for f in td.scalar_fields() {
+                if let Some(sk) = f.scalar_kind() {
+                    map.insert(
+                        f.id,
+                        Self {
+                            is_calc: f.is_calculated(),
+                            has_list_opts: !f.list_options.is_empty(),
+                            col_fmt: f.format.clone(),
+                            default_resolved: resolve_format(None, Some(&f.format), sk),
+                        },
+                    );
+                }
+            }
+        }
+        map
+    }
+
+    pub(crate) fn resolve_cell_format<'a>(
+        &'a self,
+        cell_formats: &HashMap<CellAddress, Format>,
+        addr: &CellAddress,
+        scalar_kind: ScalarKind,
+    ) -> std::borrow::Cow<'a, nestor_format::ResolvedFormat> {
+        if cell_formats.is_empty() {
+            return std::borrow::Cow::Borrowed(&self.default_resolved);
+        }
+        if let Some(cf) = cell_formats.get(addr) {
+            std::borrow::Cow::Owned(resolve_format(Some(cf), Some(&self.col_fmt), scalar_kind))
+        } else {
+            std::borrow::Cow::Borrowed(&self.default_resolved)
+        }
+    }
+}
+
 pub struct EditorApp {
     pub document: std::sync::Arc<Document>,
     pub history: UndoHistory,
@@ -508,6 +668,7 @@ pub struct EditorApp {
     pub(super) view_rebuild_generation: u64,
     pub(super) background_quick_summary: Option<BackgroundQuickSummaryHandle>,
     pub(super) quick_summary_generation: u64,
+    pub(crate) formatted_cell_cache: FormattedCellCache,
     pub merge_highlight_cells: HashSet<CellAddress>,
     pub merge_highlight_records: HashSet<RecordId>,
     /// Caminho da última planilha importada apenas nesta sessão (I98: nunca gravado em disco).
@@ -698,6 +859,7 @@ impl EditorApp {
             view_rebuild_generation: 0,
             background_quick_summary: None,
             quick_summary_generation: 0,
+            formatted_cell_cache: FormattedCellCache::default(),
             merge_highlight_cells: HashSet::new(),
             merge_highlight_records: HashSet::new(),
             last_excel_import_path: None,
@@ -706,6 +868,45 @@ impl EditorApp {
         };
         app.select_first_cell();
         app
+    }
+
+    #[cfg(test)]
+    pub fn reset_formatted_cell_cache_stats(&mut self) {
+        self.formatted_cell_cache.reset_stats();
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn formatted_cell_cache_stats(&self) -> (u64, u64) {
+        self.formatted_cell_cache.stats()
+    }
+
+    #[cfg(test)]
+    pub fn formatted_cell_entry(
+        &mut self,
+        addr: CellAddress,
+        scalar_kind: ScalarKind,
+    ) -> &CachedFormattedCell {
+        let (col_fmt, is_calc_col) = self
+            .document
+            .schema
+            .find_field(addr.field_id)
+            .map(|(_, f)| (Some(&f.format), f.is_calculated()))
+            .unwrap_or((None, false));
+        let resolved = resolve_format(self.document.cell_formats.get(&addr), col_fmt, scalar_kind);
+        let has_override = self.document.cell_overrides.contains_key(&addr);
+        let num_locale = self.number_locale();
+        self.formatted_cell_cache.get_or_format(
+            &self.document,
+            &self.view_cache,
+            addr,
+            &resolved,
+            is_calc_col,
+            has_override,
+            self.locale,
+            num_locale,
+            self.number_locale_follow_system,
+        )
     }
 
     #[must_use]
@@ -812,6 +1013,7 @@ impl EditorApp {
             self.rebuild_view_and_layout();
         }
         self.locale = locale;
+        self.formatted_cell_cache.clear();
         self.formula_errors_dirty = true;
         self.update_quick_summary();
         self.save_prefs();
@@ -2251,5 +2453,134 @@ mod tests {
         app_all.apply_format_to_selection(|f| f.bold = Some(true));
         app_rec.apply_format_to_selection(|f| f.bold = Some(true));
         assert_eq!(app_all.document.cell_formats, app_rec.document.cell_formats);
+    }
+
+    #[test]
+    fn formatted_cell_cache_reuses_between_frames_and_invalidates_on_edit_e04() {
+        use nestor_core::synthetic::build_synthetic_benchmark;
+        use nestor_core::Decimal;
+
+        let (mut doc, ids) = build_synthetic_benchmark(20, 42);
+        let mut hist = UndoHistory::new();
+        let mut total_ped_def = FieldDef::scalar("TotalPed", ScalarKind::Number);
+        let total_ped = total_ped_def.id;
+        let dag0 = DependencyGraph::from_schema(&doc.schema);
+        total_ped_def.formula = Some(
+            compile_user_formula(
+                "=SOMA(Itens[Qtde])",
+                ids.root_type,
+                Some(total_ped),
+                &doc.schema,
+                &dag0,
+                FormulaLocale::PtBr,
+            )
+            .unwrap()
+            .canonical,
+        );
+        hist.apply(
+            &mut doc,
+            Operation::Schema(SchemaOp::AddField {
+                type_id: ids.root_type,
+                index: 1,
+                field: total_ped_def,
+            }),
+            "calc total",
+        )
+        .unwrap();
+
+        let mut acum_def = FieldDef::scalar("Acum", ScalarKind::Number);
+        let acum_fid = acum_def.id;
+        let dag1 = DependencyGraph::from_schema(&doc.schema);
+        acum_def.formula = Some(
+            compile_user_formula(
+                "=ACUMULADO([TotalPed])",
+                ids.root_type,
+                Some(acum_fid),
+                &doc.schema,
+                &dag1,
+                FormulaLocale::PtBr,
+            )
+            .unwrap()
+            .canonical,
+        );
+        hist.apply(
+            &mut doc,
+            Operation::Schema(SchemaOp::AddField {
+                type_id: ids.root_type,
+                index: 2,
+                field: acum_def,
+            }),
+            "calc acum",
+        )
+        .unwrap();
+
+        let mut app = EditorApp::new_headless_bench(Locale::PtBr);
+        app.document = std::sync::Arc::new(doc);
+        app.rebuild_view_and_layout();
+        app.reset_formatted_cell_cache_stats();
+
+        let plan = app.layout.viewport(
+            &app.document,
+            &app.view,
+            &app.view_cache,
+            0.0,
+            0.0,
+            1280.0,
+            600.0,
+        );
+        assert!(!plan.cells.is_empty());
+
+        // 1º passe: popula o cache de texto formatado.
+        for c in &plan.cells {
+            let _ = app.formatted_cell_entry(c.address, c.scalar_kind);
+        }
+        let (hits1, misses1) = app.formatted_cell_cache_stats();
+        assert_eq!(hits1, 0);
+        assert_eq!(misses1, plan.cells.len() as u64);
+
+        // 2º passe (mesmo viewport, sem edições): 100% cache hit.
+        for c in &plan.cells {
+            let _ = app.formatted_cell_entry(c.address, c.scalar_kind);
+        }
+        let (hits2, misses2) = app.formatted_cell_cache_stats();
+        assert_eq!(hits2, plan.cells.len() as u64);
+        assert_eq!(misses2, misses1);
+
+        // Edita Qtde do 1º item e verifica que TotalPed e ACUMULADO atualizam enquanto células não afetadas permanecem em cache.
+        let r0 = app.document.root_records[0];
+        let item0 = app.document.record(r0).unwrap().children(ids.ped_itens)[0];
+        let acum_r1 = app.document.root_records[1];
+        let before_acum_r1 = app
+            .formatted_cell_entry(CellAddress::new(acum_r1, acum_fid), ScalarKind::Number)
+            .styled
+            .text
+            .clone();
+
+        app.apply_op(
+            Operation::Data(DataOp::SetCellValue {
+                address: CellAddress::new(item0, ids.item_qtde),
+                value: Value::Number(Decimal::from_i64(500)),
+            }),
+            "edit qtde",
+        );
+
+        let after_acum_r1 = app
+            .formatted_cell_entry(CellAddress::new(acum_r1, acum_fid), ScalarKind::Number)
+            .styled
+            .text
+            .clone();
+        assert_ne!(before_acum_r1, after_acum_r1);
+
+        // Alterar formato de célula invalida o cache.
+        let cli_addr = CellAddress::new(r0, ids.ped_cliente);
+        app.view.selection = Some(Selection::Cell(cli_addr));
+        app.apply_format_to_selection(|f| f.bold = Some(true));
+        let (hits_pre, _) = app.formatted_cell_cache_stats();
+        let _ = app.formatted_cell_entry(cli_addr, ScalarKind::Text);
+        let (hits_post, _) = app.formatted_cell_cache_stats();
+        assert_eq!(
+            hits_pre, hits_post,
+            "mudança de formato deve invalidar entrada"
+        );
     }
 }

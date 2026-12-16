@@ -183,6 +183,69 @@ impl LayoutMetrics {
         self.root_fenwick.rebuild(&self.root_heights);
     }
 
+    /// Atualiza apenas as raízes cuja visibilidade mudou ou cuja subárvore foi afetada,
+    /// e recompõe `root_heights`/`root_index`/`root_fenwick` sem percorrer subárvores não afetadas (`[E04]`).
+    pub fn update_roots_membership_fast(
+        &mut self,
+        doc: &Document,
+        view: &ViewState,
+        cache: &ViewCache,
+        membership_changed_roots: &[RecordId],
+        affected_roots: &[RecordId],
+    ) {
+        let new_subtotals = cache.has_root_subtotals(doc, view);
+        if new_subtotals != self.has_root_subtotals {
+            self.rebuild(doc, view, cache);
+            return;
+        }
+        if self.list_fields_by_type.is_empty() && !self.types_with_lists.is_empty() {
+            self.list_fields_by_type = Self::build_list_meta(doc, &self.types_with_lists);
+        }
+        let meta = Arc::clone(&self.list_fields_by_type);
+        let has_children_overrides = cache.has_visible_children_overrides();
+        let no_custom_row_heights = view.row_heights.is_empty();
+        let any_collapsed = !view.collapsed_blocks.is_empty();
+
+        for &root_id in membership_changed_roots {
+            if cache.is_root_visible(root_id) {
+                self.compute_record_height_fast(
+                    doc,
+                    view,
+                    cache,
+                    &meta,
+                    root_id,
+                    true,
+                    true,
+                    false,
+                    has_children_overrides,
+                    no_custom_row_heights,
+                    any_collapsed,
+                );
+            } else {
+                self.record_heights.remove(&root_id);
+            }
+        }
+        for &root_id in affected_roots {
+            if cache.is_root_visible(root_id) {
+                self.compute_record_height_fast(
+                    doc,
+                    view,
+                    cache,
+                    &meta,
+                    root_id,
+                    true,
+                    true,
+                    false,
+                    has_children_overrides,
+                    no_custom_row_heights,
+                    any_collapsed,
+                );
+            }
+        }
+
+        self.reorder_roots_fast(cache);
+    }
+
     #[must_use]
     pub fn base_row_height(view: &ViewState, record_id: RecordId) -> i64 {
         Self::base_row_height_with_default(view, record_id, ROW_HEIGHT)

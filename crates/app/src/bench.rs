@@ -341,6 +341,11 @@ fn run_100_edits_faithful(
     ];
     let mut bd = EditStepBreakdown::default();
 
+    let field_meta = crate::state::FieldRenderMeta::map_from_schema(&doc.schema);
+    let mut formatted_cache = crate::state::FormattedCellCache::default();
+    let num_locale = nestor_format::NumberLocale::PT_BR;
+    let no_cell_overrides = doc.cell_overrides.is_empty();
+
     for i in 0..100usize {
         let rid = doc.root_records[(i * step) % root_count];
         let op = match i % 5 {
@@ -393,6 +398,7 @@ fn run_100_edits_faithful(
 
         let t_vc = Instant::now();
         let report = cache.apply_invalidation(doc, view, &inv);
+        formatted_cache.invalidate_on_change(&inv);
         let d_vc = t_vc.elapsed();
 
         let t_ly = Instant::now();
@@ -403,7 +409,24 @@ fn run_100_edits_faithful(
         let scroll_y = layout.root_y_top(rid).unwrap_or(0) as f64;
         let plan = layout.viewport(doc, view, cache, 0.0, scroll_y, 1280.0, 600.0);
         for c in &plan.cells {
-            let _ = std::hint::black_box(cache.eval_cell_locale(doc, c.address, false));
+            if let Some(m) = field_meta.get(&c.address.field_id) {
+                let resolved = m.resolve_cell_format(&doc.cell_formats, &c.address, c.scalar_kind);
+                let has_ov = !no_cell_overrides && doc.cell_overrides.contains_key(&c.address);
+                let entry = formatted_cache.get_or_format(
+                    doc,
+                    cache,
+                    c.address,
+                    &resolved,
+                    m.is_calc,
+                    has_ov,
+                    Locale::PtBr,
+                    num_locale,
+                    false,
+                );
+                let _ = std::hint::black_box(&entry.styled.text);
+            } else {
+                let _ = std::hint::black_box(cache.eval_cell_locale(doc, c.address, false));
+            }
         }
         let d_vp = t_vp.elapsed();
 

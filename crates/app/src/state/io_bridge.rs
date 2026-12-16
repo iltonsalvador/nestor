@@ -311,6 +311,7 @@ impl EditorApp {
                     &report,
                 );
                 self.formula_errors_dirty = true;
+                self.formatted_cell_cache.invalidate_on_change(&inv);
                 self.doc_revision = self.doc_revision.wrapping_add(1);
                 self.error_banner = None;
                 self.status_message = label.to_string();
@@ -350,6 +351,7 @@ impl EditorApp {
                     &report,
                 );
                 self.formula_errors_dirty = true;
+                self.formatted_cell_cache.invalidate_on_change(&inv);
                 self.doc_revision = self.doc_revision.wrapping_add(1);
                 self.status_message = self.t().messages.undone.clone();
                 self.error_banner = None;
@@ -386,6 +388,7 @@ impl EditorApp {
                     &report,
                 );
                 self.formula_errors_dirty = true;
+                self.formatted_cell_cache.invalidate_on_change(&inv);
                 self.doc_revision = self.doc_revision.wrapping_add(1);
                 self.status_message = self.t().messages.redone.clone();
                 self.error_banner = None;
@@ -408,6 +411,7 @@ impl EditorApp {
         self.view_cache.rebuild(&self.document, &self.view);
         self.layout
             .rebuild(&self.document, &self.view, &self.view_cache);
+        self.formatted_cell_cache.clear();
         self.formula_errors_dirty = true;
         self.update_quick_summary();
     }
@@ -816,6 +820,7 @@ impl EditorApp {
         if res.generation == self.view_rebuild_generation && res.doc_revision == self.doc_revision {
             self.view_cache = res.view_cache;
             self.layout = res.layout;
+            self.formatted_cell_cache.clear();
             self.formula_errors_dirty = true;
             self.update_quick_summary();
         }

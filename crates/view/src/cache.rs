@@ -180,6 +180,7 @@ pub struct ViewChangeReport {
     pub roots_changed: bool,
     pub roots_reordered_only: bool,
     pub affected_roots: Vec<RecordId>,
+    pub membership_changed_roots: Vec<RecordId>,
 }
 
 /// Mapa em cache dos valores distintos e contagens de vazios por coluna.
@@ -522,6 +523,7 @@ impl ViewCache {
                 roots_changed: true,
                 roots_reordered_only: false,
                 affected_roots: Vec::new(),
+                membership_changed_roots: Vec::new(),
             };
         }
 
@@ -602,6 +604,7 @@ impl ViewCache {
                     roots_changed: true,
                     roots_reordered_only: false,
                     affected_roots: Vec::new(),
+                    membership_changed_roots: Vec::new(),
                 };
             }
 
@@ -658,6 +661,7 @@ impl ViewCache {
                                 roots_changed: true,
                                 roots_reordered_only: false,
                                 affected_roots: Vec::new(),
+                                membership_changed_roots: Vec::new(),
                             };
                         }
                     } else if !visible && currently_in_roots {
@@ -670,10 +674,18 @@ impl ViewCache {
                     }
                 }
             }
-            self.eval_cache.invalidate_visible_dependents();
-            let dag = self.eval_cache.dag();
-            let vis_cols = dag.visible_scope_columns();
-            if !vis_cols.is_empty() {
+            let vis_cols = {
+                let dag = self.eval_cache.dag();
+                dag.visible_scope_columns()
+            };
+            if !vis_cols.is_empty()
+                && (report.roots_changed
+                    || report.roots_reordered_only
+                    || !report.affected_roots.is_empty()
+                    || !inv.touched_collections.is_empty())
+            {
+                self.eval_cache.invalidate_visible_dependents();
+                let dag = self.eval_cache.dag();
                 for &vfid in &vis_cols {
                     if !all_touched_fields.contains(&vfid) {
                         all_touched_fields.push(vfid);
@@ -760,6 +772,10 @@ impl ViewCache {
                     }
                 }
             }
+        }
+
+        if report.roots_changed && visibility_changed_roots.len() <= 64 {
+            report.membership_changed_roots = visibility_changed_roots.clone();
         }
 
         if !view.aggregations.is_empty() {

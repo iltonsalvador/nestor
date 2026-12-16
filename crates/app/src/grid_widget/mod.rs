@@ -32,7 +32,7 @@ use nestor_core::{
     Alignment, CellAddress, CellOverride, DataOp, FieldId, NumberFormat, Operation, RecordId,
     RecordSubtree, ScalarKind, SchemaOp, TypeId, Value,
 };
-use nestor_format::{format_value_styled, format_value_with_locale, resolve_format};
+use nestor_format::{format_value_with_locale, resolve_format};
 use nestor_formulas::canonical_to_display;
 use nestor_i18n::{fmt1, fmt2, Locale};
 use nestor_layout::{
@@ -514,6 +514,12 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
     );
     let mut col_rec_bounds: Option<egui::Rect> = None;
 
+    let field_meta = crate::state::FieldRenderMeta::map_from_schema(&app.document.schema);
+    let no_cell_overrides = app.document.cell_overrides.is_empty();
+    let is_en = app.locale == Locale::En;
+    let num_locale = app.number_locale();
+    let translations = app.t();
+
     // Células visíveis
     for cell in &plan.cells {
         let sx = body_rect.left() + cell.x - app.scroll_x;
@@ -523,29 +529,36 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
             egui::vec2(cell.width, cell.height as f32),
         );
 
-        let is_en = app.locale == Locale::En;
-        let eval_res = app
-            .view_cache
-            .eval_cell_locale(&app.document, cell.address, is_en);
-        let eval_err = eval_res.as_error();
-        let eval_val = eval_res.to_core_value_locale(is_en);
-        let val = &eval_val;
-        let is_calc_col = app
-            .document
-            .schema
-            .find_field(cell.address.field_id)
-            .is_some_and(|(_, f)| f.is_calculated());
-        let cell_override = app.document.cell_overrides.get(&cell.address);
-        let col_fmt = app
-            .document
-            .schema
-            .find_field(cell.address.field_id)
-            .map(|(_, f)| &f.format);
-        let resolved = resolve_format(
-            app.document.cell_formats.get(&cell.address),
-            col_fmt,
-            cell.scalar_kind,
+        let meta = field_meta.get(&cell.address.field_id);
+        let is_calc_col = meta.is_some_and(|m| m.is_calc);
+        let has_list_opts = meta.is_some_and(|m| m.has_list_opts);
+        let cell_override = if no_cell_overrides {
+            None
+        } else {
+            app.document.cell_overrides.get(&cell.address)
+        };
+        let resolved = if let Some(m) = meta {
+            m.resolve_cell_format(&app.document.cell_formats, &cell.address, cell.scalar_kind)
+        } else {
+            std::borrow::Cow::Owned(resolve_format(
+                app.document.cell_formats.get(&cell.address),
+                None,
+                cell.scalar_kind,
+            ))
+        };
+        let cached_entry = app.formatted_cell_cache.get_or_format(
+            &app.document,
+            &app.view_cache,
+            cell.address,
+            &resolved,
+            is_calc_col,
+            cell_override.is_some(),
+            app.locale,
+            num_locale,
+            app.number_locale_follow_system,
         );
+        let is_invalid_value = cached_entry.is_invalid_value;
+        let has_eval_err = cached_entry.eval_err.is_some();
 
         if let Some(bg) = resolved.background {
             body_painter.rect_filled(
@@ -575,7 +588,7 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                 col.linear_multiply(0.07),
             );
         }
-        if val.is_invalid() || eval_err.is_some() {
+        if is_invalid_value || has_eval_err {
             body_painter.rect_filled(cell_rect, egui::CornerRadius::ZERO, pal.invalid_bg);
         } else if app.merge_highlight_cells.contains(&cell.address)
             || app
@@ -614,7 +627,7 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
         );
 
         // Indicador discreto de erro de fórmula/valor, exceção em célula ou formato
-        if eval_err.is_some() || val.is_invalid() {
+        if has_eval_err || is_invalid_value {
             let tri = vec![
                 cell_rect.left_top(),
                 egui::pos2(cell_rect.left() + 6.0, cell_rect.top()),
@@ -637,7 +650,9 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                 egui::Stroke::NONE,
             ));
         }
-        if app.document.cell_formats.contains_key(&cell.address) {
+        if !app.document.cell_formats.is_empty()
+            && app.document.cell_formats.contains_key(&cell.address)
+        {
             let tri = vec![
                 egui::pos2(cell_rect.right() - 5.0, cell_rect.top()),
                 cell_rect.right_top(),
@@ -649,18 +664,18 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                 egui::Stroke::NONE,
             ));
         }
-        if eval_err.is_some() || cell_override.is_some() {
+        if has_eval_err || cell_override.is_some() {
             if let Some(hpos) = ui.input(|i| i.pointer.hover_pos()) {
                 if cell_rect.contains(hpos) && body_rect.contains(hpos) {
-                    let tip = if let Some(err) = eval_err {
+                    let tip = if let Some(err) = &cached_entry.eval_err {
                         err.description(is_en).to_string()
                     } else {
                         match cell_override {
                             Some(CellOverride::Literal(_)) => {
-                                app.t().formulas.override_literal_tooltip.clone()
+                                translations.formulas.override_literal_tooltip.clone()
                             }
                             Some(CellOverride::Formula(_)) => {
-                                app.t().formulas.override_formula_tooltip.clone()
+                                translations.formulas.override_formula_tooltip.clone()
                             }
                             None => String::new(),
                         }
@@ -683,17 +698,7 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
             .as_ref()
             .is_some_and(|e| e.address == cell.address);
         if !is_editing_this {
-            let mut styled = format_value_styled(val, &resolved, app.number_locale());
-            if eval_err.is_some() {
-                styled.color_override = None;
-                styled.is_checkbox = None;
-                styled.is_link = false;
-            }
-            let has_list_opts = app
-                .document
-                .schema
-                .find_field(cell.address.field_id)
-                .is_some_and(|(_, f)| !f.list_options.is_empty());
+            let styled = &cached_entry.styled;
             let list_chip_color = if has_list_opts {
                 app.document
                     .schema
@@ -735,8 +740,8 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                 };
                 draw_icon(&body_painter, box_r, ic, pal.text_accent);
             } else if !styled.text.is_empty() || styled.accounting_prefix.is_some() {
-                let text = styled.text;
-                let text_color = if eval_err.is_some() || val.is_invalid() {
+                let text = styled.text.as_str();
+                let text_color = if has_eval_err || is_invalid_value {
                     pal.invalid_fg
                 } else if styled.is_link {
                     pal.text_accent
@@ -758,18 +763,18 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                     + text_top_pad;
                 let cell_clip =
                     body_painter.with_clip_rect(cell_rect.shrink(2.0).intersect(body_rect));
-                if let Some(sym) = styled.accounting_prefix {
+                if let Some(sym) = &styled.accounting_prefix {
                     cell_clip.text(
                         egui::pos2(cell_rect.left() + 6.0, sticky_screen_y),
                         egui::Align2::LEFT_TOP,
-                        &sym,
+                        sym,
                         font.clone(),
                         text_color,
                     );
                     cell_clip.text(
                         egui::pos2(cell_rect.right() - 6.0, sticky_screen_y),
                         egui::Align2::RIGHT_TOP,
-                        &text,
+                        text,
                         font,
                         text_color,
                     );
@@ -808,7 +813,7 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                             },
                             ..Default::default()
                         };
-                        job.append(&text, 0.0, fmt);
+                        job.append(text, 0.0, fmt);
                         if resolved.wrap {
                             job.wrap.max_width = (cell_rect.width() - 12.0).max(16.0);
                         }
@@ -829,12 +834,12 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                             cell_clip.galley(draw_pos + egui::vec2(0.55, 0.0), galley, text_color);
                         }
                     } else {
-                        cell_clip.text(pos, align, &text, font.clone(), text_color);
+                        cell_clip.text(pos, align, text, font.clone(), text_color);
                         if resolved.bold {
                             cell_clip.text(
                                 pos + egui::vec2(0.55, 0.0),
                                 align,
-                                &text,
+                                text,
                                 font,
                                 text_color,
                             );
