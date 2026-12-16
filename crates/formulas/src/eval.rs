@@ -36,7 +36,40 @@ use nestor_core::{
 use nestor_format::{apply_custom_format, localized_to_canonical, NumberLocale};
 use nestor_i18n::Locale;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, RwLock};
+
+/// Hasher rápido sem dependências externas para mapas em memória do avaliador (`[E02]`).
+#[derive(Clone, Debug, Default)]
+struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ (b as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u128(&mut self, i: u128) {
+        self.write_u64(i as u64);
+        self.write_u64((i >> 64) as u64);
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+type FastSet<K> = HashSet<K, BuildHasherDefault<FastHasher>>;
 
 /// Abstração de visibilidade (desacopla `nestor-formulas` de `nestor-view`).
 ///
@@ -92,7 +125,7 @@ enum IndexKey {
 const NEEDLE_TEXT_CACHE_LIMIT: usize = 4096;
 
 impl IndexKey {
-    fn intern_lower(s: &str, text_cache: &mut HashMap<String, Arc<str>>) -> Arc<str> {
+    fn intern_lower(s: &str, text_cache: &mut FastMap<String, Arc<str>>) -> Arc<str> {
         if let Some(cached) = text_cache.get(s) {
             return Arc::clone(cached);
         }
@@ -103,7 +136,7 @@ impl IndexKey {
         arc
     }
 
-    fn from_lookup_key(key: &LookupKey, text_cache: &mut HashMap<String, Arc<str>>) -> Self {
+    fn from_lookup_key(key: &LookupKey, text_cache: &mut FastMap<String, Arc<str>>) -> Self {
         match key {
             LookupKey::Null => Self::Null,
             LookupKey::Text(s) => {
@@ -129,7 +162,7 @@ impl IndexKey {
         }
     }
 
-    fn from_eval_value(v: &EvalValue, text_cache: &mut HashMap<String, Arc<str>>) -> Option<Self> {
+    fn from_eval_value(v: &EvalValue, text_cache: &mut FastMap<String, Arc<str>>) -> Option<Self> {
         match v {
             EvalValue::Null => Some(Self::Null),
             EvalValue::Text(s) => Some(Self::Text(Self::intern_lower(s, text_cache))),
@@ -148,7 +181,7 @@ impl IndexKey {
 
     fn from_core_value(
         v: &nestor_core::Value,
-        text_cache: &mut HashMap<String, Arc<str>>,
+        text_cache: &mut FastMap<String, Arc<str>>,
     ) -> Option<Self> {
         match v {
             nestor_core::Value::Null => Some(Self::Null),
@@ -169,7 +202,7 @@ impl IndexKey {
 
 #[derive(Clone, Debug, Default)]
 struct KeyBucket {
-    members: HashSet<RecordId>,
+    members: FastSet<RecordId>,
     cached_first: Option<RecordId>,
 }
 
@@ -177,10 +210,12 @@ struct KeyBucket {
 #[derive(Clone, Debug, Default)]
 struct DeltaLookupIndex {
     by_key: HashMap<IndexKey, KeyBucket>,
-    by_record: HashMap<RecordId, Option<IndexKey>>,
-    dirty_records: HashSet<RecordId>,
+    by_record: FastMap<RecordId, Option<IndexKey>>,
+    dirty_records: FastSet<RecordId>,
     order_dirty: bool,
-    lower_cache: HashMap<String, Arc<str>>,
+    lower_cache: FastMap<String, Arc<str>>,
+    /// Cache direto texto bruto -> primeiro `RecordId` correspondente, invalidado em qualquer delta (`[E02]`).
+    raw_text_first: FastMap<String, Option<RecordId>>,
 }
 
 /// Prefixo de `ACUMULADO` com Fenwick Tree para atualização O(log N) em edições pontuais (`[B01]`, `[E02]`).
@@ -335,7 +370,7 @@ struct EvalCacheState {
     column_exprs: HashMap<FieldId, (TypeId, String, Arc<CompiledExpr>)>,
     override_exprs: HashMap<CellAddress, (TypeId, String, Arc<CompiledExpr>)>,
     override_addrs: HashSet<CellAddress>,
-    values: HashMap<CellAddress, EvalValue>,
+    values: FastMap<CellAddress, EvalValue>,
     records_by_type: HashMap<TypeId, Arc<Vec<RecordId>>>,
     lookup_indexes: HashMap<(TypeId, FieldId), DeltaLookupIndex>,
     all_agg_cache: HashMap<(FuncId, TypeId, FieldId), EvalValue>,
@@ -355,7 +390,7 @@ impl Default for EvalCacheState {
             column_exprs: HashMap::new(),
             override_exprs: HashMap::new(),
             override_addrs: HashSet::new(),
-            values: HashMap::new(),
+            values: FastMap::default(),
             records_by_type: HashMap::new(),
             lookup_indexes: HashMap::new(),
             all_agg_cache: HashMap::new(),
@@ -1543,10 +1578,11 @@ fn ensure_lookup_index(
         let rids = ensure_records_by_type(st, doc, target_type);
         let mut idx = DeltaLookupIndex {
             by_key: HashMap::with_capacity(rids.len().min(4096)),
-            by_record: HashMap::with_capacity(rids.len()),
-            dirty_records: HashSet::new(),
+            by_record: FastMap::with_capacity_and_hasher(rids.len(), Default::default()),
+            dirty_records: FastSet::default(),
             order_dirty: false,
-            lower_cache: HashMap::new(),
+            lower_cache: FastMap::default(),
+            raw_text_first: FastMap::default(),
         };
         let mut temp_idx = DeltaLookupIndex::default();
         std::mem::swap(&mut temp_idx, &mut idx);
@@ -1586,6 +1622,7 @@ fn ensure_lookup_index(
     };
 
     let mut idx = st.lookup_indexes.remove(&pair).unwrap_or_default();
+    idx.raw_text_first.clear();
     if need_order_reset {
         for bucket in idx.by_key.values_mut() {
             bucket.cached_first = None;
@@ -2739,18 +2776,34 @@ fn eval_lookup(
 
             ensure_lookup_index(st, doc, scope, key_tid, key_fid, is_en, stack);
             let target_rid_opt = if let Some(idx) = st.lookup_indexes.get_mut(&(key_tid, key_fid)) {
-                let ik_opt = if let Some(raw_v) = direct_val {
-                    IndexKey::from_core_value(raw_v, &mut idx.lower_cache)
-                } else if let Some(ref ev) = needle_eval {
-                    IndexKey::from_eval_value(ev, &mut idx.lower_cache)
+                if let Some(nestor_core::Value::Text(s)) = direct_val {
+                    if let Some(&cached) = idx.raw_text_first.get(s.as_str()) {
+                        cached
+                    } else {
+                        let ik = IndexKey::Text(IndexKey::intern_lower(s, &mut idx.lower_cache));
+                        let resolved = idx
+                            .by_key
+                            .get_mut(&ik)
+                            .and_then(|bucket| find_first_in_bucket(doc, key_tid, bucket));
+                        if idx.raw_text_first.len() < NEEDLE_TEXT_CACHE_LIMIT {
+                            idx.raw_text_first.insert(s.clone(), resolved);
+                        }
+                        resolved
+                    }
                 } else {
-                    None
-                };
-                ik_opt.and_then(|ik| {
-                    idx.by_key
-                        .get_mut(&ik)
-                        .and_then(|bucket| find_first_in_bucket(doc, key_tid, bucket))
-                })
+                    let ik_opt = if let Some(raw_v) = direct_val {
+                        IndexKey::from_core_value(raw_v, &mut idx.lower_cache)
+                    } else if let Some(ref ev) = needle_eval {
+                        IndexKey::from_eval_value(ev, &mut idx.lower_cache)
+                    } else {
+                        None
+                    };
+                    ik_opt.and_then(|ik| {
+                        idx.by_key
+                            .get_mut(&ik)
+                            .and_then(|bucket| find_first_in_bucket(doc, key_tid, bucket))
+                    })
+                }
             } else {
                 None
             };
