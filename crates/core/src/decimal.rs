@@ -21,7 +21,7 @@
 //! `scale <= 18`) para evitar desvios de arredondamento em somas e valores financeiros;
 //! `f64` é usado apenas pontualmente em funções não lineares de fórmula (`to_f64`).
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::cmp::Ordering;
 use std::fmt;
 use thiserror::Error;
@@ -40,17 +40,48 @@ pub enum DecimalError {
 }
 
 /// Número decimal exato normalizado (`mantissa * 10^-scale`).
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+///
+/// Armazena `mantissa` em little-endian `[u8; 16]` para reduzir alinhamento de 16 para 1 byte
+/// (`size_of::<Decimal>() == 17` vs 32 bytes e `size_of::<Value>() == 32` vs 48 bytes) (`[E01]`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub struct Decimal {
+    mantissa_le: [u8; 16],
+    scale: u8,
+}
+
+#[derive(Serialize, Deserialize)]
+struct DecimalSerde {
     mantissa: i128,
     scale: u8,
 }
 
+impl Serialize for Decimal {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        DecimalSerde {
+            mantissa: self.mantissa(),
+            scale: self.scale,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Decimal {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = DecimalSerde::deserialize(deserializer)?;
+        Ok(Self::from_raw(raw.mantissa, raw.scale))
+    }
+}
+
 impl Decimal {
-    pub const ZERO: Self = Self {
-        mantissa: 0,
-        scale: 0,
-    };
+    pub const ZERO: Self = Self::from_raw(0, 0);
+
+    #[must_use]
+    const fn from_raw(mantissa: i128, scale: u8) -> Self {
+        Self {
+            mantissa_le: mantissa.to_le_bytes(),
+            scale,
+        }
+    }
 
     /// Cria e normaliza um decimal a partir de mantissa e escala.
     pub fn from_parts(mantissa: i128, scale: u8) -> Result<Self, DecimalError> {
@@ -62,15 +93,12 @@ impl Decimal {
 
     #[must_use]
     pub const fn from_i64(v: i64) -> Self {
-        Self {
-            mantissa: v as i128,
-            scale: 0,
-        }
+        Self::from_raw(v as i128, 0)
     }
 
     #[must_use]
     pub const fn mantissa(&self) -> i128 {
-        self.mantissa
+        i128::from_le_bytes(self.mantissa_le)
     }
 
     #[must_use]
@@ -80,12 +108,12 @@ impl Decimal {
 
     #[must_use]
     pub const fn is_zero(&self) -> bool {
-        self.mantissa == 0
+        self.mantissa() == 0
     }
 
     #[must_use]
     pub const fn is_negative(&self) -> bool {
-        self.mantissa < 0
+        self.mantissa() < 0
     }
 
     fn normalize(mut mantissa: i128, mut scale: u8) -> Self {
@@ -96,7 +124,7 @@ impl Decimal {
             mantissa /= 10;
             scale -= 1;
         }
-        Self { mantissa, scale }
+        Self::from_raw(mantissa, scale)
     }
 
     /// Converte para uma escala maior sem perda.
@@ -106,7 +134,7 @@ impl Decimal {
         }
         let diff = (target_scale - self.scale) as u32;
         let factor = 10_i128.checked_pow(diff).ok_or(DecimalError::Overflow)?;
-        self.mantissa
+        self.mantissa()
             .checked_mul(factor)
             .ok_or(DecimalError::Overflow)
     }
@@ -129,8 +157,8 @@ impl Decimal {
 
     pub fn checked_mul(self, rhs: Self) -> Result<Self, DecimalError> {
         let prod = self
-            .mantissa
-            .checked_mul(rhs.mantissa)
+            .mantissa()
+            .checked_mul(rhs.mantissa())
             .ok_or(DecimalError::Overflow)?;
         let mut scale = self.scale as u16 + rhs.scale as u16;
         let mut m = prod;
@@ -147,15 +175,17 @@ impl Decimal {
 
     /// Divide com arredondamento *half-up* para `max_scale` casas decimais.
     pub fn div_rounded(self, rhs: Self, max_scale: u8) -> Result<Self, DecimalError> {
-        if rhs.mantissa == 0 {
+        let lhs_m = self.mantissa();
+        let rhs_m = rhs.mantissa();
+        if rhs_m == 0 {
             return Err(DecimalError::DivisionByZero);
         }
-        if self.mantissa == 0 {
+        if lhs_m == 0 {
             return Ok(Self::ZERO);
         }
-        let negative = (self.mantissa < 0) ^ (rhs.mantissa < 0);
-        let num = self.mantissa.unsigned_abs();
-        let den = rhs.mantissa.unsigned_abs();
+        let negative = (lhs_m < 0) ^ (rhs_m < 0);
+        let num = lhs_m.unsigned_abs();
+        let den = rhs_m.unsigned_abs();
         if num == 0 {
             return Ok(Self::ZERO);
         }
@@ -238,8 +268,9 @@ impl Decimal {
         if drop <= 0 {
             return Ok(self);
         }
-        let negative = self.mantissa < 0;
-        let abs_m = self.mantissa.unsigned_abs();
+        let m = self.mantissa();
+        let negative = m < 0;
+        let abs_m = m.unsigned_abs();
         let mut q = if let Some(factor) = u32::try_from(drop)
             .ok()
             .and_then(|d| 10_u128.checked_pow(d))
@@ -289,12 +320,14 @@ impl Decimal {
         if self.is_zero() {
             return Ok(Self::ZERO);
         }
+        let lhs_m = self.mantissa();
+        let rhs_m = rhs.mantissa();
         let common_scale = self.scale.max(rhs.scale);
         let scale_a = 10_i128.checked_pow(u32::from(common_scale - self.scale));
         let scale_b = 10_i128.checked_pow(u32::from(common_scale - rhs.scale));
         if let (Some(a), Some(b)) = (
-            scale_a.and_then(|s| self.mantissa.checked_mul(s)),
-            scale_b.and_then(|s| rhs.mantissa.checked_mul(s)),
+            scale_a.and_then(|s| lhs_m.checked_mul(s)),
+            scale_b.and_then(|s| rhs_m.checked_mul(s)),
         ) {
             let b_abs = b.abs();
             let mut r = a.rem_euclid(b_abs);
@@ -307,28 +340,28 @@ impl Decimal {
         // Fallback exato sem f64 para escalas extremas.
         if self.scale < rhs.scale {
             // `|self|` grande multiplicado por 10^(sb - sa) módulo `|b|`, na escala `rhs.scale`.
-            let b_abs = rhs.mantissa.unsigned_abs();
+            let b_abs = rhs_m.unsigned_abs();
             let diff = rhs.scale - self.scale;
-            let mut rem = self.mantissa.unsigned_abs() % b_abs;
+            let mut rem = lhs_m.unsigned_abs() % b_abs;
             for _ in 0..diff {
                 rem = mul10_div_rem(rem, b_abs).1;
             }
             let r_pos = if rem == 0 {
                 0
-            } else if self.mantissa < 0 {
+            } else if lhs_m < 0 {
                 b_abs - rem
             } else {
                 rem
             };
             let mut signed = i128::try_from(r_pos).map_err(|_| DecimalError::Overflow)?;
-            if signed != 0 && rhs.mantissa < 0 {
-                let b_signed = rhs.mantissa.abs();
+            if signed != 0 && rhs_m < 0 {
+                let b_signed = rhs_m.abs();
                 signed -= b_signed;
             }
             Ok(Self::normalize(signed, rhs.scale))
         } else {
             // `|rhs| * 10^(sa - sb) > i128::MAX >= |self|`, logo `|self| < |rhs|`.
-            if (self.mantissa < 0) == (rhs.mantissa < 0) {
+            if (lhs_m < 0) == (rhs_m < 0) {
                 Ok(self)
             } else {
                 self.checked_add(rhs)
@@ -442,11 +475,12 @@ impl Decimal {
     /// Formata em string canônica com `.` decimal sem separador de milhar.
     #[must_use]
     pub fn to_string_canonical(self) -> String {
-        if self.mantissa == 0 {
+        let m = self.mantissa();
+        if m == 0 {
             return "0".to_string();
         }
-        let neg = self.mantissa < 0;
-        let abs = self.mantissa.unsigned_abs().to_string();
+        let neg = m < 0;
+        let abs = m.unsigned_abs().to_string();
         let body = if self.scale == 0 {
             abs
         } else {
@@ -469,7 +503,7 @@ impl Decimal {
     /// Converte para `f64` para funções matemáticas não lineares (`RAIZ`, `POTÊNCIA`, estatísticas).
     #[must_use]
     pub fn to_f64(self) -> f64 {
-        let base = self.mantissa as f64;
+        let base = self.mantissa() as f64;
         if self.scale == 0 {
             base
         } else {
@@ -500,7 +534,9 @@ impl Decimal {
 
 impl Ord for Decimal {
     fn cmp(&self, other: &Self) -> Ordering {
-        if self.mantissa == other.mantissa && self.scale == other.scale {
+        let lhs_m = self.mantissa();
+        let rhs_m = other.mantissa();
+        if lhs_m == rhs_m && self.scale == other.scale {
             return Ordering::Equal;
         }
         let target = self.scale.max(other.scale);
@@ -509,13 +545,13 @@ impl Ord for Decimal {
         }
         // Fallback sem overflow comparando parte inteira e fração normalizada:
         // diferenças extremas de escala (ex.: 1e30 vs 1e-18) podem estourar `i128` ao reescalar.
-        let sign = (self.mantissa.signum()).cmp(&other.mantissa.signum());
+        let sign = (lhs_m.signum()).cmp(&rhs_m.signum());
         if sign != Ordering::Equal {
             return sign;
         }
-        let (a_int, a_frac) = split_int_frac(self.mantissa, self.scale);
-        let (b_int, b_frac) = split_int_frac(other.mantissa, other.scale);
-        let frac_ord = if self.mantissa < 0 {
+        let (a_int, a_frac) = split_int_frac(lhs_m, self.scale);
+        let (b_int, b_frac) = split_int_frac(rhs_m, other.scale);
+        let frac_ord = if lhs_m < 0 {
             cmp_trimmed_frac(&b_frac, &a_frac)
         } else {
             cmp_trimmed_frac(&a_frac, &b_frac)

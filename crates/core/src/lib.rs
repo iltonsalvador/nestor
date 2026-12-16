@@ -44,7 +44,7 @@ pub use format_model::{
 pub use history::{OperationError, UndoHistory};
 pub use ids::{CellAddress, ColumnGroupId, CustomFormatId, FieldId, OperationId, RecordId, TypeId};
 pub use operation::{ChangeInvalidation, DataOp, FormatOp, Operation, OperationEnvelope, SchemaOp};
-pub use record::{Record, RecordSubtree};
+pub use record::{FieldMap, Record, RecordSubtree};
 pub use schema::{
     ColumnGroup, CustomFormatDef, FieldDef, FieldKind, ListOption, ScalarKind, Schema, SchemaError,
     TypeDef, UniquePolicy, UniqueScope,
@@ -1007,5 +1007,52 @@ mod tests {
             doc.cell_overrides.get(&addr),
             Some(&CellOverride::Literal(Value::Text("42".into())))
         );
+    }
+
+    #[test]
+    fn compact_record_value_and_decimal_memory_layout_e01() {
+        let dec_sz = std::mem::size_of::<Decimal>();
+        let val_sz = std::mem::size_of::<Value>();
+        let rec_sz = std::mem::size_of::<Record>();
+        assert!(
+            dec_sz <= 24,
+            "Decimal deve ocupar <= 24 bytes (atual: {dec_sz})"
+        );
+        assert!(
+            val_sz <= 32,
+            "Value deve ocupar <= 32 bytes (atual: {val_sz})"
+        );
+        assert!(
+            rec_sz <= 128,
+            "Record deve ocupar <= 128 bytes (atual: {rec_sz})"
+        );
+
+        // Valida semântica de FieldMap (inserção, remoção, entry, igualdade independente de ordem e JSON serde).
+        let f1 = FieldId::from_u128(1);
+        let f2 = FieldId::from_u128(2);
+        let f3 = FieldId::from_u128(3);
+        let mut a: FieldMap<Vec<u32>> = FieldMap::with_capacity(2);
+        assert!(a.is_empty());
+        assert_eq!(a.insert(f1, vec![1, 2]), None);
+        assert_eq!(a.insert(f2, vec![3]), None);
+        assert_eq!(a.insert(f1, vec![10]), Some(vec![1, 2]));
+        a.entry(f3).or_default().push(99);
+        assert_eq!(a.get(&f3).map(Vec::as_slice), Some(&[99][..]));
+        assert_eq!(a.remove(&f2), Some(vec![3]));
+        assert!(!a.contains_key(&f2));
+
+        let mut b: FieldMap<Vec<u32>> = FieldMap::new();
+        b.insert(f3, vec![99]);
+        b.insert(f1, vec![10]);
+        assert_eq!(a, b);
+
+        let json = serde_json::to_string(&a).unwrap();
+        let back: FieldMap<Vec<u32>> = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, a);
+
+        let dec = Decimal::parse_canonical("-123456789012345.6789").unwrap();
+        let dec_json = serde_json::to_string(&dec).unwrap();
+        let dec_back: Decimal = serde_json::from_str(&dec_json).unwrap();
+        assert_eq!(dec_back, dec);
     }
 }

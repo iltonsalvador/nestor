@@ -34,42 +34,36 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::RwLock;
 
 #[derive(Clone, Debug)]
-struct RootHiddenCounts {
-    len: u8,
-    items: [(TypeId, usize); 2],
-    extra: Vec<(TypeId, usize)>,
+enum RootHiddenCounts {
+    Empty,
+    One(TypeId, usize),
+    Many(Box<[(TypeId, usize)]>),
 }
 
 impl RootHiddenCounts {
     fn from_slice(src: &[(TypeId, usize)]) -> Self {
-        let mut items = [(TypeId::from_u128(0), 0usize); 2];
-        let mut extra = Vec::new();
-        let len = src.len().min(2) as u8;
-        for (idx, &pair) in src.iter().enumerate() {
-            if idx < 2 {
-                items[idx] = pair;
-            } else {
-                extra.push(pair);
-            }
+        match src {
+            [] => Self::Empty,
+            &[(tid, cnt)] => Self::One(tid, cnt),
+            many => Self::Many(many.into()),
         }
-        Self { len, items, extra }
     }
 
     fn subtract_from(&self, dst: &mut HashMap<TypeId, usize>) {
-        for i in 0..(self.len as usize) {
-            let (tid, cnt) = self.items[i];
+        let mut sub_pair = |tid: TypeId, cnt: usize| {
             if let Some(entry) = dst.get_mut(&tid) {
                 *entry = entry.saturating_sub(cnt);
                 if *entry == 0 {
                     dst.remove(&tid);
                 }
             }
-        }
-        for &(tid, cnt) in &self.extra {
-            if let Some(entry) = dst.get_mut(&tid) {
-                *entry = entry.saturating_sub(cnt);
-                if *entry == 0 {
-                    dst.remove(&tid);
+        };
+        match self {
+            Self::Empty => {}
+            &Self::One(tid, cnt) => sub_pair(tid, cnt),
+            Self::Many(pairs) => {
+                for &(tid, cnt) in pairs {
+                    sub_pair(tid, cnt);
                 }
             }
         }

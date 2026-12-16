@@ -23,7 +23,7 @@
 
 use crate::format_model::Format;
 use crate::ids::{CellAddress, FieldId, RecordId, TypeId};
-use crate::record::{Record, RecordSubtree};
+use crate::record::{FieldMap, Record, RecordSubtree};
 use crate::schema::Schema;
 use crate::value::{CellOverride, Value};
 use serde::{Deserialize, Serialize};
@@ -221,7 +221,7 @@ impl Document {
         Some(RecordSubtree {
             id: rec.id,
             type_id: rec.type_id,
-            scalar_values: rec.scalar_values.clone(),
+            scalar_values: rec.scalar_values.to_hash_map(),
             children,
         })
     }
@@ -268,7 +268,8 @@ impl Document {
         let rec_id = subtree.id;
         let mut rec = Record::new(rec_id, subtree.type_id, parent);
         rec.sibling_index = sibling_index;
-        rec.scalar_values = subtree.scalar_values;
+        rec.scalar_values = FieldMap::from(subtree.scalar_values);
+        rec.child_lists = FieldMap::with_capacity(subtree.children.len());
         for (fid, child_subs) in subtree.children {
             let mut ids = Vec::with_capacity(child_subs.len());
             for (c_idx, child_sub) in child_subs.into_iter().enumerate() {

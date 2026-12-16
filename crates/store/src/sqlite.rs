@@ -588,16 +588,28 @@ impl SqliteStore {
             .iter()
             .map(|(&tid, td)| (tid, td.list_fields().map(|f| f.id).collect()))
             .collect();
+        let scalar_count_by_type: HashMap<TypeId, usize> = schema
+            .types
+            .iter()
+            .map(|(&tid, td)| {
+                let cnt = td.scalar_fields().filter(|f| f.formula.is_none()).count();
+                (tid, cnt.min(4))
+            })
+            .collect();
 
         fn insert_loaded_subtree(
             doc: &mut Document,
             list_fields_by_type: &HashMap<TypeId, Vec<FieldId>>,
+            scalar_count_by_type: &HashMap<TypeId, usize>,
             raw: RawRec,
             parent: Option<(RecordId, FieldId)>,
             sibling_index: usize,
             children_map: &mut HashMap<(RecordId, FieldId), Vec<RawRec>>,
         ) -> Result<(), StoreError> {
             let mut rec = Record::new(raw.id, raw.type_id, parent);
+            if let Some(&cap) = scalar_count_by_type.get(&raw.type_id) {
+                rec.scalar_values = nestor_core::FieldMap::with_capacity(cap);
+            }
             let mut pending_children: Vec<(FieldId, Vec<RawRec>)> = Vec::new();
             if let Some(list_fids) = list_fields_by_type.get(&raw.type_id) {
                 for &fid in list_fids {
@@ -619,6 +631,7 @@ impl SqliteStore {
                     insert_loaded_subtree(
                         doc,
                         list_fields_by_type,
+                        scalar_count_by_type,
                         ch,
                         Some((raw.id, fid)),
                         c_idx,
@@ -637,6 +650,7 @@ impl SqliteStore {
             insert_loaded_subtree(
                 &mut doc,
                 &list_fields_by_type,
+                &scalar_count_by_type,
                 r,
                 None,
                 idx,
