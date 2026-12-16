@@ -389,6 +389,14 @@ fn main() -> eframe::Result<()> {
         bench::run_benchmarks();
         return Ok(());
     }
+    if let Some(pos) = args.iter().position(|a| a == "--bench-real-100k-mem") {
+        let Some(path) = args.get(pos + 1) else {
+            eprintln!("Uso: --bench-real-100k-mem <caminho.eda>");
+            std::process::exit(2);
+        };
+        bench::run_real_world_100k_memory_isolated(std::path::Path::new(path));
+        return Ok(());
+    }
     let prefs = UserSettings::load();
     let session_state = AppSessionState::load();
     let show_dev_gallery = args.iter().any(|a| a == "--dev-gallery");

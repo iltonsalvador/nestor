@@ -1254,6 +1254,223 @@ fn create_version_backup(path: &Path, format_version: i64) -> Result<PathBuf, St
     )))
 }
 
+#[derive(Clone, Debug)]
+pub struct DbStatObject {
+    pub name: String,
+    pub pgsize_bytes: u64,
+    pub payload_bytes: u64,
+    pub unused_bytes: u64,
+    pub page_count: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct EdaSizeDiagnosis {
+    pub file_bytes: u64,
+    pub page_size: u64,
+    pub page_count: u64,
+    pub freelist_count: u64,
+    pub record_count: u64,
+    pub cell_count: u64,
+    pub objects: Vec<DbStatObject>,
+    pub vacuum_4k_bytes: Option<u64>,
+    pub vacuum_8k_bytes: Option<u64>,
+    pub vacuum_16k_bytes: Option<u64>,
+    pub no_parent_idx_bytes: Option<u64>,
+    pub v6_without_rowid_bytes: Option<u64>,
+    pub v6_compact_int_ids_bytes: Option<u64>,
+}
+
+fn query_dbstat_cli(path: &Path) -> Vec<DbStatObject> {
+    let Ok(out) = std::process::Command::new("sqlite3")
+        .arg("-readonly")
+        .arg("-separator")
+        .arg("|")
+        .arg(path)
+        .arg("SELECT name, SUM(pgsize), SUM(payload), SUM(unused), COUNT(*) FROM dbstat GROUP BY name ORDER BY SUM(pgsize) DESC;")
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.split('|');
+        let (Some(name), Some(pg), Some(pay), Some(un), Some(cnt)) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            continue;
+        };
+        if let (Ok(pgsize_bytes), Ok(payload_bytes), Ok(unused_bytes), Ok(page_count)) = (
+            pg.trim().parse::<u64>(),
+            pay.trim().parse::<u64>(),
+            un.trim().parse::<u64>(),
+            cnt.trim().parse::<u64>(),
+        ) {
+            rows.push(DbStatObject {
+                name: name.to_string(),
+                pgsize_bytes,
+                payload_bytes,
+                unused_bytes,
+                page_count,
+            });
+        }
+    }
+    rows
+}
+
+fn query_dbstat(conn: &Connection, path: &Path) -> Vec<DbStatObject> {
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT name, SUM(pgsize), SUM(payload), SUM(unused), COUNT(*) FROM dbstat GROUP BY name ORDER BY SUM(pgsize) DESC",
+    ) {
+        if let Ok(iter) = stmt.query_map([], |row| {
+            Ok(DbStatObject {
+                name: row.get(0)?,
+                pgsize_bytes: row.get::<_, i64>(1)?.max(0) as u64,
+                payload_bytes: row.get::<_, i64>(2)?.max(0) as u64,
+                unused_bytes: row.get::<_, i64>(3)?.max(0) as u64,
+                page_count: row.get::<_, i64>(4)?.max(0) as u64,
+            })
+        }) {
+            let collected: Vec<DbStatObject> = iter.flatten().collect();
+            if !collected.is_empty() {
+                return collected;
+            }
+        }
+    }
+    query_dbstat_cli(path)
+}
+
+/// Diagnostica tamanho físico por tabela/índice em `.eda` e mede reduções em cópias temporárias
+/// (lista sem mudança de formato e lista v6, sem alterar `FORMAT_VERSION`) (`[E06]`).
+pub fn diagnose_eda_file(path: &Path, work_dir: &Path) -> Result<EdaSizeDiagnosis, StoreError> {
+    let file_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let page_size = conn
+        .query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))
+        .unwrap_or(4096)
+        .max(0) as u64;
+    let page_count = conn
+        .query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0))
+        .unwrap_or(0)
+        .max(0) as u64;
+    let freelist_count = conn
+        .query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0))
+        .unwrap_or(0)
+        .max(0) as u64;
+    let record_count = conn
+        .query_row("SELECT COUNT(*) FROM records", [], |r| r.get::<_, i64>(0))
+        .unwrap_or(0)
+        .max(0) as u64;
+    let cell_count = conn
+        .query_row("SELECT COUNT(*) FROM scalar_values", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap_or(0)
+        .max(0) as u64;
+    let objects = query_dbstat(&conn, path);
+    drop(conn);
+
+    let run_copy_experiment = |label: &str, sql_batch: &str| -> Option<u64> {
+        let tmp_copy = work_dir.join(format!("diag_{label}.eda"));
+        fs::copy(path, &tmp_copy).ok()?;
+        let res = Connection::open(&tmp_copy).ok().and_then(|c| {
+            c.execute_batch(sql_batch).ok()?;
+            drop(c);
+            fs::metadata(&tmp_copy).ok().map(|m| m.len())
+        });
+        let _ = fs::remove_file(&tmp_copy);
+        res
+    };
+
+    let vacuum_4k_bytes = run_copy_experiment("vac4k", "PRAGMA page_size = 4096; VACUUM;");
+    let vacuum_8k_bytes = run_copy_experiment("vac8k", "PRAGMA page_size = 8192; VACUUM;");
+    let vacuum_16k_bytes = run_copy_experiment("vac16k", "PRAGMA page_size = 16384; VACUUM;");
+    let no_parent_idx_bytes = run_copy_experiment(
+        "noparentidx",
+        "DROP INDEX IF EXISTS idx_records_parent; VACUUM;",
+    );
+    let v6_without_rowid_bytes = run_copy_experiment(
+        "v6_wor",
+        "PRAGMA foreign_keys = OFF;
+        CREATE TABLE scalar_values_v6 (
+            record_id TEXT NOT NULL,
+            field_id TEXT NOT NULL,
+            value_kind TEXT NOT NULL,
+            value_text TEXT,
+            invalid_target TEXT,
+            PRIMARY KEY (record_id, field_id)
+        ) WITHOUT ROWID;
+        INSERT INTO scalar_values_v6 SELECT record_id, field_id, value_kind, value_text, invalid_target FROM scalar_values;
+        DROP TABLE scalar_values;
+        ALTER TABLE scalar_values_v6 RENAME TO scalar_values;
+        DROP INDEX IF EXISTS idx_records_parent;
+        VACUUM;",
+    );
+    let v6_compact_int_ids_bytes = run_copy_experiment(
+        "v6_int",
+        "PRAGMA foreign_keys = OFF;
+        CREATE TABLE rec_map (uuid TEXT PRIMARY KEY, rid INTEGER NOT NULL) WITHOUT ROWID;
+        INSERT INTO rec_map SELECT id, rowid FROM records;
+        CREATE TABLE fld_map (uuid TEXT PRIMARY KEY, fid INTEGER NOT NULL) WITHOUT ROWID;
+        INSERT INTO fld_map SELECT field_id, MIN(rowid) FROM scalar_values GROUP BY field_id;
+        CREATE TABLE records_v6 (
+            rid INTEGER PRIMARY KEY,
+            type_id INTEGER NOT NULL,
+            parent_id INTEGER,
+            parent_field_id INTEGER,
+            sort_order INTEGER NOT NULL
+        );
+        INSERT INTO records_v6
+        SELECT rm.rid, 0, prm.rid, NULL, r.position
+        FROM records r
+        JOIN rec_map rm ON rm.uuid = r.id
+        LEFT JOIN rec_map prm ON prm.uuid = r.parent_id;
+        CREATE TABLE scalar_values_v6 (
+            rid INTEGER NOT NULL,
+            fid INTEGER NOT NULL,
+            vk INTEGER NOT NULL,
+            val TEXT,
+            PRIMARY KEY (rid, fid)
+        ) WITHOUT ROWID;
+        INSERT INTO scalar_values_v6
+        SELECT rm.rid, fm.fid, 0, s.value_text
+        FROM scalar_values s
+        JOIN rec_map rm ON rm.uuid = s.record_id
+        JOIN fld_map fm ON fm.uuid = s.field_id;
+        DROP TABLE scalar_values;
+        DROP TABLE records;
+        DROP TABLE rec_map;
+        DROP TABLE fld_map;
+        VACUUM;",
+    );
+
+    Ok(EdaSizeDiagnosis {
+        file_bytes,
+        page_size,
+        page_count,
+        freelist_count,
+        record_count,
+        cell_count,
+        objects,
+        vacuum_4k_bytes,
+        vacuum_8k_bytes,
+        vacuum_16k_bytes,
+        no_parent_idx_bytes,
+        v6_without_rowid_bytes,
+        v6_compact_int_ids_bytes,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

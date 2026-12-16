@@ -26,7 +26,7 @@ pub mod lock;
 pub mod sqlite;
 
 pub use lock::{detect_sync_or_network_path, DocumentLock, LockMetadata, SyncWarningKind};
-pub use sqlite::SqliteStore;
+pub use sqlite::{diagnose_eda_file, DbStatObject, EdaSizeDiagnosis, SqliteStore};
 
 use nestor_core::Document;
 use nestor_view::ViewState;
