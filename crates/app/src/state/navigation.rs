@@ -264,6 +264,7 @@ impl EditorApp {
     pub fn select_all_smart(&mut self) {
         let active_tid = match &self.view.selection {
             Some(Selection::Columns(cols)) if !cols.is_empty() => Some(cols[0].0),
+            Some(Selection::AllVisible) => Some(self.document.schema.root_type),
             Some(Selection::Records(rids)) if !rids.is_empty() => {
                 self.document.record(rids[0]).map(|r| r.type_id)
             }
@@ -299,9 +300,8 @@ impl EditorApp {
         };
 
         if already_block_selected || block_cols.is_empty() {
-            let roots = self.view_cache.visible_roots.clone();
-            if !roots.is_empty() {
-                self.view.selection = Some(Selection::Records(roots));
+            if !self.view_cache.visible_roots.is_empty() {
+                self.view.selection = Some(Selection::AllVisible);
                 self.update_quick_summary();
             }
         } else {
@@ -347,12 +347,20 @@ impl EditorApp {
     }
 
     pub fn select_all_visible_in_block(&mut self, type_id: TypeId) {
-        let rids = self.visible_records_of_type(type_id);
-        if rids.is_empty() {
-            return;
-        }
-        let first_rid = rids[0];
-        self.view.selection = Some(Selection::Records(rids));
+        let first_rid = if type_id == self.document.schema.root_type {
+            let Some(&first) = self.view_cache.visible_roots.first() else {
+                return;
+            };
+            self.view.selection = Some(Selection::AllVisible);
+            first
+        } else {
+            let rids = self.visible_records_of_type(type_id);
+            let Some(&first) = rids.first() else {
+                return;
+            };
+            self.view.selection = Some(Selection::Records(rids));
+            first
+        };
         if let Some(first_fid) = self
             .document
             .schema
@@ -474,6 +482,9 @@ impl EditorApp {
 
     pub fn delete_record_or_selected(&mut self, fallback_record_id: Option<RecordId>) {
         let targets: Vec<RecordId> = match &self.view.selection {
+            Some(Selection::AllVisible) if !self.view_cache.visible_roots.is_empty() => {
+                self.view_cache.visible_roots.clone()
+            }
             Some(Selection::Records(rids)) if !rids.is_empty() => rids.clone(),
             _ => fallback_record_id.into_iter().collect(),
         };
@@ -503,10 +514,11 @@ impl EditorApp {
         if let Some(GridTarget::Cell(addr)) = self.active_target {
             return Some(addr.record_id);
         }
-        if let Some(Selection::Records(rids)) = &self.view.selection {
-            return rids.first().copied();
+        match &self.view.selection {
+            Some(Selection::AllVisible) => self.view_cache.visible_roots.first().copied(),
+            Some(Selection::Records(rids)) => rids.first().copied(),
+            _ => None,
         }
-        None
     }
 
     #[must_use]
@@ -532,6 +544,9 @@ impl EditorApp {
 
     #[must_use]
     pub fn is_record_in_active_ancestry(&self, target_id: RecordId) -> bool {
+        if matches!(self.view.selection, Some(Selection::AllVisible)) {
+            return true;
+        }
         if let Some(Selection::Records(rids)) = &self.view.selection {
             if rids.contains(&target_id) {
                 return true;
@@ -559,6 +574,13 @@ impl EditorApp {
     pub fn related_highlight(&self, selected_cells: &HashSet<CellAddress>) -> RelatedHighlight {
         match &self.view.selection {
             None | Some(Selection::Columns(_)) => RelatedHighlight::default(),
+            Some(Selection::AllVisible) => {
+                if self.view_cache.visible_roots.is_empty() {
+                    RelatedHighlight::default()
+                } else {
+                    RelatedHighlight::all()
+                }
+            }
             Some(Selection::Cell(addr)) => {
                 RelatedHighlight::from_seeds(&self.document, std::iter::once(addr.record_id))
             }

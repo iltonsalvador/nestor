@@ -139,6 +139,20 @@ impl VisibleSelection {
                     }
                 }
             }
+            Some(Selection::AllVisible) => {
+                selected_records.reserve(plan.bands.len() + plan.record_bars.len());
+                selected_cells.reserve(plan.cells.len());
+                for band in &plan.bands {
+                    selected_records.insert(band.root_id);
+                }
+                for bar in &plan.record_bars {
+                    selected_records.insert(bar.record_id);
+                }
+                for cell in &plan.cells {
+                    selected_cells.insert(cell.address);
+                    selected_records.insert(cell.address.record_id);
+                }
+            }
             Some(Selection::Records(rids)) => {
                 if !rids.is_empty()
                     && rids.len() == app.view_cache.visible_roots.len()
@@ -496,7 +510,7 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
     let mut per_range_rects: Vec<Option<egui::Rect>> = vec![None; range_boxes.len()];
     let is_col_or_rec_sel = matches!(
         app.view.selection,
-        Some(Selection::Columns(_) | Selection::Records(_))
+        Some(Selection::Columns(_) | Selection::Records(_) | Selection::AllVisible)
     );
     let mut col_rec_bounds: Option<egui::Rect> = None;
 

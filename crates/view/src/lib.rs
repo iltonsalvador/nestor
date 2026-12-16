@@ -59,6 +59,8 @@ pub enum Selection {
     },
     MultiRanges(Vec<CellRange>),
     Records(Vec<RecordId>),
+    /// Seleção de todos os registros raiz visíveis em O(1) sem clonar `visible_roots` (`[E03]`).
+    AllVisible,
     Columns(Vec<(TypeId, FieldId)>),
 }
 
@@ -69,7 +71,7 @@ impl Selection {
             Self::Cell(c) => Some(*c),
             Self::VisualRange { focus, .. } => Some(*focus),
             Self::MultiRanges(ranges) => ranges.last().map(|r| r.focus),
-            Self::Records(_) | Self::Columns(_) => None,
+            Self::Records(_) | Self::AllVisible | Self::Columns(_) => None,
         }
     }
 
@@ -79,7 +81,7 @@ impl Selection {
             Self::Cell(c) => vec![CellRange::new(*c, *c)],
             Self::VisualRange { anchor, focus } => vec![CellRange::new(*anchor, *focus)],
             Self::MultiRanges(ranges) => ranges.clone(),
-            Self::Records(_) | Self::Columns(_) => Vec::new(),
+            Self::Records(_) | Self::AllVisible | Self::Columns(_) => Vec::new(),
         }
     }
 
@@ -91,7 +93,7 @@ impl Selection {
             Self::MultiRanges(ranges) => {
                 ranges.len() > 1 || ranges.iter().any(|r| r.anchor != r.focus)
             }
-            Self::Records(_) | Self::Columns(_) => true,
+            Self::Records(_) | Self::AllVisible | Self::Columns(_) => true,
         }
     }
 }

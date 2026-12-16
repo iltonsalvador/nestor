@@ -423,6 +423,16 @@ impl EditorApp {
         }
     }
 
+    pub(super) fn cancel_background_quick_summary(&mut self) {
+        if let Some(handle) = self.background_quick_summary.take() {
+            handle
+                .cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.quick_summary_generation = self.quick_summary_generation.wrapping_add(1);
+            let _ = handle.join.join();
+        }
+    }
+
     pub fn spawn_background_view_rebuild(&mut self, ctx: Option<&egui::Context>) {
         let prev_status = if let Some(old) = self.background_view_rebuild.take() {
             old.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -489,6 +499,7 @@ impl EditorApp {
     }
 
     pub fn new_document(&mut self) {
+        self.cancel_background_quick_summary();
         self.flush_background_tasks();
         self.release_current_lock();
         let t = self.t();
@@ -565,6 +576,7 @@ impl EditorApp {
     }
 
     pub(super) fn finish_open_path(&mut self, path: PathBuf, lock: DocumentLock) {
+        self.cancel_background_quick_summary();
         self.flush_background_tasks();
         let has_recovery = SqliteStore::recovery_path_for(&path).exists();
         match self.store.load(&path) {
@@ -711,6 +723,7 @@ impl EditorApp {
         self.background_save.is_some()
             || self.background_recovery.is_some()
             || self.background_view_rebuild.is_some()
+            || self.background_quick_summary.is_some()
             || self.system_font_rx.is_some()
     }
 
@@ -777,6 +790,26 @@ impl EditorApp {
                 }
             }
         }
+        if let Some(handle) = self.background_quick_summary.take() {
+            match handle.rx.try_recv() {
+                Ok(maybe_res) => {
+                    let _ = handle.join.join();
+                    if let Some(res) = maybe_res {
+                        if res.generation == self.quick_summary_generation
+                            && res.doc_revision == self.doc_revision
+                        {
+                            self.quick_summary = res.quick_summary;
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.background_quick_summary = Some(handle);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    let _ = handle.join.join();
+                }
+            }
+        }
     }
 
     fn apply_background_view_rebuild(&mut self, res: BackgroundViewRebuildResult) {
@@ -809,6 +842,17 @@ impl EditorApp {
             self.status_message = handle.prev_status;
             if let Some(res) = received {
                 self.apply_background_view_rebuild(res);
+            }
+        }
+        if let Some(handle) = self.background_quick_summary.take() {
+            let received = handle.rx.recv().ok().flatten();
+            let _ = handle.join.join();
+            if let Some(res) = received {
+                if res.generation == self.quick_summary_generation
+                    && res.doc_revision == self.doc_revision
+                {
+                    self.quick_summary = res.quick_summary;
+                }
             }
         }
     }

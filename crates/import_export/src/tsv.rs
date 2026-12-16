@@ -80,29 +80,9 @@ pub fn selection_to_tsv_with_locale(
             }
             lines.join("\n")
         }
-        Selection::Records(ids) => {
-            let mut lines = Vec::new();
-            let hidden = view.hidden_fields_by_collapsed_groups(&doc.schema);
-            for &rid in ids {
-                if let Some(rec) = doc.record(rid) {
-                    if let Some(td) = doc.schema.type_def(rec.type_id) {
-                        let cols: Vec<String> = td
-                            .scalar_fields()
-                            .filter(|f| !hidden.contains(&f.id))
-                            .map(|f| {
-                                format_cell_for_clipboard(
-                                    doc,
-                                    cache,
-                                    CellAddress::new(rid, f.id),
-                                    locale,
-                                )
-                            })
-                            .collect();
-                        lines.push(cols.join("\t"));
-                    }
-                }
-            }
-            lines.join("\n")
+        Selection::Records(ids) => records_slice_to_tsv(doc, view, cache, ids, locale),
+        Selection::AllVisible => {
+            records_slice_to_tsv(doc, view, cache, &cache.visible_roots, locale)
         }
         Selection::Columns(cols) => {
             if cols.is_empty() {
@@ -161,6 +141,32 @@ pub fn selection_to_tsv_with_locale(
             lines.join("\n")
         }
     }
+}
+
+fn records_slice_to_tsv(
+    doc: &Document,
+    view: &ViewState,
+    cache: &ViewCache,
+    ids: &[RecordId],
+    locale: NumberLocale,
+) -> String {
+    let mut lines = Vec::with_capacity(ids.len());
+    let hidden = view.hidden_fields_by_collapsed_groups(&doc.schema);
+    for &rid in ids {
+        if let Some(rec) = doc.record(rid) {
+            if let Some(td) = doc.schema.type_def(rec.type_id) {
+                let cols: Vec<String> = td
+                    .scalar_fields()
+                    .filter(|f| !hidden.contains(&f.id))
+                    .map(|f| {
+                        format_cell_for_clipboard(doc, cache, CellAddress::new(rid, f.id), locale)
+                    })
+                    .collect();
+                lines.push(cols.join("\t"));
+            }
+        }
+    }
+    lines.join("\n")
 }
 
 fn range_to_tsv_lines(

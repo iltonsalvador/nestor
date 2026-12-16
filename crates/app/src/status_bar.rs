@@ -84,7 +84,17 @@ pub fn draw_status_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                 ui.label(egui::RichText::new(&app.status_message).size(pal.fonts.small));
                 ui.separator();
 
-                let addr_str = if let Some(Selection::Records(rids)) = &app.view.selection {
+                let addr_str = if let Some(Selection::AllVisible) = &app.view.selection {
+                    if let Some(&first_rid) = app.view_cache.visible_roots.first() {
+                        app.document.readable_record_address_with_fallbacks(
+                            first_rid,
+                            &t.schema_defaults.fallback_collection,
+                            &t.schema_defaults.fallback_record,
+                        )
+                    } else {
+                        "—".to_string()
+                    }
+                } else if let Some(Selection::Records(rids)) = &app.view.selection {
                     if let Some(&first_rid) = rids.first() {
                         app.document.readable_record_address_with_fallbacks(
                             first_rid,

@@ -394,6 +394,18 @@ struct BackgroundViewRebuildHandle {
     prev_status: String,
 }
 
+pub(super) struct BackgroundQuickSummaryResult {
+    pub(super) generation: u64,
+    pub(super) doc_revision: u64,
+    pub(super) quick_summary: Option<String>,
+}
+
+pub(super) struct BackgroundQuickSummaryHandle {
+    pub(super) cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(super) rx: std::sync::mpsc::Receiver<Option<BackgroundQuickSummaryResult>>,
+    pub(super) join: std::thread::JoinHandle<()>,
+}
+
 pub struct EditorApp {
     pub document: std::sync::Arc<Document>,
     pub history: UndoHistory,
@@ -494,6 +506,8 @@ pub struct EditorApp {
     background_recovery: Option<BackgroundRecoveryHandle>,
     background_view_rebuild: Option<BackgroundViewRebuildHandle>,
     pub(super) view_rebuild_generation: u64,
+    pub(super) background_quick_summary: Option<BackgroundQuickSummaryHandle>,
+    pub(super) quick_summary_generation: u64,
     pub merge_highlight_cells: HashSet<CellAddress>,
     pub merge_highlight_records: HashSet<RecordId>,
     /// Caminho da última planilha importada apenas nesta sessão (I98: nunca gravado em disco).
@@ -682,6 +696,8 @@ impl EditorApp {
             background_recovery: None,
             background_view_rebuild: None,
             view_rebuild_generation: 0,
+            background_quick_summary: None,
+            quick_summary_generation: 0,
             merge_highlight_cells: HashSet::new(),
             merge_highlight_records: HashSet::new(),
             last_excel_import_path: None,
@@ -1249,6 +1265,7 @@ impl EditorApp {
             Some(GridTarget::AddChildSlot { parent_id, .. })
             | Some(GridTarget::CollapsedBadge { parent_id, .. }) => Some(*parent_id),
             None => match &self.view.selection {
+                Some(Selection::AllVisible) => self.view_cache.visible_roots.first().copied(),
                 Some(Selection::Records(rids)) => rids.first().copied(),
                 _ => self
                     .view
@@ -2167,5 +2184,72 @@ mod tests {
             let _ly = LayoutEngine::build(&loaded, &lview, &vc);
         }
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn ctrl_a_activation_is_fast_and_materializes_only_on_consume_e03() {
+        use nestor_core::synthetic::build_synthetic_benchmark;
+        use nestor_import_export::selection_to_tsv_with_locale;
+
+        let mut app = EditorApp::new_headless_bench(Locale::PtBr);
+        let (doc, _ids) = build_synthetic_benchmark(10_000, 42);
+        app.document = std::sync::Arc::new(doc);
+        app.rebuild_view_and_layout();
+        app.select_first_cell();
+
+        let t0 = std::time::Instant::now();
+        app.select_all_smart();
+        app.select_all_smart();
+        let dt = t0.elapsed();
+        assert!(matches!(app.view.selection, Some(Selection::AllVisible)));
+        assert!(
+            dt < std::time::Duration::from_millis(5),
+            "Ctrl+A em 10k deve ser O(1) (< 5ms), levou {dt:?}"
+        );
+        app.flush_background_tasks();
+
+        // Equivalência ao materializar apenas sob demanda (TSV e células selecionadas) em doc menor.
+        let (small_doc, _sids) = build_synthetic_benchmark(25, 42);
+        let mut app_all = EditorApp::new_headless_bench(Locale::PtBr);
+        app_all.document = std::sync::Arc::new(small_doc);
+        app_all.rebuild_view_and_layout();
+        app_all.select_first_cell();
+        app_all.select_all_smart();
+        app_all.select_all_smart();
+        assert!(matches!(
+            app_all.view.selection,
+            Some(Selection::AllVisible)
+        ));
+
+        let mut app_rec = EditorApp::new_headless_bench(Locale::PtBr);
+        app_rec.document = std::sync::Arc::clone(&app_all.document);
+        app_rec.rebuild_view_and_layout();
+        app_rec.view.selection = Some(Selection::Records(app_rec.view_cache.visible_roots.clone()));
+        app_rec.update_quick_summary();
+
+        assert_eq!(
+            app_all.selected_cell_addresses(),
+            app_rec.selected_cell_addresses()
+        );
+        assert_eq!(app_all.quick_summary, app_rec.quick_summary);
+        let tsv_all = selection_to_tsv_with_locale(
+            &app_all.document,
+            &app_all.view,
+            &app_all.view_cache,
+            &[],
+            app_all.number_locale(),
+        );
+        let tsv_rec = selection_to_tsv_with_locale(
+            &app_rec.document,
+            &app_rec.view,
+            &app_rec.view_cache,
+            &[],
+            app_rec.number_locale(),
+        );
+        assert_eq!(tsv_all, tsv_rec);
+
+        app_all.apply_format_to_selection(|f| f.bold = Some(true));
+        app_rec.apply_format_to_selection(|f| f.bold = Some(true));
+        assert_eq!(app_all.document.cell_formats, app_rec.document.cell_formats);
     }
 }

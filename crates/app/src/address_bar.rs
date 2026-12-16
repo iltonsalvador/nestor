@@ -50,7 +50,23 @@ pub fn draw_address_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
     frame.show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         ui.horizontal(|ui| {
-            let addr_label = if let Some(Selection::Records(rids)) = &app.view.selection {
+            let addr_label = if let Some(Selection::AllVisible) = &app.view.selection {
+                if let Some(&first_rid) = app.view_cache.visible_roots.first() {
+                    let base = app.document.readable_record_address_with_fallbacks(
+                        first_rid,
+                        &t.schema_defaults.fallback_collection,
+                        &t.schema_defaults.fallback_record,
+                    );
+                    let cnt = app.view_cache.visible_roots.len();
+                    if cnt > 1 {
+                        fmt2(&t.address_bar.selected_count, base, cnt)
+                    } else {
+                        base
+                    }
+                } else {
+                    t.address_bar.no_selection.clone()
+                }
+            } else if let Some(Selection::Records(rids)) = &app.view.selection {
                 if let Some(&first_rid) = rids.first() {
                     let base = app.document.readable_record_address_with_fallbacks(
                         first_rid,

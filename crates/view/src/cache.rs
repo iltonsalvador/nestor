@@ -1348,6 +1348,18 @@ impl ViewCache {
                     .is_some_and(|(tid, _)| tid != doc.schema.root_type)
         })
     }
+
+    /// Retorna `true` se o registro raiz está visível na visão atual em O(1).
+    #[must_use]
+    pub fn is_root_visible(&self, root_id: RecordId) -> bool {
+        self.visible_root_set.contains(&root_id)
+    }
+
+    /// Clona o mapa de filhos visíveis filtrados/ordenados (vazio quando não há filtro/ordenação em filhos).
+    #[must_use]
+    pub fn visible_children_clone(&self) -> HashMap<(RecordId, FieldId), Vec<RecordId>> {
+        self.visible_children.clone()
+    }
 }
 
 fn push_direct_value_to_stream(val: &Value, stream: &mut AggStream) {

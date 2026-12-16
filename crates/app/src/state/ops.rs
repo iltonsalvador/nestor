@@ -123,6 +123,10 @@ impl EditorApp {
                 .document
                 .record(addr.record_id)
                 .is_some_and(|r| cols.contains(&(r.type_id, addr.field_id))),
+            Selection::AllVisible => self
+                .document
+                .root_ancestor(addr.record_id)
+                .is_some_and(|r| self.view_cache.is_root_visible(r)),
             Selection::Records(rids) => {
                 if rids.is_empty() {
                     return false;
@@ -201,6 +205,11 @@ impl EditorApp {
             Selection::MultiRanges(ranges) => {
                 for r in ranges {
                     self.collect_range_cells(r.anchor, r.focus, &mut seen, &mut out);
+                }
+            }
+            Selection::AllVisible => {
+                for &rid in &self.view_cache.visible_roots {
+                    self.collect_record_subtree_cells(rid, &mut seen, &mut out);
                 }
             }
             Selection::Records(rids) => {
@@ -731,51 +740,12 @@ impl EditorApp {
                     self.status_message = self.t().formulas.paste_skipped_readonly.clone();
                 }
             }
+            Selection::AllVisible => {
+                let rids = self.view_cache.visible_roots.clone();
+                self.paste_into_records(&rids, matrix, year);
+            }
             Selection::Records(rids) => {
-                if rids.is_empty() {
-                    return;
-                }
-                if matrix.len() == 1 && rids.len() > 1 {
-                    let mut ops = Vec::new();
-                    let mut skipped_calc = false;
-                    for rid in rids {
-                        if let Some(rec) = self.document.record(rid) {
-                            if let Some(td) = self.document.schema.type_def(rec.type_id) {
-                                for (c_off, f) in td.scalar_fields().enumerate() {
-                                    if let Some(raw) = matrix[0].get(c_off) {
-                                        if f.is_calculated() {
-                                            skipped_calc = true;
-                                            continue;
-                                        }
-                                        let sk = f.scalar_kind().unwrap_or(ScalarKind::Text);
-                                        ops.push(Operation::Data(DataOp::SetCellValue {
-                                            address: CellAddress::new(rid, f.id),
-                                            value: parse_user_input(raw, sk, year),
-                                        }));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if !ops.is_empty() {
-                        let lbl = self.t().messages.op_paste_rows.clone();
-                        self.apply_op(Operation::Batch(ops), &lbl);
-                    }
-                    if skipped_calc {
-                        self.status_message = self.t().formulas.paste_skipped_readonly.clone();
-                    }
-                    return;
-                }
-                let Some(start_cell) = self.document.record(rids[0]).and_then(|rec| {
-                    self.document
-                        .schema
-                        .type_def(rec.type_id)
-                        .and_then(|td| td.scalar_fields().next())
-                        .map(|f| CellAddress::new(rids[0], f.id))
-                }) else {
-                    return;
-                };
-                self.paste_from_start_cell(start_cell, matrix);
+                self.paste_into_records(&rids, matrix, year);
             }
             Selection::Cell(addr) => {
                 self.paste_from_start_cell(addr, matrix);
@@ -971,6 +941,7 @@ impl EditorApp {
     }
 
     pub fn update_quick_summary(&mut self) {
+        self.cancel_background_quick_summary();
         let Some(sel) = &self.view.selection else {
             self.quick_summary = None;
             return;
@@ -980,274 +951,78 @@ impl EditorApp {
             return;
         }
 
-        struct QuickSummaryAcc {
-            total_cells: usize,
-            count: usize,
-            sum: nestor_core::Decimal,
-            num_count: usize,
-            common_currency: Option<Option<NumberFormat>>,
-            is_en: bool,
-            no_overrides: bool,
-            no_cell_formats: bool,
-        }
-
-        impl QuickSummaryAcc {
-            fn push_currency(&mut self, nf: Option<NumberFormat>) {
-                match &self.common_currency {
-                    None => self.common_currency = Some(nf),
-                    Some(prev) if prev == &nf => {}
-                    Some(_) => self.common_currency = Some(None),
-                }
+        const ASYNC_QUICK_SUMMARY_MIN_ROOTS: usize = 500;
+        let needs_async = match sel {
+            Selection::AllVisible | Selection::Columns(_) => {
+                self.view_cache.visible_roots.len() > ASYNC_QUICK_SUMMARY_MIN_ROOTS
             }
-
-            fn push_cell_slow(
-                &mut self,
-                app: &EditorApp,
-                addr: CellAddress,
-                col_fmt: Option<&nestor_core::Format>,
-            ) {
-                self.total_cells += 1;
-                let ev = app
-                    .view_cache
-                    .eval_cell_locale(&app.document, addr, self.is_en);
-                let is_err = ev.as_error().is_some();
-                let v = ev.to_core_value_for_locale(app.locale);
-                if v.is_null() {
-                    return;
-                }
-                self.count += 1;
-                if is_err {
-                    return;
-                }
-                if let Some(d) = v.as_number() {
-                    if let Ok(next) = self.sum.checked_add(d) {
-                        self.sum = next;
-                        self.num_count += 1;
-                        let resolved = resolve_format(
-                            app.document.cell_formats.get(&addr),
-                            col_fmt,
-                            ScalarKind::Number,
-                        );
-                        let nf = match resolved.number_format {
-                            nf @ NumberFormat::Currency { .. } => Some(nf),
-                            _ => None,
-                        };
-                        self.push_currency(nf);
-                    }
-                }
-            }
-
-            fn push_scalar_fast(
-                &mut self,
-                app: &EditorApp,
-                rec: &nestor_core::Record,
-                fid: FieldId,
-                is_calc: bool,
-                col_currency: &Option<NumberFormat>,
-                col_fmt: &nestor_core::Format,
-            ) {
-                let addr = CellAddress::new(rec.id, fid);
-                if !is_calc && self.no_overrides {
-                    self.total_cells += 1;
-                    match rec.get_scalar(fid) {
-                        Value::Null => {}
-                        Value::Invalid { .. } => {
-                            self.count += 1;
-                        }
-                        Value::Number(d) => {
-                            self.count += 1;
-                            if let Ok(next) = self.sum.checked_add(*d) {
-                                self.sum = next;
-                                self.num_count += 1;
-                                if self.no_cell_formats
-                                    || !app.document.cell_formats.contains_key(&addr)
-                                {
-                                    self.push_currency(col_currency.clone());
-                                } else {
-                                    let resolved = resolve_format(
-                                        app.document.cell_formats.get(&addr),
-                                        Some(col_fmt),
-                                        ScalarKind::Number,
-                                    );
-                                    let nf = match resolved.number_format {
-                                        nf @ NumberFormat::Currency { .. } => Some(nf),
-                                        _ => None,
-                                    };
-                                    self.push_currency(nf);
-                                }
-                            }
-                        }
-                        _ => {
-                            self.count += 1;
-                        }
-                    }
-                } else {
-                    self.push_cell_slow(app, addr, Some(col_fmt));
-                }
-            }
-        }
-
-        let is_en = !self.locale.uses_decimal_comma();
-        let mut acc = QuickSummaryAcc {
-            total_cells: 0,
-            count: 0,
-            sum: nestor_core::Decimal::ZERO,
-            num_count: 0,
-            common_currency: None,
-            is_en,
-            no_overrides: self.document.cell_overrides.is_empty(),
-            no_cell_formats: self.document.cell_formats.is_empty(),
+            Selection::Records(rids) => rids.len() > ASYNC_QUICK_SUMMARY_MIN_ROOTS,
+            Selection::Cell(_) | Selection::VisualRange { .. } | Selection::MultiRanges(_) => false,
         };
 
-        match sel {
-            Selection::Cell(_) => {
-                self.quick_summary = None;
-                return;
-            }
-            Selection::Records(rids) => {
-                if rids.is_empty() {
-                    self.quick_summary = None;
-                    return;
-                }
-                struct ColSummaryMeta<'a> {
-                    fid: FieldId,
-                    is_calc: bool,
-                    col_currency: Option<NumberFormat>,
-                    col_fmt: &'a nestor_core::Format,
-                }
-                struct TypeMeta<'a> {
-                    scalars: Vec<ColSummaryMeta<'a>>,
-                    lists: Vec<FieldId>,
-                }
-                let mut type_meta: HashMap<TypeId, TypeMeta<'_>> =
-                    HashMap::with_capacity(self.document.schema.types.len());
-                for (&tid, td) in &self.document.schema.types {
-                    let mut scalars = Vec::new();
-                    for f in td.scalar_fields() {
-                        let is_calc = f.is_calculated();
-                        let resolved = resolve_format(None, Some(&f.format), ScalarKind::Number);
-                        let col_currency = match resolved.number_format {
-                            nf @ NumberFormat::Currency { .. } => Some(nf),
-                            _ => None,
-                        };
-                        scalars.push(ColSummaryMeta {
-                            fid: f.id,
-                            is_calc,
-                            col_currency,
-                            col_fmt: &f.format,
-                        });
-                    }
-                    let lists = td.list_fields().map(|f| f.id).collect();
-                    type_meta.insert(tid, TypeMeta { scalars, lists });
-                }
+        let locale = self.locale;
+        let num_locale = self.number_locale();
 
-                let all_disjoint_roots = rids.len() <= 1
-                    || (rids.len() == self.view_cache.visible_roots.len()
-                        && rids.as_slice() == self.view_cache.visible_roots.as_slice());
-                let mut seen_records: Option<HashSet<RecordId>> = if all_disjoint_roots {
-                    None
-                } else {
-                    Some(HashSet::new())
-                };
-                let mut stack: Vec<RecordId> = Vec::with_capacity(rids.len());
-                for &rid in rids.iter().rev() {
-                    stack.push(rid);
-                }
-                while let Some(rid) = stack.pop() {
-                    if let Some(seen) = seen_records.as_mut() {
-                        if !seen.insert(rid) {
-                            continue;
-                        }
-                    }
-                    let Some(rec) = self.document.record(rid) else {
-                        continue;
-                    };
-                    let Some(meta) = type_meta.get(&rec.type_id) else {
-                        continue;
-                    };
-                    for col in &meta.scalars {
-                        acc.push_scalar_fast(
-                            self,
-                            rec,
-                            col.fid,
-                            col.is_calc,
-                            &col.col_currency,
-                            col.col_fmt,
-                        );
-                    }
-                    for &lf_id in &meta.lists {
-                        for &cid in self.view_cache.children_for(&self.document, rid, lf_id) {
-                            stack.push(cid);
-                        }
-                    }
-                }
-            }
-            Selection::Columns(cols) => {
-                for (tid, _) in self.document.schema.preorder_types() {
-                    let Some(td) = self.document.schema.type_def(tid) else {
-                        continue;
-                    };
-                    let ordered_fields: Vec<(
-                        FieldId,
-                        bool,
-                        Option<NumberFormat>,
-                        &nestor_core::Format,
-                    )> = td
-                        .scalar_fields()
-                        .filter(|f| cols.contains(&(tid, f.id)))
-                        .map(|f| {
-                            let resolved =
-                                resolve_format(None, Some(&f.format), ScalarKind::Number);
-                            let col_curr = match resolved.number_format {
-                                nf @ NumberFormat::Currency { .. } => Some(nf),
-                                _ => None,
-                            };
-                            (f.id, f.is_calculated(), col_curr, &f.format)
-                        })
-                        .collect();
-                    if ordered_fields.is_empty() {
-                        continue;
-                    }
-                    for rid in self.visible_records_of_type(tid) {
-                        let Some(rec) = self.document.record(rid) else {
-                            continue;
-                        };
-                        for &(fid, is_calc, ref col_curr, col_fmt) in &ordered_fields {
-                            acc.push_scalar_fast(self, rec, fid, is_calc, col_curr, col_fmt);
-                        }
-                    }
-                }
-            }
-            Selection::VisualRange { .. } | Selection::MultiRanges(_) => {
-                for addr in self.selected_cell_addresses() {
-                    let col_fmt = self
-                        .document
-                        .schema
-                        .find_field(addr.field_id)
-                        .map(|(_, f)| &f.format);
-                    acc.push_cell_slow(self, addr, col_fmt);
-                }
-            }
-        }
-
-        if acc.total_cells <= 1 {
+        if needs_async {
+            self.quick_summary_generation = self.quick_summary_generation.wrapping_add(1);
+            let generation = self.quick_summary_generation;
+            let doc_revision = self.doc_revision;
+            let doc_snap = std::sync::Arc::clone(&self.document);
+            let sel_snap = sel.clone();
+            let snapshot = QuickSummarySnapshot {
+                visible_roots: self.view_cache.visible_roots.clone(),
+                visible_children: self.view_cache.visible_children_clone(),
+            };
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cancel_bg = std::sync::Arc::clone(&cancel);
             self.quick_summary = None;
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            let join = std::thread::spawn(move || {
+                let mut eval = QuickSummaryEval::Owned(None);
+                let computed = compute_quick_summary(
+                    &doc_snap,
+                    &snapshot,
+                    &mut eval,
+                    &sel_snap,
+                    &snapshot.visible_roots,
+                    None,
+                    locale,
+                    num_locale,
+                    Some(&cancel_bg),
+                );
+                let _ = tx.send(computed.map(|quick_summary| BackgroundQuickSummaryResult {
+                    generation,
+                    doc_revision,
+                    quick_summary,
+                }));
+            });
+
+            self.background_quick_summary = Some(BackgroundQuickSummaryHandle { cancel, rx, join });
             return;
         }
-        if acc.num_count > 0 {
-            let mut fmt = resolve_format(None, None, ScalarKind::Number);
-            if let Some(Some(nf)) = acc.common_currency {
-                fmt.number_format = nf;
-            }
-            let sum_str =
-                format_value_with_locale(&Value::Number(acc.sum), &fmt, self.number_locale());
-            self.quick_summary = Some(fmt2(
-                &self.t().status_bar.quick_count_sum,
-                acc.count,
-                sum_str,
-            ));
+
+        let range_addrs = if matches!(
+            sel,
+            Selection::VisualRange { .. } | Selection::MultiRanges(_)
+        ) {
+            Some(self.selected_cell_addresses())
         } else {
-            self.quick_summary = Some(fmt1(&self.t().status_bar.quick_count, acc.count));
+            None
+        };
+        let mut eval = QuickSummaryEval::Borrowed(&self.view_cache);
+        if let Some(summary) = compute_quick_summary(
+            &self.document,
+            &self.view_cache,
+            &mut eval,
+            sel,
+            &self.view_cache.visible_roots,
+            range_addrs.as_deref(),
+            locale,
+            num_locale,
+            None,
+        ) {
+            self.quick_summary = summary;
         }
     }
 
@@ -1616,23 +1391,16 @@ impl EditorApp {
                     sk,
                 ))
             }
-            Some(Selection::Records(rids)) => {
-                let rid = *rids.first()?;
-                let rec = self.document.record(rid)?;
-                let fdef = self
-                    .document
-                    .schema
-                    .type_def(rec.type_id)?
-                    .scalar_fields()
-                    .next()?;
-                let sk = fdef.scalar_kind()?;
-                let addr = CellAddress::new(rid, fdef.id);
-                Some(resolve_format(
-                    self.document.cell_formats.get(&addr),
-                    Some(&fdef.format),
-                    sk,
-                ))
-            }
+            Some(Selection::AllVisible) => self
+                .view_cache
+                .visible_roots
+                .first()
+                .copied()
+                .and_then(|rid| self.first_scalar_resolved_format(rid)),
+            Some(Selection::Records(rids)) => rids
+                .first()
+                .copied()
+                .and_then(|rid| self.first_scalar_resolved_format(rid)),
             Some(Selection::Columns(cols)) => {
                 let (_, fid) = *cols.first()?;
                 let (_, fdef) = self.document.schema.find_field(fid)?;
@@ -1661,5 +1429,465 @@ impl EditorApp {
     /// Garante referência sem aviso de unused caso algum helper seja usado apenas em contexto específico.
     pub fn set_active_alignment(&mut self, alignment: Alignment) {
         self.apply_format_to_selection(|f| f.alignment = Some(alignment));
+    }
+
+    fn paste_into_records(&mut self, rids: &[RecordId], matrix: Vec<Vec<String>>, year: i32) {
+        if rids.is_empty() {
+            return;
+        }
+        if matrix.len() == 1 && rids.len() > 1 {
+            let mut ops = Vec::new();
+            let mut skipped_calc = false;
+            for &rid in rids {
+                if let Some(rec) = self.document.record(rid) {
+                    if let Some(td) = self.document.schema.type_def(rec.type_id) {
+                        for (c_off, f) in td.scalar_fields().enumerate() {
+                            if let Some(raw) = matrix[0].get(c_off) {
+                                if f.is_calculated() {
+                                    skipped_calc = true;
+                                    continue;
+                                }
+                                let sk = f.scalar_kind().unwrap_or(ScalarKind::Text);
+                                ops.push(Operation::Data(DataOp::SetCellValue {
+                                    address: CellAddress::new(rid, f.id),
+                                    value: parse_user_input(raw, sk, year),
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+            if !ops.is_empty() {
+                let lbl = self.t().messages.op_paste_rows.clone();
+                self.apply_op(Operation::Batch(ops), &lbl);
+            }
+            if skipped_calc {
+                self.status_message = self.t().formulas.paste_skipped_readonly.clone();
+            }
+            return;
+        }
+        let Some(start_cell) = self.document.record(rids[0]).and_then(|rec| {
+            self.document
+                .schema
+                .type_def(rec.type_id)
+                .and_then(|td| td.scalar_fields().next())
+                .map(|f| CellAddress::new(rids[0], f.id))
+        }) else {
+            return;
+        };
+        self.paste_from_start_cell(start_cell, matrix);
+    }
+
+    fn first_scalar_resolved_format(&self, rid: RecordId) -> Option<nestor_format::ResolvedFormat> {
+        let rec = self.document.record(rid)?;
+        let fdef = self
+            .document
+            .schema
+            .type_def(rec.type_id)?
+            .scalar_fields()
+            .next()?;
+        let sk = fdef.scalar_kind()?;
+        let addr = CellAddress::new(rid, fdef.id);
+        Some(resolve_format(
+            self.document.cell_formats.get(&addr),
+            Some(&fdef.format),
+            sk,
+        ))
+    }
+}
+
+struct QuickSummarySnapshot {
+    visible_roots: Vec<RecordId>,
+    visible_children: HashMap<(RecordId, FieldId), Vec<RecordId>>,
+}
+
+impl nestor_formulas::VisibilityScope for QuickSummarySnapshot {
+    fn visible_roots<'a>(&'a self, _doc: &'a Document) -> &'a [RecordId] {
+        &self.visible_roots
+    }
+
+    fn visible_children<'a>(
+        &'a self,
+        doc: &'a Document,
+        parent_id: RecordId,
+        collection_field: FieldId,
+    ) -> &'a [RecordId] {
+        self.visible_children
+            .get(&(parent_id, collection_field))
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| {
+                doc.record(parent_id)
+                    .map(|r| r.children(collection_field))
+                    .unwrap_or(&[])
+            })
+    }
+}
+
+enum QuickSummaryEval<'a> {
+    Borrowed(&'a ViewCache),
+    Owned(Option<Box<nestor_formulas::EvalCache>>),
+}
+
+impl QuickSummaryEval<'_> {
+    fn eval_cell_locale(
+        &mut self,
+        doc: &Document,
+        scope: &dyn nestor_formulas::VisibilityScope,
+        addr: CellAddress,
+        is_en: bool,
+    ) -> nestor_formulas::EvalValue {
+        match self {
+            Self::Borrowed(vc) => vc.eval_cell_locale(doc, addr, is_en),
+            Self::Owned(opt) => opt
+                .get_or_insert_with(|| Box::new(nestor_formulas::EvalCache::new(doc)))
+                .eval_cell(doc, scope, addr, is_en),
+        }
+    }
+}
+
+fn collect_visible_records_of_type_scope(
+    doc: &Document,
+    scope: &dyn nestor_formulas::VisibilityScope,
+    record_id: RecordId,
+    target_type: TypeId,
+    out: &mut Vec<RecordId>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> bool {
+    if (out.len() & 127) == 0
+        && cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+    {
+        return false;
+    }
+    let Some(rec) = doc.record(record_id) else {
+        return true;
+    };
+    if rec.type_id == target_type {
+        out.push(record_id);
+        return true;
+    }
+    let Some(td) = doc.schema.type_def(rec.type_id) else {
+        return true;
+    };
+    for lf in td.list_fields() {
+        for &cid in scope.visible_children(doc, record_id, lf.id) {
+            if !collect_visible_records_of_type_scope(doc, scope, cid, target_type, out, cancel) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_quick_summary(
+    doc: &Document,
+    scope: &dyn nestor_formulas::VisibilityScope,
+    eval: &mut QuickSummaryEval<'_>,
+    sel: &Selection,
+    visible_roots: &[RecordId],
+    range_addrs: Option<&[CellAddress]>,
+    locale: Locale,
+    num_locale: NumberLocale,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Option<Option<String>> {
+    struct QuickSummaryAcc {
+        total_cells: usize,
+        count: usize,
+        sum: nestor_core::Decimal,
+        num_count: usize,
+        common_currency: Option<Option<NumberFormat>>,
+        locale: Locale,
+        is_en: bool,
+        no_overrides: bool,
+        no_cell_formats: bool,
+    }
+
+    impl QuickSummaryAcc {
+        fn push_currency(&mut self, nf: Option<NumberFormat>) {
+            match &self.common_currency {
+                None => self.common_currency = Some(nf),
+                Some(prev) if prev == &nf => {}
+                Some(_) => self.common_currency = Some(None),
+            }
+        }
+
+        fn push_cell_slow(
+            &mut self,
+            doc: &Document,
+            scope: &dyn nestor_formulas::VisibilityScope,
+            eval: &mut QuickSummaryEval<'_>,
+            addr: CellAddress,
+            col_fmt: Option<&nestor_core::Format>,
+        ) {
+            self.total_cells += 1;
+            let ev = eval.eval_cell_locale(doc, scope, addr, self.is_en);
+            let is_err = ev.as_error().is_some();
+            let v = ev.to_core_value_for_locale(self.locale);
+            if v.is_null() {
+                return;
+            }
+            self.count += 1;
+            if is_err {
+                return;
+            }
+            if let Some(d) = v.as_number() {
+                if let Ok(next) = self.sum.checked_add(d) {
+                    self.sum = next;
+                    self.num_count += 1;
+                    let resolved =
+                        resolve_format(doc.cell_formats.get(&addr), col_fmt, ScalarKind::Number);
+                    let nf = match resolved.number_format {
+                        nf @ NumberFormat::Currency { .. } => Some(nf),
+                        _ => None,
+                    };
+                    self.push_currency(nf);
+                }
+            }
+        }
+
+        fn push_scalar_fast(
+            &mut self,
+            doc: &Document,
+            scope: &dyn nestor_formulas::VisibilityScope,
+            eval: &mut QuickSummaryEval<'_>,
+            rec: &nestor_core::Record,
+            fid: FieldId,
+            is_calc: bool,
+            col_currency: &Option<NumberFormat>,
+            col_fmt: &nestor_core::Format,
+        ) {
+            let addr = CellAddress::new(rec.id, fid);
+            if !is_calc && self.no_overrides {
+                self.total_cells += 1;
+                match rec.get_scalar(fid) {
+                    Value::Null => {}
+                    Value::Invalid { .. } => {
+                        self.count += 1;
+                    }
+                    Value::Number(d) => {
+                        self.count += 1;
+                        if let Ok(next) = self.sum.checked_add(*d) {
+                            self.sum = next;
+                            self.num_count += 1;
+                            if self.no_cell_formats || !doc.cell_formats.contains_key(&addr) {
+                                self.push_currency(col_currency.clone());
+                            } else {
+                                let resolved = resolve_format(
+                                    doc.cell_formats.get(&addr),
+                                    Some(col_fmt),
+                                    ScalarKind::Number,
+                                );
+                                let nf = match resolved.number_format {
+                                    nf @ NumberFormat::Currency { .. } => Some(nf),
+                                    _ => None,
+                                };
+                                self.push_currency(nf);
+                            }
+                        }
+                    }
+                    _ => {
+                        self.count += 1;
+                    }
+                }
+            } else {
+                self.push_cell_slow(doc, scope, eval, addr, Some(col_fmt));
+            }
+        }
+    }
+
+    let is_en = !locale.uses_decimal_comma();
+    let mut acc = QuickSummaryAcc {
+        total_cells: 0,
+        count: 0,
+        sum: nestor_core::Decimal::ZERO,
+        num_count: 0,
+        common_currency: None,
+        locale,
+        is_en,
+        no_overrides: doc.cell_overrides.is_empty(),
+        no_cell_formats: doc.cell_formats.is_empty(),
+    };
+
+    let traverse_records = |acc: &mut QuickSummaryAcc,
+                            eval: &mut QuickSummaryEval<'_>,
+                            rids: &[RecordId],
+                            all_disjoint_roots: bool|
+     -> bool {
+        struct ColSummaryMeta<'a> {
+            fid: FieldId,
+            is_calc: bool,
+            col_currency: Option<NumberFormat>,
+            col_fmt: &'a nestor_core::Format,
+        }
+        struct TypeMeta<'a> {
+            scalars: Vec<ColSummaryMeta<'a>>,
+            lists: Vec<FieldId>,
+        }
+        let mut type_meta: HashMap<TypeId, TypeMeta<'_>> =
+            HashMap::with_capacity(doc.schema.types.len());
+        for (&tid, td) in &doc.schema.types {
+            let mut scalars = Vec::new();
+            for f in td.scalar_fields() {
+                let is_calc = f.is_calculated();
+                let resolved = resolve_format(None, Some(&f.format), ScalarKind::Number);
+                let col_currency = match resolved.number_format {
+                    nf @ NumberFormat::Currency { .. } => Some(nf),
+                    _ => None,
+                };
+                scalars.push(ColSummaryMeta {
+                    fid: f.id,
+                    is_calc,
+                    col_currency,
+                    col_fmt: &f.format,
+                });
+            }
+            let lists = td.list_fields().map(|f| f.id).collect();
+            type_meta.insert(tid, TypeMeta { scalars, lists });
+        }
+
+        let mut seen_records: Option<HashSet<RecordId>> = if all_disjoint_roots {
+            None
+        } else {
+            Some(HashSet::new())
+        };
+        let mut stack: Vec<RecordId> = Vec::with_capacity(rids.len());
+        for &rid in rids.iter().rev() {
+            stack.push(rid);
+        }
+        let mut steps = 0usize;
+        while let Some(rid) = stack.pop() {
+            if (steps & 127) == 0
+                && cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                return false;
+            }
+            steps += 1;
+            if let Some(seen) = seen_records.as_mut() {
+                if !seen.insert(rid) {
+                    continue;
+                }
+            }
+            let Some(rec) = doc.record(rid) else {
+                continue;
+            };
+            let Some(meta) = type_meta.get(&rec.type_id) else {
+                continue;
+            };
+            for col in &meta.scalars {
+                acc.push_scalar_fast(
+                    doc,
+                    scope,
+                    eval,
+                    rec,
+                    col.fid,
+                    col.is_calc,
+                    &col.col_currency,
+                    col.col_fmt,
+                );
+            }
+            for &lf_id in &meta.lists {
+                for &cid in scope.visible_children(doc, rid, lf_id) {
+                    stack.push(cid);
+                }
+            }
+        }
+        true
+    };
+
+    match sel {
+        Selection::Cell(_) => return Some(None),
+        Selection::AllVisible => {
+            if visible_roots.is_empty() {
+                return Some(None);
+            }
+            if !traverse_records(&mut acc, eval, visible_roots, true) {
+                return None;
+            }
+        }
+        Selection::Records(rids) => {
+            if rids.is_empty() {
+                return Some(None);
+            }
+            let all_disjoint_roots = rids.len() <= 1
+                || (rids.len() == visible_roots.len() && rids.as_slice() == visible_roots);
+            if !traverse_records(&mut acc, eval, rids, all_disjoint_roots) {
+                return None;
+            }
+        }
+        Selection::Columns(cols) => {
+            for (tid, _) in doc.schema.preorder_types() {
+                let Some(td) = doc.schema.type_def(tid) else {
+                    continue;
+                };
+                let ordered_fields: Vec<(
+                    FieldId,
+                    bool,
+                    Option<NumberFormat>,
+                    &nestor_core::Format,
+                )> = td
+                    .scalar_fields()
+                    .filter(|f| cols.contains(&(tid, f.id)))
+                    .map(|f| {
+                        let resolved = resolve_format(None, Some(&f.format), ScalarKind::Number);
+                        let col_curr = match resolved.number_format {
+                            nf @ NumberFormat::Currency { .. } => Some(nf),
+                            _ => None,
+                        };
+                        (f.id, f.is_calculated(), col_curr, &f.format)
+                    })
+                    .collect();
+                if ordered_fields.is_empty() {
+                    continue;
+                }
+                let mut rids = Vec::new();
+                for &root_id in visible_roots {
+                    if !collect_visible_records_of_type_scope(
+                        doc, scope, root_id, tid, &mut rids, cancel,
+                    ) {
+                        return None;
+                    }
+                }
+                for (steps, rid) in rids.into_iter().enumerate() {
+                    if (steps & 127) == 0
+                        && cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+                    {
+                        return None;
+                    }
+                    let Some(rec) = doc.record(rid) else {
+                        continue;
+                    };
+                    for &(fid, is_calc, ref col_curr, col_fmt) in &ordered_fields {
+                        acc.push_scalar_fast(
+                            doc, scope, eval, rec, fid, is_calc, col_curr, col_fmt,
+                        );
+                    }
+                }
+            }
+        }
+        Selection::VisualRange { .. } | Selection::MultiRanges(_) => {
+            for &addr in range_addrs.unwrap_or(&[]) {
+                let col_fmt = doc.schema.find_field(addr.field_id).map(|(_, f)| &f.format);
+                acc.push_cell_slow(doc, scope, eval, addr, col_fmt);
+            }
+        }
+    }
+
+    if acc.total_cells <= 1 {
+        return Some(None);
+    }
+    let t = locale.strings();
+    if acc.num_count > 0 {
+        let mut fmt = resolve_format(None, None, ScalarKind::Number);
+        if let Some(Some(nf)) = acc.common_currency {
+            fmt.number_format = nf;
+        }
+        let sum_str = format_value_with_locale(&Value::Number(acc.sum), &fmt, num_locale);
+        Some(Some(fmt2(
+            &t.status_bar.quick_count_sum,
+            acc.count,
+            sum_str,
+        )))
+    } else {
+        Some(Some(fmt1(&t.status_bar.quick_count, acc.count)))
     }
 }

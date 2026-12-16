@@ -1007,6 +1007,7 @@ fn benchmark_new_scenarios(tag: &str, base_doc: &Document, ids: &OrderSchemaIds)
     app_ctrl_a.select_all_smart();
     let dt_sel = t_sel.elapsed();
     let sel_count = match &app_ctrl_a.view.selection {
+        Some(Selection::AllVisible) => app_ctrl_a.view_cache.visible_roots.len(),
         Some(Selection::Records(r)) => r.len(),
         _ => 0,
     };
@@ -1337,10 +1338,15 @@ mod tests {
         // Ctrl+A e barra de status com erros renderizam sem panic.
         app.select_all_smart();
         app.select_all_smart();
-        assert!(matches!(
-            app.view.selection,
-            Some(Selection::Records(ref r)) if !r.is_empty()
-        ));
+        assert!(
+            matches!(
+                &app.view.selection,
+                Some(Selection::AllVisible) if !app.view_cache.visible_roots.is_empty()
+            ) || matches!(
+                &app.view.selection,
+                Some(Selection::Records(r)) if !r.is_empty()
+            )
+        );
         let _ = run_headless_frame(&ctx, &mut app, 0.016);
         assert!(!app.cached_formula_errors.is_empty());
 
