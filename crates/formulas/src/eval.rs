@@ -1037,15 +1037,11 @@ impl EvalCache {
             if overrides_touched && (affected_set.contains(&kfid) || global_fids.contains(&kfid)) {
                 return false;
             }
-            if affected_set.contains(&kfid)
+            !(affected_set.contains(&kfid)
                 && (global_fids.contains(&kfid)
                     || descendant_dependent_fids.contains(&kfid)
                     || sibling_pos_fids.contains(&kfid)
-                    || same_parent_fids.contains(&kfid))
-            {
-                return false;
-            }
-            true
+                    || same_parent_fids.contains(&kfid)))
         });
         for (&(tid, kfid), idx) in &mut st.lookup_indexes {
             for &(rec_tid, rid) in &inv.inserted_records {

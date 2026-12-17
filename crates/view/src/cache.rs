@@ -535,12 +535,8 @@ impl ViewCache {
             }
         }
 
-        if !view.aggregations.is_empty()
-            && !self.recompute_all_aggregations_with_cancel(doc, view, cancel)
-        {
-            return false;
-        }
-        true
+        view.aggregations.is_empty()
+            || self.recompute_all_aggregations_with_cancel(doc, view, cancel)
     }
 
     fn clear_distinct_cache(&self) {
