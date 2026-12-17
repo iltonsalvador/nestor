@@ -447,6 +447,7 @@ pub(crate) fn load_validated_system_font(
 }
 
 /// Extrai apenas o nome da família de uma string Pango/GTK (`'Cantarell Bold 11'` -> `"Cantarell"`).
+#[cfg(any(target_os = "linux", test))]
 #[must_use]
 pub fn parse_pango_font_family(raw: &str) -> Option<String> {
     let mut s = raw
@@ -481,6 +482,7 @@ pub fn parse_pango_font_family(raw: &str) -> Option<String> {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn is_pango_style_token(tok: &str) -> bool {
     matches!(
         tok.to_ascii_lowercase().as_str(),
@@ -508,6 +510,7 @@ fn is_pango_style_token(tok: &str) -> bool {
 }
 
 /// Extrai a família de `[General]` `font=...` do `kdeglobals`.
+#[cfg(any(target_os = "linux", test))]
 #[must_use]
 pub fn parse_kdeglobals_font_family(content: &str) -> Option<String> {
     let mut in_general = false;
@@ -536,6 +539,7 @@ pub fn parse_kdeglobals_font_family(content: &str) -> Option<String> {
 }
 
 /// Extrai a família da chave `gtk-font-name=` em `settings.ini`.
+#[cfg(any(target_os = "linux", test))]
 #[must_use]
 pub fn parse_gtk_settings_font_family(content: &str) -> Option<String> {
     for raw_line in content.lines() {
@@ -553,6 +557,7 @@ pub fn parse_gtk_settings_font_family(content: &str) -> Option<String> {
 }
 
 /// Extrai a família de `FontName` do `xsettings.xml` (Xfce).
+#[cfg(any(target_os = "linux", test))]
 #[must_use]
 pub fn parse_xfce_xsettings_font_family(content: &str) -> Option<String> {
     for raw_line in content.lines() {
@@ -573,6 +578,7 @@ pub fn parse_xfce_xsettings_font_family(content: &str) -> Option<String> {
 }
 
 /// Interpreta saída `fc-match --format=%{file}\n%{index}\n` -> `(PathBuf, u32)`.
+#[cfg(any(target_os = "linux", test))]
 #[must_use]
 pub fn parse_fc_match_output(output: &str) -> Option<(std::path::PathBuf, u32)> {
     let mut lines = output.lines().map(str::trim).filter(|l| !l.is_empty());
@@ -906,8 +912,8 @@ fn read_windows_registry_fonts(current_user: bool) -> Vec<(String, String)> {
         let byte_len = (data_len as usize).min(data_buf.len()) & !1;
         let u16_len = byte_len / 2;
         let mut u16_vals = Vec::with_capacity(u16_len);
-        for chunk in data_buf[..byte_len].chunks_exact(2) {
-            let w = u16::from_le_bytes([chunk[0], chunk[1]]);
+        for &[lo, hi] in data_buf[..byte_len].as_chunks::<2>().0 {
+            let w = u16::from_le_bytes([lo, hi]);
             if w == 0 {
                 break;
             }
