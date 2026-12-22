@@ -22,6 +22,8 @@
 //! sem depender de interface gráfica nem de SQLite (`docs/03-modelo-e-arquitetura.md`).
 
 pub mod atomic_fs;
+pub mod charts;
+pub mod conditional;
 pub mod date;
 pub mod decimal;
 pub mod document;
@@ -34,15 +36,26 @@ pub mod schema;
 pub mod synthetic;
 pub mod value;
 
+pub use charts::{
+    BlockChartDef, ChartKind, GanttChartConfig, GanttScaleScope, GANTT_DEFAULT_DONE_COLOR,
+    GANTT_DEFAULT_REMAINING_COLOR, GANTT_DEFAULT_ZERO_COLOR,
+};
+pub use conditional::{
+    ColorScaleStop, ConditionalFormatRule, ConditionalRuleKind, DataBarFill, HighlightCondition,
+    IconSetStyle, IconThreshold, RelativeDateKind, ThresholdValue,
+};
 pub use date::{DateError, NaiveDate};
 pub use decimal::{Decimal, DecimalError};
 pub use document::{Document, ImportHistoryEntry, ImportProfileRecord, RecordKey};
 pub use format_model::{
     Alignment, BoolFormat, ColorRgba, CurrencyPosition, DateFormat, Format, NegativeStyle,
-    NumberFormat, SpecialFormat,
+    NumberFormat, SpecialFormat, TextScript, UnderlineStyle,
 };
 pub use history::{OperationError, UndoHistory};
-pub use ids::{CellAddress, ColumnGroupId, CustomFormatId, FieldId, OperationId, RecordId, TypeId};
+pub use ids::{
+    CellAddress, ChartId, ColumnGroupId, ConditionalFormatId, CustomFormatId, FieldId, OperationId,
+    RecordId, TypeId,
+};
 pub use operation::{ChangeInvalidation, DataOp, FormatOp, Operation, OperationEnvelope, SchemaOp};
 pub use record::{FieldMap, Record, RecordSubtree};
 pub use schema::{
@@ -1054,5 +1067,80 @@ mod tests {
         let dec_json = serde_json::to_string(&dec).unwrap();
         let dec_back: Decimal = serde_json::from_str(&dec_json).unwrap();
         assert_eq!(dec_back, dec);
+    }
+
+    #[test]
+    fn extended_font_format_and_conditional_rules_undo_redo() {
+        let (mut doc, _ids) = build_demo_document();
+        let mut hist = UndoHistory::new();
+        let root_tid = doc.schema.root_type;
+        let first_fid = doc.schema.types[&root_tid].fields[0].id;
+
+        // Extended font formatting over/is_empty and JSON backward compatibility
+        let old_json = r#"{"bold":true}"#;
+        let parsed: Format = serde_json::from_str(old_json).unwrap();
+        assert_eq!(parsed.bold, Some(true));
+        assert_eq!(parsed.font_family, None);
+        assert_eq!(parsed.underline, None);
+
+        let col_fmt = Format {
+            font_family: Some("DejaVu Sans".into()),
+            font_size: Some(Format::font_size_from_pt(14.5)),
+            underline: Some(UnderlineStyle::Double),
+            strikethrough: Some(true),
+            script: Some(TextScript::Superscript),
+            ..Format::default()
+        };
+        assert!(!col_fmt.is_empty());
+        assert_eq!(col_fmt.font_size_pt(), Some(14.5));
+
+        let cell_fmt = Format {
+            font_size: Some(Format::font_size_from_pt(18.0)),
+            ..Format::default()
+        };
+        let merged = cell_fmt.over(&col_fmt);
+        assert_eq!(merged.font_family.as_deref(), Some("DejaVu Sans"));
+        assert_eq!(merged.font_size, Some(180));
+        assert_eq!(merged.underline, Some(UnderlineStyle::Double));
+        assert_eq!(merged.strikethrough, Some(true));
+        assert_eq!(merged.script, Some(TextScript::Superscript));
+
+        // Conditional formatting undo/redo and pruning on RemoveField
+        let rule = ConditionalFormatRule::new(
+            first_fid,
+            ConditionalRuleKind::IconSet {
+                style: IconSetStyle::TrafficLights3,
+                thresholds: IconSetStyle::TrafficLights3.default_thresholds(),
+                reverse_order: false,
+                show_icon_only: false,
+            },
+        );
+        hist.apply(
+            &mut doc,
+            Operation::Format(FormatOp::SetConditionalFormats {
+                rules: vec![rule.clone()],
+            }),
+            "Add CF",
+        )
+        .unwrap();
+        assert_eq!(doc.schema.conditional_formats.len(), 1);
+
+        hist.undo(&mut doc).unwrap();
+        assert!(doc.schema.conditional_formats.is_empty());
+        hist.redo(&mut doc).unwrap();
+        assert_eq!(doc.schema.conditional_formats, vec![rule.clone()]);
+
+        hist.apply(
+            &mut doc,
+            Operation::Schema(SchemaOp::RemoveField {
+                type_id: root_tid,
+                field_id: first_fid,
+            }),
+            "Remove field",
+        )
+        .unwrap();
+        assert!(doc.schema.conditional_formats.is_empty());
+        hist.undo(&mut doc).unwrap();
+        assert_eq!(doc.schema.conditional_formats, vec![rule]);
     }
 }

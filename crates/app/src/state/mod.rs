@@ -36,21 +36,20 @@ use nestor_core::{
     Value,
 };
 use nestor_format::{
-    format_value_with_locale, parse_user_input, parse_user_input_with_format, resolve_format,
-    NumberLocale,
+    format_value_with_locale, parse_user_input_with_format, resolve_format, NumberLocale,
 };
 use nestor_formulas::{
     canonical_to_display, compile_user_formula, completion_context, extract_formula_references,
     format_click_reference, infer_formula_kind_and_format, minimal_unique_block_display,
     remap_formula_field_id, DependencyGraph, FormulaLocale, FuncId, FuncMeta,
 };
-use nestor_i18n::{fmt1, fmt2, Locale, Translations};
+use nestor_i18n::{fmt1, fmt2, fmt3, Locale, Translations};
 use nestor_import_export::{
-    build_import_blocks_from_eda_plan, build_paste_batch, decode_text_bytes_auto, export_csv_block,
-    export_json, import_clipboard_table_new_document, import_delimited_with_options, import_json,
+    build_import_blocks_from_eda_plan, decode_text_bytes_auto, export_csv_block, export_json,
+    import_clipboard_table_new_document, import_delimited_with_options, import_json,
     import_profile_json, inspect_csv, inspect_excel_sources, inspect_json_with_locale,
-    parse_tsv_matrix, selection_to_tsv_with_locale, CsvPreview, ImportExportError,
-    JsonImportOptions, JsonPreview, MAX_IMPORT_BYTES,
+    parse_tsv_matrix, CsvPreview, ImportExportError, JsonImportOptions, JsonPreview,
+    MAX_IMPORT_BYTES,
 };
 use nestor_layout::{
     move_visual, AnchorMemory, CellBounds, GridTarget, LayoutEngine, LeafKind, MoveDirection,
@@ -60,10 +59,11 @@ use nestor_store::{
     detect_sync_or_network_path, DocumentLock, SqliteStore, Store, StoreError, SyncWarningKind,
     DOCUMENT_EXTENSION,
 };
-use nestor_view::{AggKind, CellRange, FilterOp, Selection, ViewCache, ViewState};
+use nestor_view::{AggKind, FilterOp, Selection, ViewCache, ViewState};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+mod auto_format;
 mod io_bridge;
 mod navigation;
 mod ops;
@@ -224,9 +224,16 @@ pub type RecordDragAnchor = (Option<(RecordId, FieldId)>, TypeId, RecordId);
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum RibbonPopoverKind {
     ImportExport,
+    PasteSpecial,
+    FontFamily,
+    FontSize,
+    Underline,
+    FontDetails,
     TextColor,
     FillColor,
     NumberFormat,
+    ConditionalFormat,
+    Charts,
     ExtraLevels,
     Totals,
     More,
@@ -241,6 +248,8 @@ pub struct RibbonPopoverState {
     pub custom_hex: String,
     pub show_custom: bool,
     pub active_submenu: Option<u8>,
+    pub font_search: String,
+    pub font_size_input: String,
 }
 
 #[derive(Clone, Debug)]
@@ -249,6 +258,20 @@ pub struct ContextMenuState {
     pub pos: egui::Pos2,
     pub just_opened: bool,
     pub nav: crate::menu::MenuNavState,
+    pub missing_children_count: Option<usize>,
+}
+
+impl ContextMenuState {
+    #[must_use]
+    pub fn open(target: ContextTarget, pos: egui::Pos2) -> Self {
+        Self {
+            target,
+            pos,
+            just_opened: true,
+            nav: crate::menu::MenuNavState::default(),
+            missing_children_count: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -270,10 +293,12 @@ pub enum ActiveDialog {
         delimiter: char,
         only_visible: bool,
     },
-    PasteConfirmExtra {
-        start_cell: CellAddress,
-        matrix: Vec<Vec<String>>,
-        extra_rows: usize,
+    PasteValidationConflict {
+        source: Box<crate::clipboard::PasteSource>,
+        target_selection: Selection,
+        mode: crate::clipboard::PasteSpecialMode,
+        issues: Vec<crate::clipboard::PasteTypeIssue>,
+        valid_count: usize,
     },
     RecoveryPrompt {
         path: PathBuf,
@@ -362,16 +387,33 @@ pub struct BlockDragState {
 }
 
 pub const ASYNC_VIEW_REBUILD_MIN_ROOTS: usize = 25_000;
+pub const ASYNC_OPEN_MIN_BYTES: u64 = 5 * 1024 * 1024;
 
 struct BackgroundSaveResult {
     path: PathBuf,
     revision: u64,
     history_pos: (usize, usize),
+    is_save_as: bool,
+    new_lock: Option<DocumentLock>,
+    saved_identity: Option<nestor_store::DocumentIdentity>,
     result: Result<Option<StoreError>, StoreError>,
 }
 
 struct BackgroundSaveHandle {
     rx: std::sync::mpsc::Receiver<BackgroundSaveResult>,
+    join: std::thread::JoinHandle<()>,
+}
+
+struct BackgroundOpenResult {
+    path: PathBuf,
+    lock: DocumentLock,
+    has_recovery: bool,
+    identity: Option<nestor_store::DocumentIdentity>,
+    result: Result<(Document, ViewState), StoreError>,
+}
+
+struct BackgroundOpenHandle {
+    rx: std::sync::mpsc::Receiver<BackgroundOpenResult>,
     join: std::thread::JoinHandle<()>,
 }
 
@@ -589,6 +631,7 @@ pub struct EditorApp {
     system_ui_font: Option<crate::fonts::ResolvedSystemFont>,
     system_font_rx: Option<std::sync::mpsc::Receiver<Option<crate::fonts::ResolvedSystemFont>>>,
     cjk_fallback_font: Option<std::sync::Arc<[u8]>>,
+    pub(crate) cell_fonts: crate::fonts::CellFontRegistry,
     system_font_probed: bool,
     font_metrics_dirty: bool,
     pub show_ribbon_hints: bool,
@@ -659,10 +702,19 @@ pub struct EditorApp {
     pub last_window_title: String,
 
     pub clipboard: Option<arboard::Clipboard>,
+    /// Área de transferência interna (TSV tipado + tipos, fórmulas, formatação e subárvores).
+    pub internal_clipboard: Option<crate::clipboard::InternalClipboard>,
+    /// Texto TSV pendente para envio ao clipboard nativo da janela via `egui::Context::copy_text`.
+    pub pending_os_clipboard_text: Option<String>,
+    /// Colunas recém-inseridas aguardando a primeira entrada de dado para auto-inferir tipo e formato.
+    pub pending_auto_infer_columns: HashSet<FieldId>,
     pub store: SqliteStore,
-    pub last_recovery_ops: usize,
+    pub(super) doc_identity: Option<nestor_store::DocumentIdentity>,
+    pub(super) oplog_seq: u64,
+    pub(super) last_lock_heartbeat: Option<std::time::Instant>,
     pub(crate) doc_revision: u64,
     background_save: Option<BackgroundSaveHandle>,
+    background_open: Option<BackgroundOpenHandle>,
     background_recovery: Option<BackgroundRecoveryHandle>,
     background_view_rebuild: Option<BackgroundViewRebuildHandle>,
     pub(super) view_rebuild_generation: u64,
@@ -675,6 +727,17 @@ pub struct EditorApp {
     pub last_excel_import_path: Option<PathBuf>,
     pub show_import_history: bool,
     pub import_history_filter: String,
+    /// Painel lateral direito não modal de gerenciamento de regras condicionais (`0.4.0`).
+    pub show_cf_panel: bool,
+    /// `None` = mostrar regras de todo o documento; `Some(fid)` = filtrar pela coluna.
+    pub cf_panel_field: Option<FieldId>,
+    pub cf_panel_selected: Option<nestor_core::ConditionalFormatId>,
+    pub cf_formula_draft: String,
+    pub cf_formula_err: Option<String>,
+    /// Painel lateral direito não modal de configuração de gráficos de irmãos (`0.4.0`).
+    pub show_charts_panel: bool,
+    pub charts_panel_type: Option<TypeId>,
+    pub charts_panel_selected: Option<nestor_core::ChartId>,
 }
 
 impl Drop for EditorApp {
@@ -785,6 +848,7 @@ impl EditorApp {
             system_ui_font: None,
             system_font_rx: None,
             cjk_fallback_font: None,
+            cell_fonts: crate::fonts::CellFontRegistry::default(),
             system_font_probed: false,
             font_metrics_dirty: false,
             show_ribbon_hints,
@@ -850,10 +914,16 @@ impl EditorApp {
             active_level_filter,
             last_window_title: String::new(),
             clipboard,
+            internal_clipboard: None,
+            pending_os_clipboard_text: None,
+            pending_auto_infer_columns: HashSet::new(),
             store: SqliteStore::new(),
-            last_recovery_ops: 0,
+            doc_identity: None,
+            oplog_seq: 0,
+            last_lock_heartbeat: None,
             doc_revision: 0,
             background_save: None,
+            background_open: None,
             background_recovery: None,
             background_view_rebuild: None,
             view_rebuild_generation: 0,
@@ -865,6 +935,14 @@ impl EditorApp {
             last_excel_import_path: None,
             show_import_history: false,
             import_history_filter: String::new(),
+            show_cf_panel: false,
+            cf_panel_field: None,
+            cf_panel_selected: None,
+            cf_formula_draft: String::new(),
+            cf_formula_err: None,
+            show_charts_panel: false,
+            charts_panel_type: None,
+            charts_panel_selected: None,
         };
         app.select_first_cell();
         app
@@ -1131,6 +1209,15 @@ impl EditorApp {
         }
     }
 
+    #[must_use]
+    pub fn system_ui_font_family(&self) -> Option<&str> {
+        if self.font_source == crate::prefs::FontSource::System {
+            self.system_ui_font.as_ref().map(|sf| sf.family.as_str())
+        } else {
+            None
+        }
+    }
+
     pub fn apply_active_font_definitions(&self, ctx: &egui::Context) {
         let sys = match self.font_source {
             crate::prefs::FontSource::System => self.system_ui_font.as_ref(),
@@ -1141,17 +1228,23 @@ impl EditorApp {
                 tracing::debug!(family = %sf.family, path = ?sf.path, index = sf.index, "aplicando fonte de interface do sistema");
             }
         }
-        ctx.set_fonts(crate::fonts::build_font_definitions(
+        ctx.set_fonts(crate::fonts::build_font_definitions_with_extras(
             sys,
             self.cjk_fallback_font.as_ref(),
+            &self.cell_fonts.loaded_faces,
         ));
         self.fonts.apply_to_context(ctx);
     }
 
     pub fn poll_system_font_task(&mut self, ctx: &egui::Context) {
+        self.cell_fonts.sync_active_families(ctx);
         if self.font_metrics_dirty {
             self.font_metrics_dirty = false;
             self.sync_layout_font_metrics(ctx);
+        }
+        if self.cell_fonts.poll() {
+            self.apply_active_font_definitions(ctx);
+            ctx.request_repaint();
         }
         let Some(rx) = self.system_font_rx.take() else {
             return;
@@ -2001,18 +2094,26 @@ mod tests {
                 "Edit",
             );
         }
-        assert!(app.recovery_in_flight() || SqliteStore::recovery_path_for(&doc_path).exists());
+        assert!(app.recovery_in_flight() || SqliteStore::has_recovery(&doc_path));
         app.flush_background_tasks();
         assert!(
-            SqliteStore::recovery_path_for(&doc_path).exists(),
-            "recovery gravado em segundo plano deve existir após flush"
+            nestor_store::oplog_path_for(&doc_path).exists(),
+            ".recovery.oplog gravado em segundo plano deve existir após flush"
         );
         assert!(app.error_banner.is_none());
+
+        // Verifica que `load_recovery` reaplica as 5 operações gravadas no .recovery.oplog
+        let (recovered_doc, _) = app.store.load_recovery(&doc_path).unwrap().unwrap();
+        assert_eq!(
+            recovered_doc.cell_value(CellAddress::new(r0, f0)),
+            &Value::Text("Valor 4".into())
+        );
 
         app.save();
         app.flush_background_tasks();
         assert!(!app.has_unsaved_changes());
         assert!(app.error_banner.is_none());
+        assert!(!SqliteStore::has_recovery(&doc_path));
 
         let (_, _) = app.store.load(&doc_path).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -2333,6 +2434,80 @@ mod tests {
     }
 
     #[test]
+    fn cell_system_font_loaded_mid_frame_waits_for_next_egui_pass_without_panicking() {
+        let mut app = EditorApp::new_headless_bench(Locale::PtBr);
+        let ctx = egui::Context::default();
+        app.init_fonts_on_startup(&ctx);
+        app.system_font_probed = true;
+        app.set_font_source(&ctx, crate::prefs::FontSource::System);
+
+        // Passe inicial para instalar as definições base no contexto do egui.
+        let _ = ctx.run(egui::RawInput::default(), |c| {
+            app.poll_system_font_task(c);
+        });
+
+        // Simula término da thread de carregamento da fonte de célula antes do passe N+1.
+        let ttf = include_bytes!("../../assets/fonts/LiberationMono-Regular.ttf");
+        app.cell_fonts.inject_loaded_face_via_channel(
+            "DejaVu Sans Mono",
+            crate::fonts::FontVariant::Regular,
+            crate::fonts::ResolvedSystemFont {
+                family: "DejaVu Sans Mono".to_owned(),
+                path: std::path::PathBuf::from("DejaVuSansMono.ttf"),
+                index: 0,
+                bytes: std::sync::Arc::from(ttf.as_slice()),
+            },
+        );
+
+        let query = crate::fonts::CellFontQuery {
+            family: Some("DejaVu Sans Mono"),
+            monospace: false,
+            bold: false,
+            italic: false,
+            system_ui_family: None,
+            allow_system_fonts: true,
+        };
+
+        // Passe N+1: poll_system_font_task recebe a face e chama ctx.set_fonts(...),
+        // mas o egui só ativará a nova família no passe N+2. Não pode dar panic!
+        let mut pass1_family = None;
+        let _ = ctx.run(egui::RawInput::default(), |c| {
+            app.poll_system_font_task(c);
+            let (fam, _, _) = app.cell_fonts.resolve_for_cell(query, c);
+            pass1_family = Some(fam.clone());
+            c.fonts(|f| {
+                let _ = f.layout_no_wrap(
+                    "Teste".to_owned(),
+                    egui::FontId::new(12.0, fam),
+                    egui::Color32::WHITE,
+                );
+            });
+        });
+        assert_eq!(pass1_family, Some(egui::FontFamily::Proportional));
+
+        // Passe N+2: agora o egui vinculou `cell::DejaVu Sans Mono::reg` no begin_pass().
+        let mut pass2_family = None;
+        let _ = ctx.run(egui::RawInput::default(), |c| {
+            app.poll_system_font_task(c);
+            let (fam, _, _) = app.cell_fonts.resolve_for_cell(query, c);
+            pass2_family = Some(fam.clone());
+            c.fonts(|f| {
+                let _ = f.layout_no_wrap(
+                    "Teste".to_owned(),
+                    egui::FontId::new(12.0, fam),
+                    egui::Color32::WHITE,
+                );
+            });
+        });
+        assert_eq!(
+            pass2_family,
+            Some(egui::FontFamily::Name(std::sync::Arc::from(
+                "cell::DejaVu Sans Mono::reg"
+            )))
+        );
+    }
+
+    #[test]
     fn arc_snapshot_shares_allocation_and_open_close_cycles_preserve_state_e01() {
         use nestor_core::synthetic::build_synthetic_benchmark;
         use nestor_store::Store;
@@ -2581,6 +2756,426 @@ mod tests {
         assert_eq!(
             hits_pre, hits_post,
             "mudança de formato deve invalidar entrada"
+        );
+    }
+
+    /// Monta um documento de teste com 3 níveis (`Pedido -> Itens -> Subitens`) para validar
+    /// criação de filhos nos pais sem filho, filtros, edição de fórmula e desfazer.
+    struct ThreeLevelFormulaFixture {
+        root_tid: TypeId,
+        root_val: FieldId,
+        items_coll: FieldId,
+        items_tid: TypeId,
+        item_name: FieldId,
+        item_calc: FieldId,
+        subs_coll: FieldId,
+        subs_tid: TypeId,
+        sub_calc: FieldId,
+    }
+
+    fn build_three_level_fixture() -> (Document, ThreeLevelFormulaFixture) {
+        let mut root_td = TypeDef::new("Pedido", Vec::new());
+        let root_val = FieldDef::scalar("Valor", ScalarKind::Number);
+        let root_val_id = root_val.id;
+        root_td.fields.push(root_val);
+
+        let mut items_td = TypeDef::new("Itens", Vec::new());
+        let item_name = FieldDef::scalar("Nome", ScalarKind::Text);
+        let item_calc = FieldDef::scalar("Calculado", ScalarKind::Number);
+        let item_name_id = item_name.id;
+        let item_calc_id = item_calc.id;
+        items_td.fields.push(item_name);
+        items_td.fields.push(item_calc);
+
+        let mut subs_td = TypeDef::new("Subitens", Vec::new());
+        let sub_calc = FieldDef::scalar("SubCalc", ScalarKind::Number);
+        let sub_calc_id = sub_calc.id;
+        subs_td.fields.push(sub_calc);
+
+        let subs_tid = subs_td.id;
+        let subs_coll = FieldDef::list("Subitens", subs_tid);
+        let subs_coll_id = subs_coll.id;
+        items_td.fields.push(subs_coll);
+
+        let items_tid = items_td.id;
+        let items_coll = FieldDef::list("Itens", items_tid);
+        let items_coll_id = items_coll.id;
+        root_td.fields.push(items_coll);
+
+        let root_tid = root_td.id;
+        let mut types = HashMap::new();
+        types.insert(root_tid, root_td);
+        types.insert(items_tid, items_td);
+        types.insert(subs_tid, subs_td);
+        let doc = Document::from_parts(
+            "TesteFormulaFilhos",
+            nestor_core::Schema::from_types(root_tid, types),
+        );
+        (
+            doc,
+            ThreeLevelFormulaFixture {
+                root_tid,
+                root_val: root_val_id,
+                items_coll: items_coll_id,
+                items_tid,
+                item_name: item_name_id,
+                item_calc: item_calc_id,
+                subs_coll: subs_coll_id,
+                subs_tid,
+                sub_calc: sub_calc_id,
+            },
+        )
+    }
+
+    #[test]
+    fn column_formula_create_missing_children_covers_empty_existing_filtered_edit_and_undo() {
+        use nestor_core::Decimal;
+        use nestor_formulas::VisibilityScope;
+        let (mut doc, fx) = build_three_level_fixture();
+
+        // Pai 1: sem filho
+        let p1_id = RecordId::new();
+        let mut p1 = RecordSubtree::new_empty(p1_id, fx.root_tid);
+        p1.scalar_values
+            .insert(fx.root_val, Value::Number(Decimal::from_i64(10)));
+        doc.insert_subtree_at(None, 0, p1);
+
+        // Pai 2: já possui 1 filho
+        let p2_id = RecordId::new();
+        let p2_child_id = RecordId::new();
+        let mut p2_child = RecordSubtree::new_empty(p2_child_id, fx.items_tid);
+        p2_child
+            .scalar_values
+            .insert(fx.item_name, Value::Text("Visível".into()));
+        let mut p2 = RecordSubtree::new_empty(p2_id, fx.root_tid);
+        p2.scalar_values
+            .insert(fx.root_val, Value::Number(Decimal::from_i64(20)));
+        p2.children.insert(fx.items_coll, vec![p2_child]);
+        doc.insert_subtree_at(None, 1, p2);
+
+        // Pai 3: possui 1 filho que será ocultado por filtro E bloco recolhido
+        let p3_id = RecordId::new();
+        let p3_child_id = RecordId::new();
+        let mut p3_child = RecordSubtree::new_empty(p3_child_id, fx.items_tid);
+        p3_child
+            .scalar_values
+            .insert(fx.item_name, Value::Text("Oculto".into()));
+        let mut p3 = RecordSubtree::new_empty(p3_id, fx.root_tid);
+        p3.scalar_values
+            .insert(fx.root_val, Value::Number(Decimal::from_i64(30)));
+        p3.children.insert(fx.items_coll, vec![p3_child]);
+        doc.insert_subtree_at(None, 2, p3);
+
+        let mut app = EditorApp::new_headless_bench(Locale::PtBr);
+        app.document = std::sync::Arc::new(doc);
+        // Oculta o filho de p3 via filtro e também recolhe o bloco Itens
+        app.view.filters.insert(
+            fx.item_name,
+            nestor_view::ColumnFilter {
+                allowed_distinct: Some(std::iter::once("visível".to_owned()).collect()),
+                include_empty_in_distinct: false,
+                condition: None,
+                show_empty_parents: true,
+            },
+        );
+        app.view.collapsed_blocks.insert(fx.items_coll);
+        app.rebuild_view_and_layout();
+
+        // Verifica que p3_child está oculto pelo filtro na view_cache, mas conta como existente!
+        assert!(
+            app.view_cache
+                .visible_children(&app.document, p3_id, fx.items_coll)
+                .is_empty(),
+            "filho de p3 deve estar oculto pelo filtro na visão"
+        );
+        // Bloco raiz: sempre 0 (opção oculta)
+        assert_eq!(app.document.count_parents_without_child(fx.root_tid), 0);
+        // Apenas p1 não tem filho (p2 tem filho visível, p3 tem filho oculto por filtro/recolhido)
+        assert_eq!(app.document.count_parents_without_child(fx.items_tid), 1);
+
+        // 1) Abrir edição de fórmula na coluna filha: caixa desmarcada por padrão, N = 1
+        app.start_formula_edit(
+            FormulaTarget::Column {
+                type_id: fx.items_tid,
+                field_id: fx.item_calc,
+            },
+            Some("=Pedido[Valor] * 2".into()),
+        );
+        let sess = app.formula_edit.as_ref().expect("sessão ativa");
+        assert!(
+            !sess.create_missing_children,
+            "deve vir desmarcada por padrão"
+        );
+        assert_eq!(sess.missing_children_count, 1);
+
+        // 2) Marcar a opção e confirmar -> fórmula + inserção em UMA única operação de desfazer
+        app.formula_edit.as_mut().unwrap().create_missing_children = true;
+        let undo_before = app.history.position().0;
+        assert!(app.commit_formula_edit());
+        assert_eq!(
+            app.history.position().0,
+            undo_before + 1,
+            "fórmula + inserções devem formar uma única operação de desfazer"
+        );
+
+        // Pai 1 ganhou exatamente 1 filho; pais 2 e 3 permaneceram com 1 filho cada
+        let p1_children = app.document.record(p1_id).unwrap().children(fx.items_coll);
+        assert_eq!(p1_children.len(), 1);
+        assert_eq!(
+            app.document
+                .record(p2_id)
+                .unwrap()
+                .children(fx.items_coll)
+                .len(),
+            1
+        );
+        assert_eq!(
+            app.document
+                .record(p3_id)
+                .unwrap()
+                .children(fx.items_coll)
+                .len(),
+            1
+        );
+        let created_child_id = p1_children[0];
+        // Demais colunas do novo filho ficam vazias
+        assert!(app
+            .document
+            .record(created_child_id)
+            .unwrap()
+            .get_scalar(fx.item_name)
+            .is_null());
+        // Novo filho herda e avalia a fórmula da coluna (10 * 2 = 20)
+        let eval_val = app.view_cache.eval_cell_locale(
+            &app.document,
+            CellAddress::new(created_child_id, fx.item_calc),
+            false,
+        );
+        assert_eq!(
+            eval_val,
+            nestor_formulas::EvalValue::Number(Decimal::from_i64(20))
+        );
+        // Agora N = 0
+        assert_eq!(app.document.count_parents_without_child(fx.items_tid), 0);
+
+        // 3) Desfazer único reverte tanto os filhos inseridos quanto a fórmula da coluna
+        app.undo();
+        assert!(app
+            .document
+            .record(p1_id)
+            .unwrap()
+            .children(fx.items_coll)
+            .is_empty());
+        assert!(!app
+            .document
+            .schema
+            .find_field(fx.item_calc)
+            .unwrap()
+            .1
+            .is_calculated());
+
+        // Refazer restaura ambos
+        app.redo();
+        assert_eq!(
+            app.document
+                .record(p1_id)
+                .unwrap()
+                .children(fx.items_coll)
+                .len(),
+            1
+        );
+        assert!(app
+            .document
+            .schema
+            .find_field(fx.item_calc)
+            .unwrap()
+            .1
+            .is_calculated());
+
+        // 4) Novo pai criado depois NÃO recebe filho automaticamente
+        let p4_id = RecordId::new();
+        let mut p4 = RecordSubtree::new_empty(p4_id, fx.root_tid);
+        p4.scalar_values
+            .insert(fx.root_val, Value::Number(Decimal::from_i64(40)));
+        app.apply_op(
+            Operation::Data(DataOp::InsertRecord {
+                record: p4,
+                index: 3,
+            }),
+            "novo pai",
+        );
+        assert!(app
+            .document
+            .record(p4_id)
+            .unwrap()
+            .children(fx.items_coll)
+            .is_empty());
+        assert_eq!(app.document.count_parents_without_child(fx.items_tid), 1);
+
+        // 5) Editar fórmula existente com a caixa DESMARCADA não cria filhos
+        app.start_formula_edit(
+            FormulaTarget::Column {
+                type_id: fx.items_tid,
+                field_id: fx.item_calc,
+            },
+            Some("=Pedido[Valor] * 3".into()),
+        );
+        assert_eq!(app.formula_edit.as_ref().unwrap().missing_children_count, 1);
+        assert!(!app.formula_edit.as_ref().unwrap().create_missing_children);
+        assert!(app.commit_formula_edit());
+        assert!(
+            app.document
+                .record(p4_id)
+                .unwrap()
+                .children(fx.items_coll)
+                .is_empty(),
+            "editar fórmula com caixa desmarcada não deve criar filho"
+        );
+
+        // 6) Ação pelo menu da coluna cria o filho como operação própria de desfazer
+        let undo_before_menu = app.history.position().0;
+        let created_n = app.create_missing_children_for_type(fx.items_tid);
+        assert_eq!(created_n, 1);
+        assert_eq!(app.history.position().0, undo_before_menu + 1);
+        let p4_child = app.document.record(p4_id).unwrap().children(fx.items_coll)[0];
+        let p4_eval = app.view_cache.eval_cell_locale(
+            &app.document,
+            CellAddress::new(p4_child, fx.item_calc),
+            false,
+        );
+        assert_eq!(
+            p4_eval,
+            nestor_formulas::EvalValue::Number(Decimal::from_i64(120))
+        );
+
+        // Desfazer a ação do menu remove o filho, mas mantém a fórmula editada na coluna!
+        app.undo();
+        assert!(app
+            .document
+            .record(p4_id)
+            .unwrap()
+            .children(fx.items_coll)
+            .is_empty());
+        assert!(app
+            .document
+            .schema
+            .find_field(fx.item_calc)
+            .unwrap()
+            .1
+            .is_calculated());
+
+        // 7) 3 níveis: criar filho em Subitens cria apenas sob Itens existentes, sem criar Item sob p4!
+        let existing_items_count = 3usize; // p1, p2, p3 têm 1 item cada; p4 não tem item
+        assert_eq!(
+            app.document.count_parents_without_child(fx.subs_tid),
+            existing_items_count
+        );
+        app.start_formula_edit(
+            FormulaTarget::Column {
+                type_id: fx.subs_tid,
+                field_id: fx.sub_calc,
+            },
+            Some("=1".into()),
+        );
+        app.formula_edit.as_mut().unwrap().create_missing_children = true;
+        assert!(app.commit_formula_edit());
+        assert!(
+            app.document
+                .record(p4_id)
+                .unwrap()
+                .children(fx.items_coll)
+                .is_empty(),
+            "não pode criar cadeia intermediária sob pai sem item"
+        );
+        assert_eq!(
+            app.document
+                .record(p2_child_id)
+                .unwrap()
+                .children(fx.subs_coll)
+                .len(),
+            1,
+            "item existente deve receber 1 subitem direto"
+        );
+        assert_eq!(app.document.count_parents_without_child(fx.subs_tid), 0);
+    }
+
+    #[test]
+    fn create_missing_children_scales_linearly_for_10k_parents() {
+        use nestor_core::Decimal;
+        let (mut doc, fx) = build_three_level_fixture();
+        const N_PARENTS: usize = 10_000;
+        doc.reserve_records(N_PARENTS);
+        for i in 0..N_PARENTS {
+            let pid = RecordId::new();
+            let mut sub = RecordSubtree::new_empty(pid, fx.root_tid);
+            sub.scalar_values
+                .insert(fx.root_val, Value::Number(Decimal::from_i64(i as i64)));
+            doc.insert_subtree_at(None, i, sub);
+        }
+
+        let mut app = EditorApp::new_headless_bench(Locale::PtBr);
+        app.document = std::sync::Arc::new(doc);
+        app.rebuild_view_and_layout();
+
+        let t0 = std::time::Instant::now();
+        let missing = app.document.count_parents_without_child(fx.items_tid);
+        let count_ms = t0.elapsed().as_millis();
+        assert_eq!(missing, N_PARENTS);
+        assert!(
+            count_ms < 250,
+            "contagem de 10k pais deve ser rápida (levou {count_ms} ms)"
+        );
+
+        let t1 = std::time::Instant::now();
+        app.start_formula_edit(
+            FormulaTarget::Column {
+                type_id: fx.items_tid,
+                field_id: fx.item_calc,
+            },
+            Some("=Pedido[Valor] + 1".into()),
+        );
+        app.formula_edit.as_mut().unwrap().create_missing_children = true;
+        assert!(app.commit_formula_edit());
+        let apply_ms = t1.elapsed().as_millis();
+        assert_eq!(app.document.count_parents_without_child(fx.items_tid), 0);
+        assert_eq!(app.document.total_records(), N_PARENTS * 2);
+
+        // Desfazer único remove os 10k filhos e a fórmula
+        let t2 = std::time::Instant::now();
+        app.undo();
+        let undo_ms = t2.elapsed().as_millis();
+        assert_eq!(app.document.total_records(), N_PARENTS);
+        assert_eq!(
+            app.document.count_parents_without_child(fx.items_tid),
+            N_PARENTS
+        );
+
+        // Ação pelo menu (sem schema_changed) também deve ser O(N) e não O(N²)
+        app.start_formula_edit(
+            FormulaTarget::Column {
+                type_id: fx.items_tid,
+                field_id: fx.item_calc,
+            },
+            Some("=Pedido[Valor] + 1".into()),
+        );
+        assert!(app.commit_formula_edit());
+        let t3 = std::time::Instant::now();
+        assert_eq!(
+            app.create_missing_children_for_type(fx.items_tid),
+            N_PARENTS
+        );
+        let menu_ms = t3.elapsed().as_millis();
+        assert_eq!(app.document.total_records(), N_PARENTS * 2);
+
+        let t4 = std::time::Instant::now();
+        app.undo();
+        let menu_undo_ms = t4.elapsed().as_millis();
+        assert_eq!(app.document.total_records(), N_PARENTS);
+
+        // Limite generoso para build debug (em release fica na casa de dezenas de ms)
+        assert!(
+            apply_ms < 5_000 && undo_ms < 5_000 && menu_ms < 5_000 && menu_undo_ms < 5_000,
+            "regressão de desempenho 10k: apply={apply_ms}ms undo={undo_ms}ms menu={menu_ms}ms menu_undo={menu_undo_ms}ms"
         );
     }
 }

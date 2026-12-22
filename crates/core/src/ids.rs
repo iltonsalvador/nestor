@@ -91,6 +91,14 @@ define_id!(
     CustomFormatId,
     "Identificador global de um formato personalizado salvo no schema."
 );
+define_id!(
+    ConditionalFormatId,
+    "Identificador global de uma regra de formatação condicional."
+);
+define_id!(
+    ChartId,
+    "Identificador global de um gráfico de bloco (ex.: Gantt de irmãos)."
+);
 
 /// Endereço canônico de uma célula na grade, independente de nome ou posição visual.
 ///

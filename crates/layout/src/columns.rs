@@ -21,7 +21,7 @@
 //! recolhidos no próprio fluxo horizontal de colunas para evitar widgets flutuantes e
 //! manter a rolagem horizontal consistente (`docs/04-grade-layout-e-desempenho.md`).
 
-use nestor_core::{ColumnGroupId, FieldId, ScalarKind, Schema, TypeId};
+use nestor_core::{ChartId, ColumnGroupId, FieldId, ScalarKind, Schema, TypeId};
 use nestor_view::ViewState;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -78,6 +78,11 @@ pub enum LeafKind {
     EmptyTypePlaceholder {
         type_id: TypeId,
     },
+    SiblingChart {
+        chart_id: ChartId,
+        type_id: TypeId,
+        title: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -98,7 +103,9 @@ impl LeafColumn {
             LeafKind::CollapsedBlock {
                 collection_field, ..
             } => Some(collection_field),
-            LeafKind::CollapsedGroupMarker { .. } | LeafKind::EmptyTypePlaceholder { .. } => None,
+            LeafKind::CollapsedGroupMarker { .. }
+            | LeafKind::EmptyTypePlaceholder { .. }
+            | LeafKind::SiblingChart { .. } => None,
         }
     }
 }
@@ -308,6 +315,26 @@ impl ColumnLayout {
                 kind: LeafKind::EmptyTypePlaceholder { type_id },
             });
             *cursor_x += EMPTY_BLOCK_WIDTH;
+        }
+
+        // Gráficos de irmãos vinculados a este bloco (desenhados à direita do bloco).
+        for chart in &schema.charts {
+            if chart.enabled && chart.type_id == type_id {
+                let w = chart.clamped_width_f32();
+                self.leaves.push(LeafColumn {
+                    owner_type: type_id,
+                    collection_field,
+                    depth,
+                    x: *cursor_x,
+                    width: w,
+                    kind: LeafKind::SiblingChart {
+                        chart_id: chart.id,
+                        type_id,
+                        title: chart.title.clone(),
+                    },
+                });
+                *cursor_x += w;
+            }
         }
 
         // Calcula geometria dos spans de grupos de colunas visíveis ou marcadores.

@@ -20,6 +20,8 @@
 //! Toda mutação do documento passa por `Operation` para manter histórico único de
 //! undo/redo e preparar futura replicação por log de operações (`docs/03-modelo-e-arquitetura.md`).
 
+use crate::charts::BlockChartDef;
+use crate::conditional::ConditionalFormatRule;
 use crate::format_model::Format;
 use crate::ids::{CellAddress, CustomFormatId, FieldId, OperationId, RecordId, TypeId};
 use crate::record::RecordSubtree;
@@ -185,6 +187,12 @@ pub enum FormatOp {
     },
     ClearCellFormat {
         address: CellAddress,
+    },
+    SetConditionalFormats {
+        rules: Vec<ConditionalFormatRule>,
+    },
+    SetCharts {
+        charts: Vec<BlockChartDef>,
     },
 }
 

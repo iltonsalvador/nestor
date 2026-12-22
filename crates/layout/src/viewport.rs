@@ -23,7 +23,7 @@
 
 use crate::columns::{ColumnLayout, LeafKind, RECORD_BAR_WIDTH};
 use crate::metrics::LayoutMetrics;
-use nestor_core::{CellAddress, Document, FieldId, RecordId, ScalarKind, TypeId};
+use nestor_core::{CellAddress, ChartId, Document, FieldId, RecordId, ScalarKind, TypeId};
 use nestor_view::{ViewCache, ViewState};
 use std::collections::HashSet;
 
@@ -119,12 +119,26 @@ pub struct VisibleRecordBar {
     pub band_index: usize,
 }
 
+#[derive(Clone, Debug)]
+pub struct VisibleChartCell {
+    pub chart_id: ChartId,
+    pub record_id: RecordId,
+    pub parent: Option<(RecordId, FieldId)>,
+    pub type_id: TypeId,
+    pub x: f32,
+    pub width: f32,
+    pub y_top: i64,
+    pub height: i64,
+    pub band_index: usize,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ViewportPlan {
     pub visible_col_start: usize,
     pub visible_col_end: usize,
     pub bands: Vec<VisibleBand>,
     pub cells: Vec<VisibleCell>,
+    pub chart_cells: Vec<VisibleChartCell>,
     pub record_bars: Vec<VisibleRecordBar>,
     pub add_slots: Vec<VisibleAddSlot>,
     pub collapsed_badges: Vec<VisibleCollapsedBadge>,
@@ -344,23 +358,38 @@ fn emit_record_visible(
             .min((y_bottom - metrics.default_row_height).max(y_top));
         for col in &columns.leaves[col_range.clone()] {
             if col.owner_type == rec.type_id {
-                if let LeafKind::Scalar {
-                    field_id,
-                    scalar_kind,
-                    ..
-                } = col.kind
-                {
-                    plan.cells.push(VisibleCell {
-                        address: CellAddress::new(record_id, field_id),
+                match col.kind {
+                    LeafKind::Scalar {
+                        field_id,
                         scalar_kind,
-                        x: col.x,
-                        width: col.width,
-                        y_top,
-                        height,
-                        sticky_text_y: sticky,
-                        depth: col.depth,
-                        band_index,
-                    });
+                        ..
+                    } => {
+                        plan.cells.push(VisibleCell {
+                            address: CellAddress::new(record_id, field_id),
+                            scalar_kind,
+                            x: col.x,
+                            width: col.width,
+                            y_top,
+                            height,
+                            sticky_text_y: sticky,
+                            depth: col.depth,
+                            band_index,
+                        });
+                    }
+                    LeafKind::SiblingChart { chart_id, .. } => {
+                        plan.chart_cells.push(VisibleChartCell {
+                            chart_id,
+                            record_id,
+                            parent: rec.parent,
+                            type_id: rec.type_id,
+                            x: col.x,
+                            width: col.width,
+                            y_top,
+                            height,
+                            band_index,
+                        });
+                    }
+                    _ => {}
                 }
             }
         }

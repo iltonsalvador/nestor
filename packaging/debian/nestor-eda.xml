@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-nestor-eda">
+    <comment>Nestor Nested Data Document</comment>
+    <comment xml:lang="pt_BR">Documento de Dados Aninhados Nestor</comment>
+    <comment xml:lang="es">Documento de Datos Anidados Nestor</comment>
+    <comment xml:lang="fr">Document de Données Imbriquées Nestor</comment>
+    <comment xml:lang="zh_CN">Nestor 嵌套数据文档</comment>
+    <sub-class-of type="application/vnd.sqlite3"/>
+    <magic priority="60">
+      <match value="EDA1" type="string" offset="68"/>
+    </magic>
+    <glob pattern="*.eda"/>
+    <icon name="nestor"/>
+  </mime-type>
+</mime-info>

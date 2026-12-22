@@ -33,6 +33,7 @@ use std::path::{Path, PathBuf};
 pub const SETTINGS_VERSION: u32 = 1;
 pub const STATE_VERSION: u32 = 1;
 pub const MAX_RECENT_FILES: usize = 10;
+pub const MAX_RECENT_FONTS: usize = 8;
 
 pub const DEFAULT_WINDOW_WIDTH: f32 = 1360.0;
 pub const DEFAULT_WINDOW_HEIGHT: f32 = 820.0;
@@ -399,6 +400,8 @@ pub struct AppSessionState {
     pub window: WindowGeometry,
     pub last_dialog_dir: Option<PathBuf>,
     pub recent_files: Vec<PathBuf>,
+    #[serde(default)]
+    pub recent_fonts: Vec<String>,
 }
 
 impl Default for AppSessionState {
@@ -408,6 +411,7 @@ impl Default for AppSessionState {
             window: WindowGeometry::default(),
             last_dialog_dir: None,
             recent_files: Vec::new(),
+            recent_fonts: Vec::new(),
         }
     }
 }
@@ -428,6 +432,21 @@ impl AppSessionState {
             }
         }
         self.recent_files = deduped;
+        let mut deduped_fonts = Vec::with_capacity(self.recent_fonts.len().min(MAX_RECENT_FONTS));
+        for fam in &self.recent_fonts {
+            let trimmed = fam.trim();
+            if !trimmed.is_empty()
+                && !deduped_fonts
+                    .iter()
+                    .any(|f: &String| f.eq_ignore_ascii_case(trimmed))
+            {
+                deduped_fonts.push(trimmed.to_owned());
+                if deduped_fonts.len() >= MAX_RECENT_FONTS {
+                    break;
+                }
+            }
+        }
+        self.recent_fonts = deduped_fonts;
     }
 
     #[must_use]
@@ -488,6 +507,17 @@ impl AppSessionState {
 
     pub fn clear_recent_files(&mut self) {
         self.recent_files.clear();
+    }
+
+    pub fn record_recent_font(&mut self, family: &str) {
+        let trimmed = family.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.recent_fonts
+            .retain(|f| !f.eq_ignore_ascii_case(trimmed));
+        self.recent_fonts.insert(0, trimmed.to_owned());
+        self.recent_fonts.truncate(MAX_RECENT_FONTS);
     }
 
     pub fn record_dialog_path(&mut self, path: &Path) {

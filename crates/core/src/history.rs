@@ -21,6 +21,8 @@
 //! inteiro a cada edição, mantendo baixo custo de memória mesmo com 100k+ registros
 //! (`docs/03-modelo-e-arquitetura.md`).
 
+use crate::charts::BlockChartDef;
+use crate::conditional::ConditionalFormatRule;
 use crate::document::Document;
 use crate::format_model::Format;
 use crate::ids::{CellAddress, FieldId, RecordId, TypeId};
@@ -103,6 +105,7 @@ enum InverseAction {
         child_subtrees: Vec<(RecordId, Vec<RecordSubtree>)>,
         removed_types: Vec<TypeDef>,
         old_groups: Vec<ColumnGroup>,
+        old_conditional_formats: Vec<ConditionalFormatRule>,
     },
     RestoreFieldName {
         type_id: TypeId,
@@ -145,6 +148,7 @@ enum InverseAction {
         cell_formats: Vec<(CellAddress, Format)>,
         cell_overrides: Vec<(CellAddress, CellOverride)>,
         old_groups: Vec<ColumnGroup>,
+        old_conditional_formats: Vec<ConditionalFormatRule>,
     },
     RestoreColumnGroups {
         old_groups: Vec<ColumnGroup>,
@@ -171,6 +175,12 @@ enum InverseAction {
     RestoreCellFormat {
         address: CellAddress,
         old_format: Option<Format>,
+    },
+    RestoreConditionalFormats {
+        old_rules: Vec<ConditionalFormatRule>,
+    },
+    RestoreCharts {
+        old_charts: Vec<BlockChartDef>,
     },
 }
 
@@ -298,6 +308,20 @@ fn apply_forward_inner(
 ) -> Result<(InverseAction, ChangeInvalidation), OperationError> {
     match op {
         Operation::Batch(ops) => {
+            let inserts = ops
+                .iter()
+                .filter(|o| {
+                    matches!(
+                        o,
+                        Operation::Data(
+                            DataOp::InsertRecord { .. } | DataOp::InsertChildRecord { .. }
+                        )
+                    )
+                })
+                .count();
+            if inserts > 0 {
+                doc.reserve_records(inserts);
+            }
             let mut invs = Vec::with_capacity(ops.len());
             let mut total_invalidation = ChangeInvalidation::default();
             for sub in ops {
@@ -996,12 +1020,19 @@ fn apply_schema_forward(
             }
 
             let old_groups = doc.schema.column_groups.clone();
+            let old_conditional_formats = doc.schema.conditional_formats.clone();
             if let Some(td_mut) = doc.schema.type_def_mut(*type_id) {
                 td_mut.fields.remove(index);
             }
             doc.schema.sync_groups_on_field_remove(*type_id, *field_id);
             for rt in &removed_types {
                 doc.schema.column_groups.retain(|g| g.type_id != rt.id);
+            }
+            {
+                let types = &doc.schema.types;
+                doc.schema
+                    .conditional_formats
+                    .retain(|r| types.values().any(|td| td.field(r.field_id).is_some()));
             }
 
             Ok((
@@ -1015,6 +1046,7 @@ fn apply_schema_forward(
                     child_subtrees,
                     removed_types,
                     old_groups,
+                    old_conditional_formats,
                 },
                 ChangeInvalidation::full(),
             ))
@@ -1461,6 +1493,7 @@ fn apply_schema_forward(
             }
 
             let old_groups = doc.schema.column_groups.clone();
+            let old_conditional_formats = doc.schema.conditional_formats.clone();
             let mut removed_types = Vec::new();
             for tid in doc.schema.subtree_types(*type_id) {
                 if let Some(t) = doc.schema.types.remove(&tid) {
@@ -1470,6 +1503,12 @@ fn apply_schema_forward(
             }
             if let Some(ptd) = doc.schema.type_def_mut(parent_tid) {
                 ptd.fields.retain(|f| f.id != coll_fid);
+            }
+            {
+                let types = &doc.schema.types;
+                doc.schema
+                    .conditional_formats
+                    .retain(|r| types.values().any(|td| td.field(r.field_id).is_some()));
             }
 
             Ok((
@@ -1482,6 +1521,7 @@ fn apply_schema_forward(
                     cell_formats,
                     cell_overrides,
                     old_groups,
+                    old_conditional_formats,
                 },
                 ChangeInvalidation::full(),
             ))
@@ -1660,6 +1700,37 @@ fn apply_format_forward(
                 },
             ))
         }
+        FormatOp::SetConditionalFormats { rules } => {
+            let mut touched_fields: Vec<FieldId> = doc
+                .schema
+                .conditional_formats
+                .iter()
+                .map(|r| r.field_id)
+                .chain(rules.iter().map(|r| r.field_id))
+                .collect();
+            touched_fields.sort_unstable();
+            touched_fields.dedup();
+            let old_rules = doc.schema.conditional_formats.clone();
+            doc.schema.conditional_formats = rules.clone();
+            Ok((
+                InverseAction::RestoreConditionalFormats { old_rules },
+                ChangeInvalidation {
+                    touched_fields,
+                    ..Default::default()
+                },
+            ))
+        }
+        FormatOp::SetCharts { charts } => {
+            let old_charts = doc.schema.charts.clone();
+            doc.schema.charts = charts.clone();
+            Ok((
+                InverseAction::RestoreCharts { old_charts },
+                ChangeInvalidation {
+                    schema_changed: true,
+                    ..Default::default()
+                },
+            ))
+        }
     }
 }
 
@@ -1813,6 +1884,7 @@ fn apply_inverse(
             child_subtrees,
             removed_types,
             old_groups,
+            old_conditional_formats,
         } => {
             for t in removed_types {
                 doc.schema.types.insert(t.id, t.clone());
@@ -1822,6 +1894,7 @@ fn apply_inverse(
                 td.fields.insert(pos, field.clone());
             }
             doc.schema.column_groups = old_groups.clone();
+            doc.schema.conditional_formats = old_conditional_formats.clone();
             for (rid, val) in scalar_values {
                 if let Some(rec) = doc.record_mut(*rid) {
                     rec.set_scalar(field.id, val.clone());
@@ -1961,6 +2034,7 @@ fn apply_inverse(
             cell_formats,
             cell_overrides,
             old_groups,
+            old_conditional_formats,
         } => {
             for t in removed_types {
                 doc.schema.types.insert(t.id, t.clone());
@@ -1970,6 +2044,7 @@ fn apply_inverse(
                 ptd.fields.insert(pos, collection_field.clone());
             }
             doc.schema.column_groups = old_groups.clone();
+            doc.schema.conditional_formats = old_conditional_formats.clone();
             for (pid, subs) in child_subtrees {
                 for (i, sub) in subs.iter().enumerate() {
                     doc.insert_subtree_at(Some((*pid, collection_field.id)), i, sub.clone());
@@ -2059,6 +2134,29 @@ fn apply_inverse(
             Ok(ChangeInvalidation {
                 touched_records: vec![address.record_id],
                 touched_fields: vec![address.field_id],
+                ..Default::default()
+            })
+        }
+        InverseAction::RestoreConditionalFormats { old_rules } => {
+            let mut touched_fields: Vec<FieldId> = doc
+                .schema
+                .conditional_formats
+                .iter()
+                .map(|r| r.field_id)
+                .chain(old_rules.iter().map(|r| r.field_id))
+                .collect();
+            touched_fields.sort_unstable();
+            touched_fields.dedup();
+            doc.schema.conditional_formats = old_rules.clone();
+            Ok(ChangeInvalidation {
+                touched_fields,
+                ..Default::default()
+            })
+        }
+        InverseAction::RestoreCharts { old_charts } => {
+            doc.schema.charts = old_charts.clone();
+            Ok(ChangeInvalidation {
+                schema_changed: true,
                 ..Default::default()
             })
         }

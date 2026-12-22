@@ -18,14 +18,21 @@
 //! Persistência local em SQLite, gravação atômica, recuperação, migrações e trava de arquivo.
 //!
 //! Serializa o modelo `nestor_core::Document` e o estado persistível de visão
-//! (`nestor_view::ViewState`) para o formato `.eda` v4. Histórico de undo/redo,
-//! caches de avaliação/visão e seleção ativa permanecem apenas em memória
-//! (`docs/05-persistencia-e-intercambio.md`, `docs/07-formulas.md`).
+//! (`nestor_view::ViewState`) para o formato compacto `.eda` v6 (com migração automática
+//! de arquivos v1–v5 e backup `.v<N>.bak`). Histórico de undo/redo, caches de
+//! avaliação/visão e seleção ativa permanecem apenas em memória
+//! (`docs/05-persistencia-e-intercambio.md`, `docs/08-evolucao-persistencia.md`).
 
 pub mod lock;
+pub mod oplog;
 pub mod sqlite;
+mod v6;
 
 pub use lock::{detect_sync_or_network_path, DocumentLock, LockMetadata, SyncWarningKind};
+pub use oplog::{
+    append_oplog_operation, oplog_path_for, read_oplog, remove_oplog, DocumentIdentity,
+    OplogHeader, OplogReadResult,
+};
 pub use sqlite::{diagnose_eda_file, DbStatObject, EdaSizeDiagnosis, SqliteStore};
 
 use nestor_core::Document;
@@ -34,7 +41,7 @@ use std::path::Path;
 use thiserror::Error;
 
 pub const DOCUMENT_EXTENSION: &str = "eda";
-pub const FORMAT_VERSION: i64 = 5;
+pub const FORMAT_VERSION: i64 = 6;
 pub const DOCUMENT_MODE_LOCAL: &str = "local";
 /// Número mágico SQLite (`"EDA1"` = 0x45444131).
 pub const SQLITE_APP_ID: i32 = 0x4544_4131;

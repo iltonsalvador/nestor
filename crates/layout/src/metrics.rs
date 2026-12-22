@@ -54,6 +54,10 @@ pub struct LayoutMetrics {
     pub default_row_height: i64,
     /// Altura padrão da faixa de subtotal derivada das métricas da fonte ativa (`[D10]`).
     pub subtotal_height: i64,
+    /// Altura mínima derivada de `Format::font_size` em colunas do bloco (`0.4.0`).
+    type_font_heights: HashMap<TypeId, i64>,
+    /// Altura mínima derivada de `Format::font_size` em exceções de célula (`0.4.0`).
+    record_font_heights: HashMap<RecordId, i64>,
 }
 
 impl Default for LayoutMetrics {
@@ -69,8 +73,17 @@ impl Default for LayoutMetrics {
             has_root_subtotals: false,
             default_row_height: ROW_HEIGHT,
             subtotal_height: SUBTOTAL_HEIGHT,
+            type_font_heights: HashMap::new(),
+            record_font_heights: HashMap::new(),
         }
     }
+}
+
+/// Calcula a altura mínima de linha (em px) necessária para exibir `font_size_tenths` sem corte.
+#[must_use]
+pub fn min_row_height_for_font_tenths(font_size_tenths: u16) -> i64 {
+    let pt = f32::from(font_size_tenths) / 10.0;
+    ((pt * 1.45).ceil() as i64 + 8).clamp(MIN_ROW_HEIGHT, MAX_ROW_HEIGHT)
 }
 
 impl LayoutMetrics {
@@ -94,6 +107,99 @@ impl LayoutMetrics {
         Arc::new(map)
     }
 
+    fn recompute_font_height_maps(&mut self, doc: &Document) -> (bool, Vec<RecordId>) {
+        let mut new_type_h: HashMap<TypeId, i64> = HashMap::new();
+        for (&tid, td) in &doc.schema.types {
+            let mut max_h = self.default_row_height;
+            for f in td.scalar_fields() {
+                if let Some(sz) = f.format.font_size {
+                    max_h = max_h.max(min_row_height_for_font_tenths(sz));
+                }
+            }
+            if max_h > self.default_row_height {
+                new_type_h.insert(tid, max_h);
+            }
+        }
+        let mut new_rec_h: HashMap<RecordId, i64> = HashMap::new();
+        for (addr, fmt) in &doc.cell_formats {
+            if let Some(sz) = fmt.font_size {
+                let h = min_row_height_for_font_tenths(sz);
+                if h > self.default_row_height {
+                    let e = new_rec_h.entry(addr.record_id).or_insert(h);
+                    if h > *e {
+                        *e = h;
+                    }
+                }
+            }
+        }
+        let types_changed = new_type_h != self.type_font_heights;
+        let mut changed_records = Vec::new();
+        if !types_changed && new_rec_h != self.record_font_heights {
+            for (&rid, &h) in &new_rec_h {
+                if self.record_font_heights.get(&rid).copied() != Some(h) {
+                    changed_records.push(rid);
+                }
+            }
+            for &rid in self.record_font_heights.keys() {
+                if !new_rec_h.contains_key(&rid) {
+                    changed_records.push(rid);
+                }
+            }
+        }
+        self.type_font_heights = new_type_h;
+        self.record_font_heights = new_rec_h;
+        (types_changed, changed_records)
+    }
+
+    pub fn sync_font_heights_on_change(
+        &mut self,
+        doc: &Document,
+        view: &ViewState,
+        cache: &ViewCache,
+    ) -> bool {
+        let (types_changed, changed_records) = self.recompute_font_height_maps(doc);
+        if types_changed {
+            self.rebuild(doc, view, cache);
+            return true;
+        }
+        if !changed_records.is_empty() {
+            for rid in changed_records {
+                if doc.record(rid).is_some() {
+                    self.update_record_ancestors(doc, view, cache, rid);
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    fn has_any_custom_row_heights(&self, view: &ViewState) -> bool {
+        !view.row_heights.is_empty()
+            || !self.type_font_heights.is_empty()
+            || !self.record_font_heights.is_empty()
+    }
+
+    #[inline]
+    fn effective_base_row_height(
+        &self,
+        view: &ViewState,
+        record_id: RecordId,
+        type_id: TypeId,
+    ) -> i64 {
+        if let Some(&manual) = view.row_heights.get(&record_id) {
+            return manual.clamp(MIN_ROW_HEIGHT, MAX_ROW_HEIGHT);
+        }
+        let mut h = self.default_row_height;
+        if let Some(&th) = self.type_font_heights.get(&type_id) {
+            h = h.max(th);
+        }
+        if let Some(&rh) = self.record_font_heights.get(&record_id) {
+            h = h.max(rh);
+        }
+        h
+    }
+
     pub fn rebuild(&mut self, doc: &Document, view: &ViewState, cache: &ViewCache) {
         let never_cancel = std::sync::atomic::AtomicBool::new(false);
         let _ = self.rebuild_with_cancel(doc, view, cache, &never_cancel);
@@ -112,6 +218,7 @@ impl LayoutMetrics {
         self.large_collection_prefixes.clear();
         self.types_with_lists.clear();
         self.has_root_subtotals = cache.has_root_subtotals(doc, view);
+        let _ = self.recompute_font_height_maps(doc);
 
         for (tid, td) in &doc.schema.types {
             if td.list_fields().next().is_some() {
@@ -131,7 +238,7 @@ impl LayoutMetrics {
         }
 
         let has_children_overrides = cache.has_visible_children_overrides();
-        let no_custom_row_heights = view.row_heights.is_empty();
+        let no_custom_row_heights = !self.has_any_custom_row_heights(view);
         let any_collapsed = !view.collapsed_blocks.is_empty();
 
         for (idx, &root_id) in roots.iter().enumerate() {
@@ -203,7 +310,7 @@ impl LayoutMetrics {
         }
         let meta = Arc::clone(&self.list_fields_by_type);
         let has_children_overrides = cache.has_visible_children_overrides();
-        let no_custom_row_heights = view.row_heights.is_empty();
+        let no_custom_row_heights = !self.has_any_custom_row_heights(view);
         let any_collapsed = !view.collapsed_blocks.is_empty();
 
         for &root_id in membership_changed_roots {
@@ -303,7 +410,7 @@ impl LayoutMetrics {
         }
         let meta = Arc::clone(&self.list_fields_by_type);
         let has_children_overrides = cache.has_visible_children_overrides();
-        let no_custom_row_heights = view.row_heights.is_empty();
+        let no_custom_row_heights = !self.has_any_custom_row_heights(view);
         let any_collapsed = !view.collapsed_blocks.is_empty();
 
         let mut chain = Vec::new();
@@ -369,7 +476,7 @@ impl LayoutMetrics {
         }
         let meta = Arc::clone(&self.list_fields_by_type);
         let has_children_overrides = cache.has_visible_children_overrides();
-        let no_custom_row_heights = view.row_heights.is_empty();
+        let no_custom_row_heights = !self.has_any_custom_row_heights(view);
         let any_collapsed = !view.collapsed_blocks.is_empty();
         let new_h = self.compute_record_height_fast(
             doc,
@@ -414,7 +521,7 @@ impl LayoutMetrics {
         let base_h = if no_custom_row_heights {
             self.default_row_height
         } else {
-            Self::base_row_height_with_default(view, record_id, self.default_row_height)
+            self.effective_base_row_height(view, record_id, rec.type_id)
         };
         let Some(list_fields) = meta.get(&rec.type_id) else {
             let total = if is_root && self.has_root_subtotals {
@@ -550,10 +657,13 @@ impl LayoutMetrics {
             );
         }
         let needs_init = !self.record_heights.contains_key(&cid)
-            && ((!no_custom_row_heights && view.row_heights.contains_key(&cid))
-                || doc
-                    .record(cid)
-                    .is_some_and(|r| self.types_with_lists.contains(&r.type_id)));
+            && ((!no_custom_row_heights
+                && (view.row_heights.contains_key(&cid)
+                    || self.record_font_heights.contains_key(&cid)))
+                || doc.record(cid).is_some_and(|r| {
+                    self.types_with_lists.contains(&r.type_id)
+                        || self.type_font_heights.contains_key(&r.type_id)
+                }));
         if needs_init {
             self.compute_record_height_fast(
                 doc,

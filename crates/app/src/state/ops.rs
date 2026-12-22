@@ -321,6 +321,7 @@ impl EditorApp {
                 if !seen_fids.insert(fid) {
                     continue;
                 }
+                self.pending_auto_infer_columns.remove(&fid);
                 if let Some((tid, fdef)) = self.document.schema.find_field(fid) {
                     if tid == type_id {
                         let mut fmt = fdef.format.clone();
@@ -516,6 +517,7 @@ impl EditorApp {
                 if !seen_fids.insert(fid) {
                     continue;
                 }
+                self.pending_auto_infer_columns.remove(&fid);
                 ops.push(Operation::Format(FormatOp::SetColumnFormat {
                     type_id,
                     field_id: fid,
@@ -554,390 +556,196 @@ impl EditorApp {
     }
 
     pub fn copy_selection(&mut self) {
-        let plan = self.layout.viewport(
+        self.capture_selection_to_clipboard(crate::clipboard::ClipboardOpKind::Copy);
+    }
+
+    pub fn cut_selection(&mut self) {
+        self.capture_selection_to_clipboard(crate::clipboard::ClipboardOpKind::Cut);
+    }
+
+    pub fn clear_clipboard_highlight(&mut self) {
+        self.internal_clipboard = None;
+    }
+
+    fn capture_selection_to_clipboard(&mut self, op: crate::clipboard::ClipboardOpKind) {
+        let Some(captured) = crate::clipboard::capture_selection(
             &self.document,
             &self.view,
             &self.view_cache,
-            0.0,
-            0.0,
-            self.layout.total_width() + 200.0,
-            (self.layout.total_height() as f32).max(2000.0),
-        );
-        let snap: Vec<(CellAddress, f32, i64)> = plan
-            .cells
-            .iter()
-            .map(|c| (c.address, c.x, c.y_top))
-            .collect();
-        let tsv = selection_to_tsv_with_locale(
-            &self.document,
-            &self.view,
-            &self.view_cache,
-            &snap,
+            &self.layout,
+            op,
             self.number_locale(),
-        );
-        if tsv.is_empty() {
+        ) else {
             return;
-        }
-        let copied_msg = self.t().messages.copied_tsv.clone();
-        let err_tpl = self.t().messages.copy_error.clone();
+        };
+        // Envia via egui (`ctx.copy_text`, compatível com Wayland/X11/Win/macOS) e
+        // tenta também sincronizar o handle `arboard` (melhor esforço sem bloquear a cópia interna).
+        self.pending_os_clipboard_text = Some(captured.tsv_text.clone());
         if let Some(cb) = &mut self.clipboard {
-            if let Err(e) = cb.set_text(tsv) {
-                self.error_banner = Some(fmt1(&err_tpl, e));
-            } else {
-                self.status_message = copied_msg;
-            }
+            let _ = cb.set_text(captured.tsv_text.clone());
         }
+        self.status_message = match op {
+            crate::clipboard::ClipboardOpKind::Copy => self.t().clipboard.copied_ready.clone(),
+            crate::clipboard::ClipboardOpKind::Cut => self.t().clipboard.cut_ready.clone(),
+        };
+        self.internal_clipboard = Some(captured);
     }
 
     pub fn paste_from_clipboard(&mut self) {
+        self.paste_special(crate::clipboard::PasteSpecialMode::All);
+    }
+
+    pub fn paste_special(&mut self, mode: crate::clipboard::PasteSpecialMode) {
+        self.paste_special_with_os_text(mode, None);
+    }
+
+    /// Cola usando preferencialmente o texto entregue por `egui::Event::Paste` (atalho de teclado)
+    /// ou lendo do clipboard do SO (`arboard`) quando acionado por botão/menu.
+    pub fn paste_special_with_os_text(
+        &mut self,
+        mode: crate::clipboard::PasteSpecialMode,
+        event_os_text: Option<String>,
+    ) {
         let Some(selection) = self.view.selection.clone() else {
             return;
         };
-        let err_tpl = self.t().messages.clipboard_read_error.clone();
-        let text = match &mut self.clipboard {
-            Some(cb) => match cb.get_text() {
-                Ok(t) => t,
-                Err(e) => {
-                    self.error_banner = Some(fmt1(&err_tpl, e));
-                    return;
-                }
-            },
-            None => return,
+        let Some(source) = self.resolve_paste_source(event_os_text) else {
+            return;
         };
+        self.execute_paste_plan(source, selection, mode, false);
+    }
+
+    pub fn confirm_paste_valid_only(
+        &mut self,
+        source: crate::clipboard::PasteSource,
+        selection: Selection,
+        mode: crate::clipboard::PasteSpecialMode,
+    ) {
+        self.execute_paste_plan(source, selection, mode, true);
+    }
+
+    fn resolve_paste_source(
+        &mut self,
+        event_os_text: Option<String>,
+    ) -> Option<crate::clipboard::PasteSource> {
+        let os_text = event_os_text
+            .filter(|t| !t.is_empty())
+            .or_else(|| self.clipboard.as_mut().and_then(|cb| cb.get_text().ok()));
+        if let Some(internal) = &self.internal_clipboard {
+            let matches_os = match &os_text {
+                Some(t) => t.replace("\r\n", "\n") == internal.tsv_text,
+                None => true,
+            };
+            if matches_os {
+                return Some(crate::clipboard::PasteSource::Internal(Box::new(
+                    internal.clone(),
+                )));
+            }
+        }
+        let text = os_text?;
         let matrix = parse_tsv_matrix(&text);
         if matrix.is_empty() {
-            return;
+            return None;
         }
-        let year = NaiveDate::current_system_year();
+        Some(crate::clipboard::PasteSource::ExternalTsv(matrix))
+    }
 
-        // Caso 1x1 para múltipla seleção (intervalo, linhas ou colunas): preenche todas as células selecionadas.
-        if matrix.len() == 1 && matrix[0].len() == 1 {
-            let addrs = self.selected_cell_addresses();
-            if addrs.len() > 1 {
-                let raw = &matrix[0][0];
-                let ops: Vec<Operation> = addrs
-                    .into_iter()
-                    .map(|addr| {
-                        let sk = self
-                            .document
-                            .schema
-                            .find_field(addr.field_id)
-                            .and_then(|(_, f)| f.scalar_kind())
-                            .unwrap_or(ScalarKind::Text);
-                        let val = parse_user_input(raw, sk, year);
-                        Operation::Data(DataOp::SetCellValue {
-                            address: addr,
-                            value: val,
-                        })
-                    })
-                    .collect();
-                let lbl = self.t().messages.op_paste_sel.clone();
-                self.apply_op(Operation::Batch(ops), &lbl);
-                return;
-            }
-        }
-
-        match selection {
-            Selection::Columns(cols) => {
-                if cols.is_empty() {
-                    return;
-                }
-                let m_rows = matrix.len();
-                let m_cols = matrix.iter().map(Vec::len).max().unwrap_or(0);
-                // Agrupa colunas na ordem do schema (suporta único bloco ou múltiplos blocos).
-                type ColumnBlockGroup = (Vec<(FieldId, ScalarKind, bool)>, Vec<RecordId>);
-                let mut groups: Vec<ColumnBlockGroup> = Vec::new();
-                let mut total_cols = 0usize;
-                for (tid, _) in self.document.schema.preorder_types() {
-                    let Some(td) = self.document.schema.type_def(tid) else {
-                        continue;
+    pub(crate) fn execute_paste_plan(
+        &mut self,
+        source: crate::clipboard::PasteSource,
+        selection: Selection,
+        mode: crate::clipboard::PasteSpecialMode,
+        skip_invalid: bool,
+    ) {
+        let ctx = crate::clipboard::PasteContext {
+            doc: &self.document,
+            view: &self.view,
+            cache: &self.view_cache,
+            layout: &self.layout,
+            locale: self.number_locale(),
+            default_year: crate::clipboard::current_paste_year(),
+        };
+        match crate::clipboard::plan_paste(&ctx, &source, &selection, mode, skip_invalid) {
+            crate::clipboard::PastePlanOutput::Ready {
+                operations,
+                summary,
+            } => {
+                if !operations.is_empty() {
+                    let lbl = if summary.cut_cleared {
+                        self.t().clipboard.op_cut_paste.clone()
+                    } else {
+                        self.t().messages.op_paste_sel.clone()
                     };
-                    let ordered: Vec<(FieldId, ScalarKind, bool)> = td
-                        .scalar_fields()
-                        .filter(|f| cols.contains(&(tid, f.id)))
-                        .map(|f| {
-                            (
-                                f.id,
-                                f.scalar_kind().unwrap_or(ScalarKind::Text),
-                                f.is_calculated(),
-                            )
-                        })
-                        .collect();
-                    if ordered.is_empty() {
-                        continue;
-                    }
-                    total_cols += ordered.len();
-                    let vis_recs = self.visible_records_of_type(tid);
-                    groups.push((ordered, vis_recs));
+                    self.apply_op(Operation::Batch(operations), &lbl);
                 }
-                if groups.is_empty() {
-                    return;
-                }
-                if groups.len() > 1 && m_cols != total_cols {
-                    self.error_banner = Some(fmt2(
-                        &self.t().messages.paste_incompatible_shape,
-                        format!("{m_rows}×{m_cols}"),
-                        fmt1(&self.t().messages.cols_short_count, total_cols),
-                    ));
-                    return;
-                }
-                let mut ops = Vec::new();
-                let mut skipped_calc = false;
-                if m_rows == 1 {
-                    for (ordered, vis_recs) in &groups {
-                        let col_offset = 0usize;
-                        let _ = col_offset;
-                        for &rid in vis_recs {
-                            let mut c_cursor = 0usize;
-                            for (g_ord, _) in &groups {
-                                if std::ptr::eq(g_ord, ordered) {
-                                    for (idx, &(fid, sk, is_calc)) in ordered.iter().enumerate() {
-                                        if let Some(raw) = matrix[0].get(c_cursor + idx) {
-                                            if is_calc {
-                                                skipped_calc = true;
-                                                continue;
-                                            }
-                                            ops.push(Operation::Data(DataOp::SetCellValue {
-                                                address: CellAddress::new(rid, fid),
-                                                value: parse_user_input(raw, sk, year),
-                                            }));
-                                        }
-                                    }
-                                    break;
-                                }
-                                c_cursor += g_ord.len();
-                            }
-                        }
-                    }
-                } else {
-                    let max_recs = groups.iter().map(|(_, r)| r.len()).max().unwrap_or(0);
-                    for (r_off, row_vals) in matrix.iter().take(max_recs).enumerate() {
-                        let mut c_cursor = 0usize;
-                        for (ordered, vis_recs) in &groups {
-                            if let Some(&rid) = vis_recs.get(r_off) {
-                                for (idx, &(fid, sk, is_calc)) in ordered.iter().enumerate() {
-                                    if let Some(raw) = row_vals.get(c_cursor + idx) {
-                                        if is_calc {
-                                            skipped_calc = true;
-                                            continue;
-                                        }
-                                        ops.push(Operation::Data(DataOp::SetCellValue {
-                                            address: CellAddress::new(rid, fid),
-                                            value: parse_user_input(raw, sk, year),
-                                        }));
-                                    }
-                                }
-                            }
-                            c_cursor += ordered.len();
-                        }
-                    }
-                }
-                if !ops.is_empty() {
-                    let lbl = self.t().messages.op_paste_col.clone();
-                    self.apply_op(Operation::Batch(ops), &lbl);
-                }
-                if skipped_calc {
-                    self.status_message = self.t().formulas.paste_skipped_readonly.clone();
-                }
-            }
-            Selection::AllVisible => {
-                let rids = self.view_cache.visible_roots.clone();
-                self.paste_into_records(&rids, matrix, year);
-            }
-            Selection::Records(rids) => {
-                self.paste_into_records(&rids, matrix, year);
-            }
-            Selection::Cell(addr) => {
-                self.paste_from_start_cell(addr, matrix);
-            }
-            Selection::VisualRange { anchor, focus } => {
-                let start_cell = self.top_left_cell_in_range(anchor, focus).unwrap_or(focus);
-                self.paste_from_start_cell(start_cell, matrix);
-            }
-            Selection::MultiRanges(ranges) => {
-                self.paste_into_multi_ranges(&ranges, matrix, year);
-            }
-        }
-    }
-
-    pub(super) fn paste_into_multi_ranges(
-        &mut self,
-        ranges: &[CellRange],
-        matrix: Vec<Vec<String>>,
-        year: i32,
-    ) {
-        if ranges.is_empty() {
-            return;
-        }
-        if ranges.len() == 1 {
-            let r = ranges[0];
-            let start = self
-                .top_left_cell_in_range(r.anchor, r.focus)
-                .unwrap_or(r.focus);
-            self.paste_from_start_cell(start, matrix);
-            return;
-        }
-        let m_rows = matrix.len();
-        let m_cols = matrix.iter().map(Vec::len).max().unwrap_or(0);
-        let plan = self.layout.viewport(
-            &self.document,
-            &self.view,
-            &self.view_cache,
-            0.0,
-            0.0,
-            self.layout.total_width() + 200.0,
-            (self.layout.total_height() as f32).max(2000.0),
-        );
-
-        let mut grids: Vec<Vec<Vec<CellAddress>>> = Vec::with_capacity(ranges.len());
-        for r in ranges {
-            let a_c = plan.cells.iter().find(|c| c.address == r.anchor);
-            let f_c = plan.cells.iter().find(|c| c.address == r.focus);
-            let mut rows_map: std::collections::BTreeMap<i64, Vec<(f32, CellAddress)>> =
-                std::collections::BTreeMap::new();
-            if let (Some(a), Some(f)) = (a_c, f_c) {
-                let rect = (
-                    a.x.min(f.x),
-                    (a.x + a.width).max(f.x + f.width),
-                    a.y_top.min(f.y_top),
-                    (a.y_top + a.height).max(f.y_top + f.height),
+                self.internal_clipboard = None;
+                let skipped = summary.skipped_calc + summary.skipped_invalid;
+                self.status_message = fmt3(
+                    &self.t().clipboard.paste_summary,
+                    summary.changed_cells,
+                    skipped,
+                    summary.created_records,
                 );
-                for c in &plan.cells {
-                    if CellBounds::rect_intersects(rect, c.x, c.width, c.y_top, c.height) {
-                        rows_map.entry(c.y_top).or_default().push((c.x, c.address));
-                    }
-                }
             }
-            let grid: Vec<Vec<CellAddress>> = rows_map
-                .into_values()
-                .map(|mut row| {
-                    row.sort_by(|x, y| x.0.total_cmp(&y.0));
-                    row.into_iter().map(|(_, addr)| addr).collect()
-                })
-                .collect();
-            grids.push(grid);
-        }
-
-        let all_match_shape = grids
-            .iter()
-            .all(|g| g.len() == m_rows && g.iter().all(|row| row.len() == m_cols));
-        let stacked_rows: usize = grids.iter().map(Vec::len).sum();
-        let all_match_cols = grids
-            .iter()
-            .all(|g| g.iter().all(|row| row.len() == m_cols));
-
-        let mut ops = Vec::new();
-        let mut skipped_calc = false;
-        if all_match_shape {
-            for g in &grids {
-                for (r_idx, row_addrs) in g.iter().enumerate() {
-                    for (c_idx, &addr) in row_addrs.iter().enumerate() {
-                        if let Some(raw) = matrix[r_idx].get(c_idx) {
-                            let field_info = self.document.schema.find_field(addr.field_id);
-                            if field_info.is_some_and(|(_, f)| f.is_calculated()) {
-                                skipped_calc = true;
-                                continue;
-                            }
-                            let sk = field_info
-                                .and_then(|(_, f)| f.scalar_kind())
-                                .unwrap_or(ScalarKind::Text);
-                            ops.push(Operation::Data(DataOp::SetCellValue {
-                                address: addr,
-                                value: parse_user_input(raw, sk, year),
-                            }));
-                        }
-                    }
-                }
-            }
-        } else if stacked_rows == m_rows && all_match_cols {
-            let mut m_r = 0usize;
-            for g in &grids {
-                for row_addrs in g {
-                    for (c_idx, &addr) in row_addrs.iter().enumerate() {
-                        if let Some(raw) = matrix[m_r].get(c_idx) {
-                            let field_info = self.document.schema.find_field(addr.field_id);
-                            if field_info.is_some_and(|(_, f)| f.is_calculated()) {
-                                skipped_calc = true;
-                                continue;
-                            }
-                            let sk = field_info
-                                .and_then(|(_, f)| f.scalar_kind())
-                                .unwrap_or(ScalarKind::Text);
-                            ops.push(Operation::Data(DataOp::SetCellValue {
-                                address: addr,
-                                value: parse_user_input(raw, sk, year),
-                            }));
-                        }
-                    }
-                    m_r += 1;
-                }
-            }
-        } else {
-            self.error_banner = Some(fmt2(
-                &self.t().messages.paste_incompatible_shape,
-                format!("{m_rows}×{m_cols}"),
-                format!("{}×", ranges.len()),
-            ));
-            return;
-        }
-
-        if !ops.is_empty() {
-            let lbl = self.t().messages.op_paste_sel.clone();
-            self.apply_op(Operation::Batch(ops), &lbl);
-        }
-        if skipped_calc {
-            self.status_message = self.t().formulas.paste_skipped_readonly.clone();
-        }
-    }
-
-    pub(super) fn paste_from_start_cell(
-        &mut self,
-        start_cell: CellAddress,
-        matrix: Vec<Vec<String>>,
-    ) {
-        if let Some(plan) =
-            build_paste_batch(&self.document, &self.view_cache, start_cell, &matrix, false)
-        {
-            if plan.extra_rows_needed > 0 {
-                self.dialog = Some(ActiveDialog::PasteConfirmExtra {
-                    start_cell,
-                    matrix,
-                    extra_rows: plan.extra_rows_needed,
+            crate::clipboard::PastePlanOutput::ValidationConflict {
+                issues,
+                valid_count,
+            } => {
+                self.dialog = Some(ActiveDialog::PasteValidationConflict {
+                    source: Box::new(source),
+                    target_selection: selection,
+                    mode,
+                    issues,
+                    valid_count,
                 });
-            } else if !plan.operations.is_empty() {
-                let lbl = self.t().messages.op_paste_tsv.clone();
-                self.apply_op(Operation::Batch(plan.operations), &lbl);
+            }
+            crate::clipboard::PastePlanOutput::Error(err) => {
+                self.error_banner = Some(self.format_paste_error(&err));
             }
         }
     }
 
-    pub(super) fn top_left_cell_in_range(
-        &self,
-        anchor: CellAddress,
-        focus: CellAddress,
-    ) -> Option<CellAddress> {
-        let plan = self.layout.viewport(
-            &self.document,
-            &self.view,
-            &self.view_cache,
-            0.0,
-            0.0,
-            self.layout.total_width() + 200.0,
-            (self.layout.total_height() as f32).max(2000.0),
-        );
-        let a = plan.cells.iter().find(|c| c.address == anchor)?;
-        let f = plan.cells.iter().find(|c| c.address == focus)?;
-        let rect = (
-            a.x.min(f.x),
-            (a.x + a.width).max(f.x + f.width),
-            a.y_top.min(f.y_top),
-            (a.y_top + a.height).max(f.y_top + f.height),
-        );
-        plan.cells
-            .iter()
-            .filter(|c| CellBounds::rect_intersects(rect, c.x, c.width, c.y_top, c.height))
-            .min_by(|c1, c2| c1.y_top.cmp(&c2.y_top).then(c1.x.total_cmp(&c2.x)))
-            .map(|c| c.address)
+    fn format_paste_error(&self, err: &crate::clipboard::PasteError) -> String {
+        let t = self.t();
+        match err {
+            crate::clipboard::PasteError::EmptyClipboard => t.excel.clipboard_empty.clone(),
+            crate::clipboard::PasteError::FormatOnlyRequiresInternal => {
+                t.clipboard.err_format_only_internal.clone()
+            }
+            crate::clipboard::PasteError::FormulasOnlyRequiresInternal => {
+                t.clipboard.err_formulas_only_internal.clone()
+            }
+            crate::clipboard::PasteError::IncompatibleRecordSchema {
+                source_block,
+                target_block,
+            } => fmt2(
+                &t.clipboard.err_incompatible_schema,
+                source_block,
+                target_block,
+            ),
+            crate::clipboard::PasteError::MismatchedColumnRowCounts {
+                source_rows,
+                target_rows,
+            } => fmt2(
+                &t.clipboard.err_mismatched_col_rows,
+                source_rows,
+                target_rows,
+            ),
+            crate::clipboard::PasteError::IncompatibleShape {
+                source_shape,
+                target_shape,
+            } => fmt2(
+                &t.messages.paste_incompatible_shape,
+                source_shape,
+                target_shape,
+            ),
+            crate::clipboard::PasteError::CutTargetInsideSource => {
+                t.clipboard.err_cut_inside_source.clone()
+            }
+            crate::clipboard::PasteError::NoEditableTarget => {
+                t.clipboard.err_no_editable_target.clone()
+            }
+        }
     }
 
     pub fn update_quick_summary(&mut self) {
@@ -1080,6 +888,16 @@ impl EditorApp {
         self.filter_popover = None;
         self.agg_popover = None;
         self.context_menu = None;
+        let cur_pt = self
+            .active_resolved_format()
+            .as_ref()
+            .and_then(nestor_format::ResolvedFormat::font_size_pt)
+            .unwrap_or(self.fonts.body);
+        let font_size_input = if cur_pt.fract().abs() < 0.05 {
+            format!("{}", cur_pt.round() as i32)
+        } else {
+            format!("{cur_pt:.1}")
+        };
         self.ribbon_popover = Some(RibbonPopoverState {
             kind,
             anchor_pos,
@@ -1087,7 +905,183 @@ impl EditorApp {
             custom_hex: String::new(),
             show_custom: false,
             active_submenu: None,
+            font_search: String::new(),
+            font_size_input,
         });
+    }
+
+    /// Aplica família de fonte à seleção e registra o nome na lista de fontes recentes.
+    pub fn apply_font_family_to_selection(&mut self, family: Option<String>) {
+        let cleaned = family
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        if let Some(ref fam) = cleaned {
+            self.session_state.record_recent_font(fam);
+            self.save_session_state();
+        }
+        let is_mono = cleaned
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("Liberation Mono"));
+        self.apply_format_to_selection(|f| {
+            f.font_family = cleaned.clone();
+            f.monospace = Some(is_mono);
+        });
+    }
+
+    /// Retorna o `FieldId` escalar focado ou selecionado para comandos de coluna (ex.: formatação condicional).
+    #[must_use]
+    pub fn active_column_field_id(&self) -> Option<FieldId> {
+        if let Some(Selection::Columns(cols)) = &self.view.selection {
+            if let Some(&(_, fid)) = cols.first() {
+                return Some(fid);
+            }
+        }
+        if let Some(GridTarget::Cell(addr)) = self.active_target {
+            return Some(addr.field_id);
+        }
+        self.document
+            .schema
+            .type_def(self.document.schema.root_type)
+            .and_then(|td| td.scalar_fields().next())
+            .map(|f| f.id)
+    }
+
+    /// Aumenta ou diminui o tamanho da fonte da seleção seguindo a escala padrão do Excel (`8..72 pt`).
+    pub fn bump_selection_font_size(&mut self, increase: bool) {
+        const STEPS: &[u16] = &[
+            80, 90, 100, 110, 120, 140, 160, 180, 200, 220, 240, 260, 280, 360, 480, 720,
+        ];
+        let cur = self
+            .active_resolved_format()
+            .and_then(|r| r.font_size)
+            .unwrap_or_else(|| nestor_core::Format::font_size_from_pt(self.fonts.body));
+        let next = if increase {
+            STEPS.iter().copied().find(|&s| s > cur).unwrap_or(720)
+        } else {
+            STEPS.iter().rev().copied().find(|&s| s < cur).unwrap_or(80)
+        };
+        self.apply_format_to_selection(|f| f.font_size = Some(next));
+    }
+
+    /// Aplica uma nova lista completa de regras de formatação condicional com suporte a Desfazer/Refazer.
+    pub fn set_conditional_formats(
+        &mut self,
+        rules: Vec<nestor_core::ConditionalFormatRule>,
+        label: &str,
+    ) {
+        self.apply_op(
+            Operation::Format(FormatOp::SetConditionalFormats { rules }),
+            label,
+        );
+    }
+
+    /// Adiciona uma regra condicional ao topo ou final da lista do documento (Undo/Redo).
+    pub fn add_conditional_rule(&mut self, rule: nestor_core::ConditionalFormatRule, label: &str) {
+        let id = rule.id;
+        let fid = rule.field_id;
+        let mut rules = self.document.schema.conditional_formats.clone();
+        rules.push(rule);
+        self.set_conditional_formats(rules, label);
+        self.cf_panel_selected = Some(id);
+        self.cf_panel_field = Some(fid);
+    }
+
+    /// Remove todas as regras condicionais da coluna informada (Undo/Redo).
+    pub fn clear_conditional_rules_for_field(&mut self, field_id: FieldId) {
+        let rules: Vec<_> = self
+            .document
+            .schema
+            .conditional_formats
+            .iter()
+            .filter(|r| r.field_id != field_id)
+            .cloned()
+            .collect();
+        if rules.len() != self.document.schema.conditional_formats.len() {
+            let lbl = self.t().conditional.clear_col_rules.clone();
+            self.set_conditional_formats(rules, &lbl);
+        }
+    }
+
+    /// Remove todas as regras condicionais do documento (Undo/Redo).
+    pub fn clear_all_conditional_rules(&mut self) {
+        if !self.document.schema.conditional_formats.is_empty() {
+            let lbl = self.t().conditional.clear_all_rules.clone();
+            self.set_conditional_formats(Vec::new(), &lbl);
+        }
+    }
+
+    /// Abre o painel lateral direito não modal de gerenciamento de regras condicionais.
+    pub fn open_cf_panel(&mut self, field_id: Option<FieldId>) {
+        self.ribbon_popover = None;
+        self.context_menu = None;
+        self.show_charts_panel = false;
+        self.show_cf_panel = true;
+        self.cf_panel_field = field_id.or_else(|| self.active_column_field_id());
+        self.cf_formula_err = None;
+    }
+
+    /// Retorna o `TypeId` do bloco atualmente focado ou selecionado (ou o tipo raiz).
+    #[must_use]
+    pub fn active_block_type_id(&self) -> TypeId {
+        if let Some(Selection::Columns(cols)) = &self.view.selection {
+            if let Some(&(tid, _)) = cols.first() {
+                return tid;
+            }
+        }
+        if let Some(GridTarget::Cell(addr)) = self.active_target {
+            if let Some((tid, _)) = self.document.schema.find_field(addr.field_id) {
+                return tid;
+            }
+        }
+        self.document.schema.root_type
+    }
+
+    /// Atualiza a lista de gráficos de bloco no schema com suporte a Desfazer/Refazer.
+    pub fn set_charts(&mut self, charts: Vec<nestor_core::BlockChartDef>, label: &str) {
+        self.apply_op(Operation::Format(FormatOp::SetCharts { charts }), label);
+    }
+
+    /// Abre o painel lateral não modal de gráficos de bloco (Gantt).
+    pub fn open_charts_panel(
+        &mut self,
+        type_id: Option<TypeId>,
+        chart_id: Option<nestor_core::ChartId>,
+    ) {
+        self.ribbon_popover = None;
+        self.context_menu = None;
+        self.show_cf_panel = false;
+        self.show_charts_panel = true;
+        self.charts_panel_type = type_id.or_else(|| Some(self.active_block_type_id()));
+        if chart_id.is_some() {
+            self.charts_panel_selected = chart_id;
+        }
+    }
+
+    /// Abre o painel de gráficos para o bloco informado, criando um Gantt inicial se ainda não houver.
+    pub fn open_or_create_gantt_for_block(&mut self, type_id: TypeId) {
+        if let Some(existing) = self
+            .document
+            .schema
+            .charts
+            .iter()
+            .find(|c| c.type_id == type_id)
+        {
+            let cid = existing.id;
+            self.open_charts_panel(Some(type_id), Some(cid));
+            return;
+        }
+        if let Some(cfg) = nestor_view::suggest_gantt_fields(&self.document, type_id) {
+            let title = self.t().charts.default_gantt_title.clone();
+            let chart = nestor_core::BlockChartDef::new_gantt(type_id, title, cfg);
+            let cid = chart.id;
+            let mut charts = self.document.schema.charts.clone();
+            charts.push(chart);
+            let lbl = self.t().charts.op_update_charts.clone();
+            self.set_charts(charts, &lbl);
+            self.open_charts_panel(Some(type_id), Some(cid));
+        } else {
+            self.open_charts_panel(Some(type_id), None);
+        }
     }
 
     pub fn open_about(&mut self) {
@@ -1429,53 +1423,6 @@ impl EditorApp {
     /// Garante referência sem aviso de unused caso algum helper seja usado apenas em contexto específico.
     pub fn set_active_alignment(&mut self, alignment: Alignment) {
         self.apply_format_to_selection(|f| f.alignment = Some(alignment));
-    }
-
-    fn paste_into_records(&mut self, rids: &[RecordId], matrix: Vec<Vec<String>>, year: i32) {
-        if rids.is_empty() {
-            return;
-        }
-        if matrix.len() == 1 && rids.len() > 1 {
-            let mut ops = Vec::new();
-            let mut skipped_calc = false;
-            for &rid in rids {
-                if let Some(rec) = self.document.record(rid) {
-                    if let Some(td) = self.document.schema.type_def(rec.type_id) {
-                        for (c_off, f) in td.scalar_fields().enumerate() {
-                            if let Some(raw) = matrix[0].get(c_off) {
-                                if f.is_calculated() {
-                                    skipped_calc = true;
-                                    continue;
-                                }
-                                let sk = f.scalar_kind().unwrap_or(ScalarKind::Text);
-                                ops.push(Operation::Data(DataOp::SetCellValue {
-                                    address: CellAddress::new(rid, f.id),
-                                    value: parse_user_input(raw, sk, year),
-                                }));
-                            }
-                        }
-                    }
-                }
-            }
-            if !ops.is_empty() {
-                let lbl = self.t().messages.op_paste_rows.clone();
-                self.apply_op(Operation::Batch(ops), &lbl);
-            }
-            if skipped_calc {
-                self.status_message = self.t().formulas.paste_skipped_readonly.clone();
-            }
-            return;
-        }
-        let Some(start_cell) = self.document.record(rids[0]).and_then(|rec| {
-            self.document
-                .schema
-                .type_def(rec.type_id)
-                .and_then(|td| td.scalar_fields().next())
-                .map(|f| CellAddress::new(rids[0], f.id))
-        }) else {
-            return;
-        };
-        self.paste_from_start_cell(start_cell, matrix);
     }
 
     fn first_scalar_resolved_format(&self, rid: RecordId) -> Option<nestor_format::ResolvedFormat> {

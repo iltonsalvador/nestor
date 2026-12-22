@@ -297,6 +297,8 @@
     "paste": "Paste",
     "clear_content": "Clear content",
     "clear_cell_format": "Clear cell formatting",
+    "ignore_data_bar_cell": "Ignore fill bar in this cell",
+    "restore_data_bar_cell": "Restore fill bar in this cell",
     "format_or_change_type": "Format column / change type…",
     "record_bar_title": "Record bar ({0})",
     "fallback_record": "Record",
@@ -319,6 +321,7 @@
     "copy_column": "Copy column",
     "paste_in_column": "Paste into column",
     "clear_column_format": "Clear column formatting",
+    "interpret_column": "Detect type & format",
     "rename_column": "Rename column...",
     "change_column_type": "Change column type...",
     "totals_ellipsis": "Totals (Σ)...",
@@ -348,12 +351,78 @@
   },
   "colors": {
     "theme_names": [
-      ["White", "Black", "Light Gray 1", "Dark Blue-Gray", "Blue", "Orange", "Gray", "Gold", "Light Blue", "Excel Green"],
-      ["White -5%", "Black +50%", "Light Gray -10%", "Blue-Gray +80%", "Blue +80%", "Orange +80%", "Gray +80%", "Gold +80%", "Light Blue +80%", "Green +80%"],
-      ["White -15%", "Black +35%", "Light Gray -25%", "Blue-Gray +60%", "Blue +60%", "Orange +60%", "Gray +60%", "Gold +60%", "Light Blue +60%", "Green +60%"],
-      ["White -25%", "Black +25%", "Light Gray -50%", "Blue-Gray +40%", "Blue +40%", "Orange +40%", "Gray +40%", "Gold +40%", "Light Blue +40%", "Green +40%"],
-      ["White -35%", "Black +15%", "Light Gray -75%", "Blue-Gray -25%", "Blue -25%", "Orange -25%", "Gray -25%", "Gold -25%", "Light Blue -25%", "Green -25%"],
-      ["White -50%", "Black +5%", "Light Gray -90%", "Blue-Gray -50%", "Blue -50%", "Orange -50%", "Gray -50%", "Gold -50%", "Light Blue -50%", "Green -50%"]
+      [
+        "White",
+        "Black",
+        "Light Gray 1",
+        "Dark Blue-Gray",
+        "Blue",
+        "Orange",
+        "Gray",
+        "Gold",
+        "Light Blue",
+        "Excel Green"
+      ],
+      [
+        "White -5%",
+        "Black +50%",
+        "Light Gray -10%",
+        "Blue-Gray +80%",
+        "Blue +80%",
+        "Orange +80%",
+        "Gray +80%",
+        "Gold +80%",
+        "Light Blue +80%",
+        "Green +80%"
+      ],
+      [
+        "White -15%",
+        "Black +35%",
+        "Light Gray -25%",
+        "Blue-Gray +60%",
+        "Blue +60%",
+        "Orange +60%",
+        "Gray +60%",
+        "Gold +60%",
+        "Light Blue +60%",
+        "Green +60%"
+      ],
+      [
+        "White -25%",
+        "Black +25%",
+        "Light Gray -50%",
+        "Blue-Gray +40%",
+        "Blue +40%",
+        "Orange +40%",
+        "Gray +40%",
+        "Gold +40%",
+        "Light Blue +40%",
+        "Green +40%"
+      ],
+      [
+        "White -35%",
+        "Black +15%",
+        "Light Gray -75%",
+        "Blue-Gray -25%",
+        "Blue -25%",
+        "Orange -25%",
+        "Gray -25%",
+        "Gold -25%",
+        "Light Blue -25%",
+        "Green -25%"
+      ],
+      [
+        "White -50%",
+        "Black +5%",
+        "Light Gray -90%",
+        "Blue-Gray -50%",
+        "Blue -50%",
+        "Orange -50%",
+        "Gray -50%",
+        "Gold -50%",
+        "Light Blue -50%",
+        "Green -50%"
+      ]
     ],
     "standard_names": [
       "Dark Red",
@@ -506,6 +575,8 @@
     "saved_path": "Saved to {0}",
     "rebuilding_view": "Updating filter and sort…",
     "saved_as_path": "Saved as {0}",
+    "saving_in_progress": "Saving…",
+    "opening_in_progress": "Opening…",
     "invalid_cell_inline": "Invalid value for {0}: '{1}' (Esc cancels)",
     "invalid_cell_bar": "Invalid value for {0}: '{1}'",
     "op_edit_cell": "Edit cell",
@@ -548,6 +619,11 @@
     "op_reorder_cols": "Reorder columns",
     "op_add_col": "Add column",
     "op_change_col_type": "Change column type",
+    "op_auto_infer_col": "Auto-adjust column type & format",
+    "op_interpret_col": "Interpret column data",
+    "interpret_col_empty": "No data in column to interpret.",
+    "interpret_col_summary": "Column interpreted as {0} ({1} cell(s) updated).",
+    "interpret_col_summary_invalid": "Column interpreted as {0} ({1} updated, {2} invalid).",
     "op_add_collection": "Add collection",
     "op_rename_block": "Rename block",
     "op_remove_col": "Remove column",
@@ -611,6 +687,8 @@
     "scope_cell_only": "This cell only",
     "scope_whole_column": "Whole column",
     "keep_data_as_overrides": "Keep data as overrides",
+    "create_missing_children": "Create child in parents without children ({0})",
+    "op_create_missing_children": "Create children in parents without children",
     "confirm": "Apply",
     "cancel": "Cancel",
     "remove_prompt": "Remove formula from {0}:",
@@ -656,20 +734,48 @@
       "positional": "Positional"
     },
     "errors": {
-      "div_zero": { "code": "#DIV/0!", "description": "Division by zero." },
-      "ref": { "code": "#REF!", "description": "Reference to a deleted or invalid column or block." },
-      "type": { "code": "#TYPE!", "description": "Incompatible data type for this operation or function." },
-      "name": { "code": "#NAME?", "description": "Unrecognized function, column, or block name." },
-      "not_found": { "code": "#N/A", "description": "Lookup value not found." },
-      "cycle": { "code": "#CYCLE!", "description": "Circular reference detected between formulas." },
-      "value": { "code": "#VALUE!", "description": "Invalid argument or value in expression." },
-      "num": { "code": "#NUM!", "description": "Numeric result out of domain or supported bounds." }
+      "div_zero": {
+        "code": "#DIV/0!",
+        "description": "Division by zero."
+      },
+      "ref": {
+        "code": "#REF!",
+        "description": "Reference to a deleted or invalid column or block."
+      },
+      "type": {
+        "code": "#TYPE!",
+        "description": "Incompatible data type for this operation or function."
+      },
+      "name": {
+        "code": "#NAME?",
+        "description": "Unrecognized function, column, or block name."
+      },
+      "not_found": {
+        "code": "#N/A",
+        "description": "Lookup value not found."
+      },
+      "cycle": {
+        "code": "#CYCLE!",
+        "description": "Circular reference detected between formulas."
+      },
+      "value": {
+        "code": "#VALUE!",
+        "description": "Invalid argument or value in expression."
+      },
+      "num": {
+        "code": "#NUM!",
+        "description": "Numeric result out of domain or supported bounds."
+      }
     },
     "keywords": {
       "bool_true": "TRUE",
       "bool_false": "FALSE",
-      "bool_true_aliases": ["YES"],
-      "bool_false_aliases": ["NO"],
+      "bool_true_aliases": [
+        "YES"
+      ],
+      "bool_false_aliases": [
+        "NO"
+      ],
       "list_display": "[List ({0})]"
     },
     "syntax": {
@@ -724,287 +830,430 @@
       "ALL": {
         "name": "ALL",
         "aliases": [],
-        "params": ["block[column]"],
+        "params": [
+          "block[column]"
+        ],
         "description": "Returns all values of a column from any block in the document.",
         "example": "=LOOKUP([Product], ALL(Catalog[Product]), ALL(Catalog[Price]))"
       },
       "ALL_PARENT": {
         "name": "ALL_PARENT",
-        "aliases": ["ALL.PARENT", "SAME_PARENT", "SAME.PARENT"],
-        "params": ["block[column]"],
+        "aliases": [
+          "ALL.PARENT",
+          "SAME_PARENT",
+          "SAME.PARENT"
+        ],
+        "params": [
+          "block[column]"
+        ],
         "description": "Returns all values of a column under the same parent (lowest common ancestor) record as the current row.",
         "example": "=SUM(ALL_PARENT(Payments[Amount]))"
       },
       "SUM": {
         "name": "SUM",
         "aliases": [],
-        "params": ["values", "..."],
+        "params": [
+          "values",
+          "..."
+        ],
         "description": "Sums numeric values in the list or arguments. Blank cells count as 0.",
         "example": "=SUM(Items[Total])"
       },
       "SUM_VISIBLE": {
         "name": "SUM_VISIBLE",
         "aliases": [],
-        "params": ["values", "..."],
+        "params": [
+          "values",
+          "..."
+        ],
         "description": "Sums only values from currently visible records after filters.",
         "example": "=SUM_VISIBLE(Items[Total])"
       },
       "AVERAGE": {
         "name": "AVERAGE",
-        "aliases": ["AVG"],
-        "params": ["values", "..."],
+        "aliases": [
+          "AVG"
+        ],
+        "params": [
+          "values",
+          "..."
+        ],
         "description": "Computes arithmetic mean ignoring blank cells.",
         "example": "=AVERAGE(Items[Unit])"
       },
       "AVERAGE_VISIBLE": {
         "name": "AVERAGE_VISIBLE",
-        "aliases": ["AVG_VISIBLE"],
-        "params": ["values", "..."],
+        "aliases": [
+          "AVG_VISIBLE"
+        ],
+        "params": [
+          "values",
+          "..."
+        ],
         "description": "Computes average over visible records only, ignoring blanks.",
         "example": "=AVERAGE_VISIBLE(Items[Unit])"
       },
       "MIN": {
         "name": "MIN",
         "aliases": [],
-        "params": ["values", "..."],
+        "params": [
+          "values",
+          "..."
+        ],
         "description": "Returns the minimum value across lists or scalar arguments, ignoring blanks.",
         "example": "=MIN(Items[Unit])"
       },
       "MIN_VISIBLE": {
         "name": "MIN_VISIBLE",
         "aliases": [],
-        "params": ["values", "..."],
+        "params": [
+          "values",
+          "..."
+        ],
         "description": "Returns the minimum value among visible records.",
         "example": "=MIN_VISIBLE(Items[Unit])"
       },
       "MAX": {
         "name": "MAX",
         "aliases": [],
-        "params": ["values", "..."],
+        "params": [
+          "values",
+          "..."
+        ],
         "description": "Returns the maximum value across lists or scalar arguments, ignoring blanks.",
         "example": "=MAX(Items[Unit])"
       },
       "MAX_VISIBLE": {
         "name": "MAX_VISIBLE",
         "aliases": [],
-        "params": ["values", "..."],
+        "params": [
+          "values",
+          "..."
+        ],
         "description": "Returns the maximum value among visible records.",
         "example": "=MAX_VISIBLE(Items[Unit])"
       },
       "COUNT": {
         "name": "COUNT",
-        "aliases": ["COUNTA"],
-        "params": ["collection_or_values", "..."],
+        "aliases": [
+          "COUNTA"
+        ],
+        "params": [
+          "collection_or_values",
+          "..."
+        ],
         "description": "Counts records in a child collection or non-blank cells.",
         "example": "=COUNT(Items)"
       },
       "COUNT_VISIBLE": {
         "name": "COUNT_VISIBLE",
-        "aliases": ["COUNTA_VISIBLE"],
-        "params": ["collection_or_values", "..."],
+        "aliases": [
+          "COUNTA_VISIBLE"
+        ],
+        "params": [
+          "collection_or_values",
+          "..."
+        ],
         "description": "Counts visible records in a collection or non-blank visible cells.",
         "example": "=COUNT_VISIBLE(Items)"
       },
       "COUNTNUM": {
         "name": "COUNTNUM",
         "aliases": [],
-        "params": ["values", "..."],
+        "params": [
+          "values",
+          "..."
+        ],
         "description": "Counts numeric values in the list, ignoring blanks and text.",
         "example": "=COUNTNUM(Items[Qty])"
       },
       "COUNTNUM_VISIBLE": {
         "name": "COUNTNUM_VISIBLE",
         "aliases": [],
-        "params": ["values", "..."],
+        "params": [
+          "values",
+          "..."
+        ],
         "description": "Counts numeric values in visible records only.",
         "example": "=COUNTNUM_VISIBLE(Items[Qty])"
       },
       "DISTINCT": {
         "name": "DISTINCT",
         "aliases": [],
-        "params": ["list"],
+        "params": [
+          "list"
+        ],
         "description": "Counts distinct non-blank values in the list.",
         "example": "=DISTINCT(Items[Product])"
       },
       "DISTINCT_VISIBLE": {
         "name": "DISTINCT_VISIBLE",
         "aliases": [],
-        "params": ["list"],
+        "params": [
+          "list"
+        ],
         "description": "Counts distinct non-blank values among visible records.",
         "example": "=DISTINCT_VISIBLE(Items[Product])"
       },
       "SUMIF": {
         "name": "SUMIF",
         "aliases": [],
-        "params": ["sum_list", "criteria_list", "criteria"],
+        "params": [
+          "sum_list",
+          "criteria_list",
+          "criteria"
+        ],
         "description": "Sums values that match the given condition.",
         "example": "=SUMIF(Items[Total], Items[Product], \"Mouse*\")"
       },
       "SUMIFS": {
         "name": "SUMIFS",
         "aliases": [],
-        "params": ["sum_list", "criteria_list1", "criteria1", "..."],
+        "params": [
+          "sum_list",
+          "criteria_list1",
+          "criteria1",
+          "..."
+        ],
         "description": "Sums values matching all (criteria_list, criteria) pairs.",
         "example": "=SUMIFS(Items[Total], Items[Product], \"Mouse*\", Items[Qty], \">2\")"
       },
       "COUNTIF": {
         "name": "COUNTIF",
         "aliases": [],
-        "params": ["list", "criteria"],
+        "params": [
+          "list",
+          "criteria"
+        ],
         "description": "Counts items in the list matching the criteria.",
         "example": "=COUNTIF(Items[Qty], \">3\")"
       },
       "COUNTIFS": {
         "name": "COUNTIFS",
         "aliases": [],
-        "params": ["criteria_list1", "criteria1", "..."],
+        "params": [
+          "criteria_list1",
+          "criteria1",
+          "..."
+        ],
         "description": "Counts records matching all given criteria pairs.",
         "example": "=COUNTIFS(Items[Product], \"Mouse*\", Items[Qty], \">1\")"
       },
       "AVERAGEIF": {
         "name": "AVERAGEIF",
         "aliases": [],
-        "params": ["avg_list", "criteria_list", "criteria"],
+        "params": [
+          "avg_list",
+          "criteria_list",
+          "criteria"
+        ],
         "description": "Averages values matching the given criteria.",
         "example": "=AVERAGEIF(Items[Unit], Items[Qty], \">=2\")"
       },
       "AVERAGEIFS": {
         "name": "AVERAGEIFS",
         "aliases": [],
-        "params": ["avg_list", "criteria_list1", "criteria1", "..."],
+        "params": [
+          "avg_list",
+          "criteria_list1",
+          "criteria1",
+          "..."
+        ],
         "description": "Averages values matching all criteria pairs.",
         "example": "=AVERAGEIFS(Items[Unit], Items[Product], \"Mouse*\", Items[Qty], \">1\")"
       },
       "MAXIFS": {
         "name": "MAXIFS",
         "aliases": [],
-        "params": ["max_list", "criteria_list1", "criteria1", "..."],
+        "params": [
+          "max_list",
+          "criteria_list1",
+          "criteria1",
+          "..."
+        ],
         "description": "Returns the maximum value matching all criteria pairs.",
         "example": "=MAXIFS(Items[Unit], Items[Qty], \">1\")"
       },
       "MINIFS": {
         "name": "MINIFS",
         "aliases": [],
-        "params": ["min_list", "criteria_list1", "criteria1", "..."],
+        "params": [
+          "min_list",
+          "criteria_list1",
+          "criteria1",
+          "..."
+        ],
         "description": "Returns the minimum value matching all criteria pairs.",
         "example": "=MINIFS(Items[Unit], Items[Qty], \">1\")"
       },
       "IF": {
         "name": "IF",
         "aliases": [],
-        "params": ["condition", "value_if_true", "[value_if_false]"],
+        "params": [
+          "condition",
+          "value_if_true",
+          "[value_if_false]"
+        ],
         "description": "Evaluates a condition with short-circuiting and returns one branch.",
         "example": "=IF([Qty] > 5, \"Wholesale\", \"Retail\")"
       },
       "AND": {
         "name": "AND",
         "aliases": [],
-        "params": ["condition1", "..."],
+        "params": [
+          "condition1",
+          "..."
+        ],
         "description": "Returns TRUE if all conditions evaluate to true.",
         "example": "=AND([Qty] > 0, [Unit] > 0)"
       },
       "OR": {
         "name": "OR",
         "aliases": [],
-        "params": ["condition1", "..."],
+        "params": [
+          "condition1",
+          "..."
+        ],
         "description": "Returns TRUE if at least one condition evaluates to true.",
         "example": "=OR([Qty] = 0, ISBLANK([Product]))"
       },
       "NOT": {
         "name": "NOT",
         "aliases": [],
-        "params": ["logical"],
+        "params": [
+          "logical"
+        ],
         "description": "Inverts a boolean value (TRUE ↔ FALSE).",
         "example": "=NOT(ISBLANK([Client]))"
       },
       "IFERROR": {
         "name": "IFERROR",
         "aliases": [],
-        "params": ["value", "value_if_error"],
+        "params": [
+          "value",
+          "value_if_error"
+        ],
         "description": "Returns the fallback value if the first expression produces an error.",
         "example": "=IFERROR([Total] / [Qty], 0)"
       },
       "ISBLANK": {
         "name": "ISBLANK",
         "aliases": [],
-        "params": ["value"],
+        "params": [
+          "value"
+        ],
         "description": "Returns TRUE if the value is blank.",
         "example": "=ISBLANK([Discount])"
       },
       "LOOKUP": {
         "name": "LOOKUP",
-        "aliases": ["XLOOKUP"],
-        "params": ["lookup_value", "key_column", "result_column"],
+        "aliases": [
+          "XLOOKUP"
+        ],
+        "params": [
+          "lookup_value",
+          "key_column",
+          "result_column"
+        ],
         "description": "Finds an exact match in the key column and returns the first match from the result column (or #N/A).",
         "example": "=LOOKUP([Product], ALL(Catalog[Product]), ALL(Catalog[Price]))"
       },
       "FILTER": {
         "name": "FILTER",
         "aliases": [],
-        "params": ["list", "conditions"],
+        "params": [
+          "list",
+          "conditions"
+        ],
         "description": "Filters list elements where the criteria/condition holds.",
         "example": "=SUM(FILTER(Items[Total], Items[Total] > 100))"
       },
       "CONCAT": {
         "name": "CONCAT",
-        "aliases": ["CONCATENATE"],
-        "params": ["text1", "..."],
+        "aliases": [
+          "CONCATENATE"
+        ],
+        "params": [
+          "text1",
+          "..."
+        ],
         "description": "Joins text and values into a single string.",
         "example": "=CONCAT([Product], \" (x\", [Qty], \")\")"
       },
       "LEFT": {
         "name": "LEFT",
         "aliases": [],
-        "params": ["text", "[num_chars]"],
+        "params": [
+          "text",
+          "[num_chars]"
+        ],
         "description": "Extracts the leftmost characters from text.",
         "example": "=LEFT([Product], 5)"
       },
       "RIGHT": {
         "name": "RIGHT",
         "aliases": [],
-        "params": ["text", "[num_chars]"],
+        "params": [
+          "text",
+          "[num_chars]"
+        ],
         "description": "Extracts the rightmost characters from text.",
         "example": "=RIGHT([Code], 4)"
       },
       "MID": {
         "name": "MID",
         "aliases": [],
-        "params": ["text", "start_num", "num_chars"],
+        "params": [
+          "text",
+          "start_num",
+          "num_chars"
+        ],
         "description": "Extracts substring starting at 1-based position.",
         "example": "=MID([Code], 2, 3)"
       },
       "UPPER": {
         "name": "UPPER",
         "aliases": [],
-        "params": ["text"],
+        "params": [
+          "text"
+        ],
         "description": "Converts text to uppercase.",
         "example": "=UPPER([Client])"
       },
       "LOWER": {
         "name": "LOWER",
         "aliases": [],
-        "params": ["text"],
+        "params": [
+          "text"
+        ],
         "description": "Converts text to lowercase.",
         "example": "=LOWER([Email])"
       },
       "TRIM": {
         "name": "TRIM",
         "aliases": [],
-        "params": ["text"],
+        "params": [
+          "text"
+        ],
         "description": "Removes extra leading, trailing, and repeated internal spaces.",
         "example": "=TRIM([Client])"
       },
       "LEN": {
         "name": "LEN",
         "aliases": [],
-        "params": ["text"],
+        "params": [
+          "text"
+        ],
         "description": "Returns the character length of text.",
         "example": "=LEN([Product])"
       },
       "TEXT": {
         "name": "TEXT",
         "aliases": [],
-        "params": ["value", "format_text"],
+        "params": [
+          "value",
+          "format_text"
+        ],
         "description": "Formats a value using Nestor format syntax (R108).",
         "example": "=TEXT([Total], \"$#,##0.00\")"
       },
@@ -1025,140 +1274,199 @@
       "DATE": {
         "name": "DATE",
         "aliases": [],
-        "params": ["year", "month", "day"],
+        "params": [
+          "year",
+          "month",
+          "day"
+        ],
         "description": "Constructs a date from year, month, and day.",
         "example": "=DATE(2026, 12, 25)"
       },
       "YEAR": {
         "name": "YEAR",
         "aliases": [],
-        "params": ["date"],
+        "params": [
+          "date"
+        ],
         "description": "Extracts the year from a date or datetime.",
         "example": "=YEAR([Date])"
       },
       "MONTH": {
         "name": "MONTH",
         "aliases": [],
-        "params": ["date"],
+        "params": [
+          "date"
+        ],
         "description": "Extracts the month (1 to 12) from a date or datetime.",
         "example": "=MONTH([Date])"
       },
       "DAY": {
         "name": "DAY",
         "aliases": [],
-        "params": ["date"],
+        "params": [
+          "date"
+        ],
         "description": "Extracts the day of month (1 to 31) from a date or datetime.",
         "example": "=DAY([Date])"
       },
       "HOUR": {
         "name": "HOUR",
         "aliases": [],
-        "params": ["time_or_datetime"],
+        "params": [
+          "time_or_datetime"
+        ],
         "description": "Extracts the hour from a time, datetime, or duration.",
         "example": "=HOUR([Time])"
       },
       "MINUTE": {
         "name": "MINUTE",
         "aliases": [],
-        "params": ["time_or_datetime"],
+        "params": [
+          "time_or_datetime"
+        ],
         "description": "Extracts the minute from a time, datetime, or duration.",
         "example": "=MINUTE([Time])"
       },
       "SECOND": {
         "name": "SECOND",
         "aliases": [],
-        "params": ["time_or_datetime"],
+        "params": [
+          "time_or_datetime"
+        ],
         "description": "Extracts the second from a time, datetime, or duration.",
         "example": "=SECOND([Time])"
       },
       "DAYS": {
         "name": "DAYS",
         "aliases": [],
-        "params": ["end_date", "start_date"],
+        "params": [
+          "end_date",
+          "start_date"
+        ],
         "description": "Returns the difference in days between two dates.",
         "example": "=DAYS([Delivery], [Date])"
       },
       "EDATE": {
         "name": "EDATE",
         "aliases": [],
-        "params": ["start_date", "months"],
+        "params": [
+          "start_date",
+          "months"
+        ],
         "description": "Adds or subtracts whole months to a date.",
         "example": "=EDATE([Date], 1)"
       },
       "ROUND": {
         "name": "ROUND",
         "aliases": [],
-        "params": ["number", "num_digits"],
+        "params": [
+          "number",
+          "num_digits"
+        ],
         "description": "Rounds a number to the specified decimal places.",
         "example": "=ROUND([Unit] * 1.15, 2)"
       },
       "ROUNDUP": {
         "name": "ROUNDUP",
         "aliases": [],
-        "params": ["number", "num_digits"],
+        "params": [
+          "number",
+          "num_digits"
+        ],
         "description": "Rounds away from zero.",
         "example": "=ROUNDUP([Rate], 2)"
       },
       "ROUNDDOWN": {
         "name": "ROUNDDOWN",
         "aliases": [],
-        "params": ["number", "num_digits"],
+        "params": [
+          "number",
+          "num_digits"
+        ],
         "description": "Rounds toward zero (truncates).",
         "example": "=ROUNDDOWN([Rate], 2)"
       },
       "ABS": {
         "name": "ABS",
         "aliases": [],
-        "params": ["number"],
+        "params": [
+          "number"
+        ],
         "description": "Returns the absolute value of a number.",
         "example": "=ABS([Balance])"
       },
       "MOD": {
         "name": "MOD",
         "aliases": [],
-        "params": ["number", "divisor"],
+        "params": [
+          "number",
+          "divisor"
+        ],
         "description": "Returns the remainder after division with the divisor's sign.",
         "example": "=MOD([Number], 2)"
       },
       "POWER": {
         "name": "POWER",
         "aliases": [],
-        "params": ["base", "exponent"],
+        "params": [
+          "base",
+          "exponent"
+        ],
         "description": "Raises base to the given exponent.",
         "example": "=POWER([Side], 2)"
       },
       "SQRT": {
         "name": "SQRT",
         "aliases": [],
-        "params": ["number"],
+        "params": [
+          "number"
+        ],
         "description": "Returns the square root of a non-negative number.",
         "example": "=SQRT([Area])"
       },
       "MEDIAN": {
         "name": "MEDIAN",
         "aliases": [],
-        "params": ["values", "..."],
+        "params": [
+          "values",
+          "..."
+        ],
         "description": "Returns the median of numeric values, ignoring blanks.",
         "example": "=MEDIAN(Items[Unit])"
       },
       "MODE": {
         "name": "MODE",
-        "aliases": ["MODE.SNGL"],
-        "params": ["values", "..."],
+        "aliases": [
+          "MODE.SNGL"
+        ],
+        "params": [
+          "values",
+          "..."
+        ],
         "description": "Returns the most frequent number in the list (or #N/A if all unique).",
         "example": "=MODE(Items[Qty])"
       },
       "STDEV": {
         "name": "STDEV",
-        "aliases": ["STDEV.S"],
-        "params": ["values", "..."],
+        "aliases": [
+          "STDEV.S"
+        ],
+        "params": [
+          "values",
+          "..."
+        ],
         "description": "Computes sample standard deviation (N-1), ignoring blanks.",
         "example": "=STDEV(Items[Unit])"
       },
       "PERCENTILE": {
         "name": "PERCENTILE",
-        "aliases": ["PERCENTILE.INC"],
-        "params": ["list", "k (0..1)"],
+        "aliases": [
+          "PERCENTILE.INC"
+        ],
+        "params": [
+          "list",
+          "k (0..1)"
+        ],
         "description": "Returns the inclusive k-th percentile (k between 0 and 1).",
         "example": "=PERCENTILE(Items[Unit], 0.9)"
       },
@@ -1179,7 +1487,9 @@
       "RUNNINGSUM": {
         "name": "RUNNINGSUM",
         "aliases": [],
-        "params": ["[column]"],
+        "params": [
+          "[column]"
+        ],
         "description": "Returns the running sum of the column from the first sibling through the current record.",
         "example": "=RUNNINGSUM([Amount])"
       }
@@ -1396,13 +1706,13 @@
     "warn_export_long_numbers": "{0} number(s) with >15 significant digits were written as text to preserve precision (E51).",
     "warn_export_cells_truncated": "{0} cell(s) exceeded 32,767 characters and were truncated (E45).",
     "fallback_parent_col": "Parent",
-    "csv_diff_header": "\uFEFFBlock{0}Row{0}Record{0}Column{0}Kind{0}Before{0}After\n",
+    "csv_diff_header": "﻿Block{0}Row{0}Record{0}Column{0}Kind{0}Before{0}After\n",
     "csv_diff_new": "new",
     "csv_diff_updated": "updated",
     "csv_diff_deleted": "deleted",
     "csv_diff_ignored": "ignored",
     "csv_diff_error": "error",
-    "csv_val_header": "\uFEFFSource{0}Row{0}Column{0}Value{0}Reason{0}Severity\n",
+    "csv_val_header": "﻿Source{0}Row{0}Column{0}Value{0}Reason{0}Severity\n",
     "csv_val_error": "error",
     "csv_val_warning": "warning",
     "err_merge_needs_key": "Block '{0}' requires at least one matching key column.",
@@ -1431,10 +1741,52 @@
     "no_label": "No",
     "true_label": "True",
     "false_label": "False",
-    "months_short": ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
-    "months_full": ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"],
-    "weekdays_short": ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"],
-    "weekdays_full": ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"],
+    "months_short": [
+      "Jan",
+      "Feb",
+      "Mar",
+      "Apr",
+      "May",
+      "Jun",
+      "Jul",
+      "Aug",
+      "Sep",
+      "Oct",
+      "Nov",
+      "Dec"
+    ],
+    "months_full": [
+      "January",
+      "February",
+      "March",
+      "April",
+      "May",
+      "June",
+      "July",
+      "August",
+      "September",
+      "October",
+      "November",
+      "December"
+    ],
+    "weekdays_short": [
+      "Sun",
+      "Mon",
+      "Tue",
+      "Wed",
+      "Thu",
+      "Fri",
+      "Sat"
+    ],
+    "weekdays_full": [
+      "Sunday",
+      "Monday",
+      "Tuesday",
+      "Wednesday",
+      "Thursday",
+      "Friday",
+      "Saturday"
+    ],
     "long_date_pattern": "{1} {0}, {2}",
     "err_empty_code": "empty format code",
     "err_unclosed_quote": "unclosed quote in format",
@@ -1461,5 +1813,232 @@
     "op_cli_append": "CLI append",
     "merged_summary": "Merged via profile '{0}': +{1} inserted, ~{2} updated, {3} errors",
     "appended_summary": "Appended via profile '{0}': +{1} inserted"
+  },
+  "font_ui": {
+    "default_family": "Default",
+    "family_tip": "Font family",
+    "size_tip": "Font size (pt)",
+    "grow_tip": "Increase font size",
+    "shrink_tip": "Decrease font size",
+    "underline_symbol": "U",
+    "underline_tip": "Underline (single / double)",
+    "underline_none": "No underline",
+    "underline_single": "Single underline",
+    "underline_double": "Double underline",
+    "strike_symbol": "S",
+    "strike_tip": "Strikethrough",
+    "more_tip": "More font options (Font tab)",
+    "title": "Format Font",
+    "family_label": "Font",
+    "style_label": "Style",
+    "size_label": "Size",
+    "underline_label": "Underline",
+    "effects_label": "Effects",
+    "normal_script": "Normal",
+    "superscript": "Superscript",
+    "subscript": "Subscript",
+    "preview_label": "Preview",
+    "preview_sample": "AaBbCc 123.45",
+    "search_placeholder": "Search font…",
+    "loading_fonts": "Loading system fonts…",
+    "reset_font": "Reset default font",
+    "recent_section": "Recent",
+    "all_fonts_section": "System fonts",
+    "not_installed_badge": "not installed",
+    "size_input_hint": "Size (6–72)"
+  },
+  "conditional": {
+    "ribbon_btn": "Conditional",
+    "ribbon_tip": "Conditional formatting (highlight, data bars, color scales, icons)",
+    "menu_title": "Conditional formatting",
+    "sec_highlight": "Highlight cells",
+    "sec_data_bars": "Data bars",
+    "sec_color_scales": "Color scales",
+    "sec_icon_sets": "Traffic lights & icons",
+    "manage_rules": "Manage rules…",
+    "clear_col_rules": "Clear rules from this column",
+    "clear_all_rules": "Clear all rules",
+    "panel_title": "Conditional rules",
+    "show_all_cols": "All columns",
+    "show_this_col": "This column",
+    "add_rule": "+ New rule",
+    "delete_rule": "Delete",
+    "move_up_tip": "Increase priority",
+    "move_down_tip": "Decrease priority",
+    "stop_if_true": "Stop if true",
+    "respect_filter": "Use visible records only",
+    "scope_label": "Scope",
+    "scope_block": "Entire block",
+    "scope_parent": "Within parent",
+    "no_rules": "No conditional formatting rules.",
+    "kind_highlight": "Cell / text highlight",
+    "kind_color_scale": "Color scale",
+    "kind_data_bar": "Data bar",
+    "kind_icon_set": "Icon set",
+    "cond_gt": "Greater than (>)",
+    "cond_gte": "Greater or equal (≥)",
+    "cond_lt": "Less than (<)",
+    "cond_lte": "Less or equal (≤)",
+    "cond_eq": "Equal to (=)",
+    "cond_neq": "Not equal to (≠)",
+    "cond_between": "Between",
+    "cond_not_between": "Not between",
+    "cond_contains": "Text contains",
+    "cond_not_contains": "Text does not contain",
+    "cond_starts": "Starts with",
+    "cond_ends": "Ends with",
+    "cond_date": "Relative date",
+    "cond_blank": "Is blank",
+    "cond_not_blank": "Is not blank",
+    "cond_error": "Has error",
+    "cond_above_avg": "Above average",
+    "cond_below_avg": "Below average",
+    "cond_top_n": "Top N",
+    "cond_bottom_n": "Bottom N",
+    "cond_top_pct": "Top N%",
+    "cond_bottom_pct": "Bottom N%",
+    "cond_duplicate": "Duplicate values",
+    "cond_unique": "Unique values",
+    "cond_formula": "Custom formula",
+    "date_today": "Today",
+    "date_yesterday": "Yesterday",
+    "date_tomorrow": "Tomorrow",
+    "date_last7": "Last 7 days",
+    "date_this_month": "This month",
+    "date_last_month": "Last month",
+    "date_overdue": "Overdue (< today)",
+    "preset_red": "Light red",
+    "preset_yellow": "Yellow",
+    "preset_green": "Green",
+    "preset_blue": "Blue",
+    "style_section": "Applied formatting",
+    "fill_solid": "Solid",
+    "fill_gradient": "Gradient",
+    "show_value": "Show value",
+    "show_icon_only": "Show icon only",
+    "reverse_order": "Reverse order",
+    "color_2": "2 colors",
+    "color_3": "3 colors",
+    "min_label": "Minimum",
+    "mid_label": "Midpoint",
+    "max_label": "Maximum",
+    "th_auto": "Automatic",
+    "th_number": "Number",
+    "th_percent": "Percent (%)",
+    "th_percentile": "Percentile",
+    "formula_hint": "E.g.: =[Qty] * [Unit] > 1000",
+    "apply_formula": "Apply formula",
+    "icon_traffic3": "3 traffic lights",
+    "icon_traffic3_rim": "3 rimmed traffic lights",
+    "icon_traffic4": "4 traffic lights",
+    "icon_arrows3": "3 arrows",
+    "icon_arrows4": "4 arrows",
+    "icon_arrows5": "5 arrows",
+    "icon_symbols3": "3 symbols (✓ ! ✕)",
+    "icon_flags3": "3 flags",
+    "icon_stars3": "3 stars",
+    "icon_ratings4": "4 signal bars",
+    "icon_quarters5": "5 quarters",
+    "op_update_rules": "Update conditional formatting",
+    "sec_column": "Column",
+    "sec_rules": "Rules",
+    "sec_condition": "Condition",
+    "sec_scope": "Scope",
+    "sec_format": "Format",
+    "drag_reorder_tip": "Drag to reorder rule priority",
+    "toggle_rule_tip": "Enable or disable this rule",
+    "rule_type_label": "Type",
+    "condition_label": "Condition",
+    "value_label": "Value",
+    "text_label": "Text",
+    "period_label": "Period",
+    "count_label": "Count",
+    "percent_label": "Percent",
+    "formula_label": "Formula",
+    "scale_points_label": "Scale",
+    "bar_fill_label": "Fill",
+    "icon_style_label": "Style",
+    "thresholds_label": "Thresholds",
+    "scope_block_tip": "Evaluate statistics across all records in the entire block",
+    "scope_parent_tip": "Evaluate statistics separately within each parent record",
+    "stop_if_true_tip": "When matched, prevents lower-priority rules from applying to the same cell",
+    "respect_filter_tip": "Ignore records hidden by filters when evaluating this rule",
+    "preview_label": "Preview",
+    "presets_label": "Presets",
+    "style_bold_tip": "Bold",
+    "style_italic_tip": "Italic",
+    "style_underline_single_tip": "Single underline",
+    "style_underline_double_tip": "Double underline",
+    "style_strike_tip": "Strikethrough",
+    "text_color_label": "Text",
+    "bg_color_label": "Fill",
+    "bar_color_label": "Bar",
+    "neg_color_label": "Negative",
+    "no_color": "No color",
+    "sum_top_one": "top 1",
+    "sum_top_many": "top {0}",
+    "sum_bottom_one": "bottom 1",
+    "sum_bottom_many": "bottom {0}",
+    "sum_top_pct": "top {0}%",
+    "sum_bottom_pct": "bottom {0}%",
+    "sum_between": "between {0} and {1}",
+    "sum_not_between": "outside {0} to {1}"
+  },
+  "charts": {
+    "ribbon_btn": "Charts",
+    "ribbon_tip": "Fill sparkline and sibling Gantt chart",
+    "menu_fill_bar": "Fill sparkline (data bar)",
+    "menu_gantt_block": "Sibling Gantt chart…",
+    "menu_manage_charts": "Manage charts…",
+    "panel_title": "Charts",
+    "add_gantt": "+ New Gantt",
+    "no_charts_hint": "No charts configured. Add a Gantt chart to display proportional bars to the right of a block.",
+    "block_label": "Block",
+    "title_label": "Title",
+    "task_col_label": "Task (optional)",
+    "start_col_label": "Start",
+    "end_col_label": "End",
+    "progress_col_label": "Completed (%)",
+    "none_option": "(None)",
+    "width_label": "Width",
+    "enabled_label": "Visible",
+    "delete_chart": "Remove chart",
+    "default_gantt_title": "Gantt",
+    "invalid_order_tip": "End before Start",
+    "scale_note": "Common scale across all sibling rows of the same parent (stable under filters).",
+    "legend_done": "Completed",
+    "legend_remaining": "Remaining",
+    "legend_zero": "0% completed",
+    "op_update_charts": "Update charts",
+    "ctx_configure_gantt": "Configure Gantt chart…",
+    "ctx_remove_chart": "Remove chart",
+    "scale_scope_label": "Scale",
+    "scope_within_parent": "Siblings (same parent)",
+    "scope_whole_block": "Whole block",
+    "scale_note_whole_block": "Common scale across all rows in the block (stable under filters).",
+    "colors_section": "Colors",
+    "reset_colors": "Reset defaults"
+  },
+  "clipboard": {
+    "cut_btn": "Cut",
+    "cut_tip": "Cut selection (Ctrl+X)",
+    "paste_special": "Paste special",
+    "paste_all": "Paste all",
+    "paste_values": "Values only",
+    "paste_formulas": "Formulas only",
+    "paste_format": "Formatting only",
+    "cut_ready": "Cut ready (paste at target or press Esc to cancel)",
+    "copied_ready": "Copied (TSV + internal format)",
+    "paste_summary": "Pasted: {0} cell(s) changed, {1} skipped, {2} record(s) created",
+    "err_format_only_internal": "Paste formatting only requires an internal Nestor copy.",
+    "err_formulas_only_internal": "Paste formulas only requires an internal Nestor copy.",
+    "err_incompatible_schema": "Cannot paste records from '{0}' into '{1}': incompatible schemas.",
+    "err_mismatched_col_rows": "Across different blocks, record counts must match ({0} in source vs. {1} in target).",
+    "err_cut_inside_source": "Cannot paste a cut record onto itself or inside its descendants.",
+    "err_no_editable_target": "No editable target cells to paste into.",
+    "conflict_title": "Type mismatch while pasting",
+    "conflict_intro": "{0} cell(s) do not match the destination column type:",
+    "conflict_paste_valid": "Paste valid only ({0})",
+    "op_cut_paste": "Cut and paste"
   }
 }

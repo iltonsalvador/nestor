@@ -37,6 +37,17 @@ pub struct LockMetadata {
     pub pid: u32,
     pub hostname: String,
     pub started_at: u64,
+    #[serde(default)]
+    pub heartbeat_at_ms: u64,
+    #[serde(default)]
+    pub app_version: String,
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 #[derive(Debug)]
@@ -52,14 +63,14 @@ impl DocumentLock {
     /// instâncias locais; a remoção no `Drop` valida se o token ainda pertence a esta trava.
     pub fn acquire(doc_path: &Path) -> Result<Self, StoreError> {
         let lock_path = lock_path_for(doc_path);
+        let now_ms = now_epoch_ms();
         let meta = LockMetadata {
             token: RecordId::new().to_string(),
             pid: std::process::id(),
             hostname: current_hostname(),
-            started_at: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
+            started_at: now_ms / 1000,
+            heartbeat_at_ms: now_ms,
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
         };
         match OpenOptions::new()
             .write(true)
@@ -128,6 +139,21 @@ impl DocumentLock {
         &self.token
     }
 
+    /// Atualiza `heartbeat_at_ms` no `.lock` somente se o token em disco ainda pertence a esta instância.
+    pub fn refresh_heartbeat(&self) {
+        let Some(mut meta) = read_lock_metadata(&self.lock_path) else {
+            return;
+        };
+        if meta.token != self.token {
+            return;
+        }
+        meta.heartbeat_at_ms = now_epoch_ms();
+        if let Ok(json) = serde_json::to_string(&meta) {
+            let _ =
+                nestor_core::atomic_fs::write_bytes_atomic(&self.lock_path, json.as_bytes(), false);
+        }
+    }
+
     pub fn release(self) {
         drop(self);
     }
@@ -170,7 +196,30 @@ fn is_process_alive(pid: u32) -> Option<bool> {
     {
         Some(Path::new(&format!("/proc/{pid}")).exists())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        // SAFETY: `OpenProcess`/`GetExitCodeProcess`/`CloseHandle` são chamadas Win32 padrão
+        // sobre um PID inteiro e handle validado antes do uso.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return Some(false);
+            }
+            let mut exit_code: u32 = 0;
+            let ok = GetExitCodeProcess(handle, &mut exit_code);
+            CloseHandle(handle);
+            if ok != 0 {
+                Some(exit_code == STILL_ACTIVE as u32)
+            } else {
+                None
+            }
+        }
+    }
+    #[cfg(all(not(target_os = "linux"), not(windows)))]
     {
         let _ = pid;
         None
@@ -244,6 +293,8 @@ mod tests {
             pid: std::process::id(),
             hostname: current_hostname(),
             started_at: 1,
+            heartbeat_at_ms: 1000,
+            app_version: "0.4.0".to_string(),
         };
         fs::write(&lp, serde_json::to_string(&foreign).unwrap()).unwrap();
 
@@ -265,6 +316,8 @@ mod tests {
             pid: u32::MAX - 1,
             hostname: current_hostname(),
             started_at: 1,
+            heartbeat_at_ms: 1000,
+            app_version: "0.4.0".to_string(),
         };
         fs::write(&lp, serde_json::to_string(&stale).unwrap()).unwrap();
 

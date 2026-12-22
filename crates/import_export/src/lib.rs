@@ -77,7 +77,8 @@ pub use json::{
     ImportReport, JsonImportOptions, JsonPreview, MAX_IMPORT_BYTES,
 };
 pub use tsv::{
-    build_paste_batch, parse_tsv_matrix, selection_to_tsv, selection_to_tsv_with_locale, PastePlan,
+    build_paste_batch, format_typed_value_for_tsv, parse_tsv_matrix, selection_to_tsv,
+    selection_to_tsv_with_locale, PastePlan,
 };
 
 use thiserror::Error;

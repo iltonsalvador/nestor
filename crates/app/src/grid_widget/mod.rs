@@ -516,9 +516,13 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
 
     let field_meta = crate::state::FieldRenderMeta::map_from_schema(&app.document.schema);
     let no_cell_overrides = app.document.cell_overrides.is_empty();
+    let has_cf_rules = !app.document.schema.conditional_formats.is_empty();
     let is_en = app.locale == Locale::En;
     let num_locale = app.number_locale();
     let translations = app.t();
+    let sys_ui_fam_owned = app.system_ui_font_family().map(str::to_owned);
+    let allow_sys_fonts = app.font_source == crate::prefs::FontSource::System;
+    let egui_ctx = ui.ctx().clone();
 
     // Células visíveis
     for cell in &plan.cells {
@@ -537,7 +541,7 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
         } else {
             app.document.cell_overrides.get(&cell.address)
         };
-        let resolved = if let Some(m) = meta {
+        let mut resolved = if let Some(m) = meta {
             m.resolve_cell_format(&app.document.cell_formats, &cell.address, cell.scalar_kind)
         } else {
             std::borrow::Cow::Owned(resolve_format(
@@ -546,6 +550,21 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                 cell.scalar_kind,
             ))
         };
+        let cf_visual = if has_cf_rules {
+            nestor_view::evaluate_cell_conditional(
+                &app.document,
+                &app.view_cache,
+                cell.address,
+                is_en,
+            )
+        } else {
+            None
+        };
+        if let Some(ref cf) = cf_visual {
+            if !cf.style_overlay.is_empty() {
+                resolved.to_mut().apply_overlay(&cf.style_overlay);
+            }
+        }
         let cached_entry = app.formatted_cell_cache.get_or_format(
             &app.document,
             &app.view_cache,
@@ -560,7 +579,10 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
         let is_invalid_value = cached_entry.is_invalid_value;
         let has_eval_err = cached_entry.eval_err.is_some();
 
-        if let Some(bg) = resolved.background {
+        let effective_bg = resolved
+            .background
+            .or_else(|| cf_visual.as_ref().and_then(|c| c.color_scale_bg));
+        if let Some(bg) = effective_bg {
             body_painter.rect_filled(
                 cell_rect,
                 egui::CornerRadius::ZERO,
@@ -575,6 +597,9 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
             body_painter.rect_filled(cell_rect, egui::CornerRadius::ZERO, rel_bg);
         } else if is_calc_col && cell_override.is_none() {
             body_painter.rect_filled(cell_rect, egui::CornerRadius::ZERO, pal.calculated_cell_bg);
+        }
+        if let Some(bar) = cf_visual.as_ref().and_then(|c| c.data_bar.as_ref()) {
+            paint_conditional_data_bar(&body_painter, cell_rect, bar, pal.dark_mode);
         }
         if let Some(active_ref) = app.formula_edit.as_ref().and_then(|s| {
             s.active_refs
@@ -722,6 +747,36 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                     );
                 }
             }
+            let cf_icon = cf_visual.as_ref().and_then(|c| c.icon.as_ref());
+            let hide_text_for_cf = cf_visual
+                .as_ref()
+                .and_then(|c| c.data_bar.as_ref())
+                .is_some_and(|b| !b.show_value)
+                || cf_icon.is_some_and(|ic| ic.show_icon_only);
+            let icon_left_reserve = if let Some(ic) = cf_icon {
+                let icon_y = (body_rect.top()
+                    + (cell.sticky_text_y as f64 - app.scroll_y) as f32
+                    + (default_row_h * 0.5))
+                    .clamp(cell_rect.top() + 9.0, cell_rect.bottom() - 9.0);
+                let icon_x = if ic.show_icon_only {
+                    cell_rect.center().x
+                } else {
+                    cell_rect.left() + 12.0
+                };
+                let ic_rect = egui::Rect::from_center_size(
+                    egui::pos2(icon_x, icon_y),
+                    egui::vec2(14.0, 14.0),
+                );
+                crate::icons::draw_conditional_icon(&body_painter, ic_rect, ic.style, ic.level);
+                if ic.show_icon_only {
+                    0.0
+                } else {
+                    18.0
+                }
+            } else {
+                0.0
+            };
+
             if let Some(checked) = styled.is_checkbox {
                 let box_r = egui::Rect::from_center_size(
                     egui::pos2(
@@ -739,7 +794,9 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                     Icon::CheckboxUnchecked
                 };
                 draw_icon(&body_painter, box_r, ic, pal.text_accent);
-            } else if !styled.text.is_empty() || styled.accounting_prefix.is_some() {
+            } else if !hide_text_for_cf
+                && (!styled.text.is_empty() || styled.accounting_prefix.is_some())
+            {
                 let text = styled.text.as_str();
                 let text_color = if has_eval_err || is_invalid_value {
                     pal.invalid_fg
@@ -749,23 +806,53 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                     EditorApp::to_color32(ov)
                 } else if let Some(fg) = resolved.foreground {
                     EditorApp::to_color32(fg)
+                } else if let Some(auto_fg) = cf_visual.as_ref().and_then(|c| c.auto_foreground) {
+                    EditorApp::to_color32(auto_fg)
                 } else {
                     pal.text_primary
                 };
-                let font = if resolved.monospace || app.grid_monospace {
-                    pal.fonts.mono_font()
-                } else {
-                    pal.fonts.body_font()
+
+                let base_size = resolved.font_size_pt().unwrap_or(
+                    if resolved.monospace || app.grid_monospace {
+                        pal.fonts.monospace
+                    } else {
+                        pal.fonts.body
+                    },
+                );
+                let (font_size, script_y_shift) = match resolved.script {
+                    nestor_core::TextScript::Normal => (base_size, 0.0_f32),
+                    nestor_core::TextScript::Superscript => {
+                        ((base_size * 0.72).max(6.0), -(base_size * 0.16))
+                    }
+                    nestor_core::TextScript::Subscript => {
+                        ((base_size * 0.72).max(6.0), base_size * 0.28)
+                    }
                 };
-                let text_top_pad = ((default_row_h - pal.fonts.body) * 0.4).max(2.0);
+                let (egui_family, synth_bold, synth_italic) = app.cell_fonts.resolve_for_cell(
+                    crate::fonts::CellFontQuery {
+                        family: resolved.font_family.as_deref(),
+                        monospace: resolved.monospace || app.grid_monospace,
+                        bold: resolved.bold,
+                        italic: resolved.italic,
+                        system_ui_family: sys_ui_fam_owned.as_deref(),
+                        allow_system_fonts: allow_sys_fonts,
+                    },
+                    &egui_ctx,
+                );
+                let font = egui::FontId::new(font_size, egui_family);
+                let row_h_for_pad =
+                    (cell.height as f32).min(default_row_h.max(base_size * 1.45 + 8.0));
+                let text_top_pad = ((row_h_for_pad - base_size) * 0.42).max(2.0);
                 let sticky_screen_y = body_rect.top()
                     + (cell.sticky_text_y as f64 - app.scroll_y) as f32
-                    + text_top_pad;
+                    + text_top_pad
+                    + script_y_shift;
+                let left_pad = 6.0 + icon_left_reserve;
                 let cell_clip =
                     body_painter.with_clip_rect(cell_rect.shrink(2.0).intersect(body_rect));
                 if let Some(sym) = &styled.accounting_prefix {
                     cell_clip.text(
-                        egui::pos2(cell_rect.left() + 6.0, sticky_screen_y),
+                        egui::pos2(cell_rect.left() + left_pad, sticky_screen_y),
                         egui::Align2::LEFT_TOP,
                         sym,
                         font.clone(),
@@ -786,27 +873,23 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                     } else {
                         6.0
                     };
-                    let (pos, align) = match resolved.alignment {
-                        Alignment::Left => (
-                            egui::pos2(cell_rect.left() + 6.0, sticky_screen_y),
-                            egui::Align2::LEFT_TOP,
-                        ),
-                        Alignment::Center => (
-                            egui::pos2(cell_rect.center().x, sticky_screen_y),
-                            egui::Align2::CENTER_TOP,
-                        ),
-                        Alignment::Right => (
-                            egui::pos2(cell_rect.right() - right_pad, sticky_screen_y),
-                            egui::Align2::RIGHT_TOP,
-                        ),
-                    };
-                    if resolved.italic || resolved.wrap {
+                    let has_underline =
+                        styled.is_link || resolved.underline != nestor_core::UnderlineStyle::None;
+                    let is_double_ul = resolved.underline == nestor_core::UnderlineStyle::Double;
+                    let needs_layout_job =
+                        synth_italic || resolved.wrap || resolved.strikethrough || has_underline;
+                    if needs_layout_job {
                         let mut job = egui::text::LayoutJob::default();
                         let fmt = egui::TextFormat {
                             font_id: font.clone(),
                             color: text_color,
-                            italics: resolved.italic,
-                            underline: if styled.is_link {
+                            italics: synth_italic,
+                            underline: if has_underline {
+                                egui::Stroke::new(1.0_f32, text_color)
+                            } else {
+                                egui::Stroke::NONE
+                            },
+                            strikethrough: if resolved.strikethrough {
                                 egui::Stroke::new(1.0_f32, text_color)
                             } else {
                                 egui::Stroke::NONE
@@ -815,13 +898,18 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                         };
                         job.append(text, 0.0, fmt);
                         if resolved.wrap {
-                            job.wrap.max_width = (cell_rect.width() - 12.0).max(16.0);
+                            job.wrap.max_width =
+                                (cell_rect.width() - left_pad - right_pad).max(16.0);
                         }
                         let galley = ui.fonts(|f| f.layout_job(job));
                         let draw_pos = match resolved.alignment {
-                            Alignment::Left => egui::pos2(cell_rect.left() + 6.0, sticky_screen_y),
+                            Alignment::Left => {
+                                egui::pos2(cell_rect.left() + left_pad, sticky_screen_y)
+                            }
                             Alignment::Center => egui::pos2(
-                                cell_rect.center().x - galley.size().x * 0.5,
+                                ((cell_rect.left() + left_pad + cell_rect.right() - right_pad)
+                                    * 0.5)
+                                    - galley.size().x * 0.5,
                                 sticky_screen_y,
                             ),
                             Alignment::Right => egui::pos2(
@@ -829,29 +917,46 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                                 sticky_screen_y,
                             ),
                         };
+                        let gw = galley.size().x;
+                        let gh = galley.size().y;
                         cell_clip.galley(draw_pos, galley.clone(), text_color);
-                        if resolved.bold {
+                        if synth_bold {
                             cell_clip.galley(draw_pos + egui::vec2(0.55, 0.0), galley, text_color);
                         }
+                        if is_double_ul {
+                            let y2 = draw_pos.y + gh + 1.5;
+                            cell_clip.line_segment(
+                                [egui::pos2(draw_pos.x, y2), egui::pos2(draw_pos.x + gw, y2)],
+                                egui::Stroke::new(1.0_f32, text_color),
+                            );
+                        }
                     } else {
+                        let (pos, align) = match resolved.alignment {
+                            Alignment::Left => (
+                                egui::pos2(cell_rect.left() + left_pad, sticky_screen_y),
+                                egui::Align2::LEFT_TOP,
+                            ),
+                            Alignment::Center => (
+                                egui::pos2(
+                                    (cell_rect.left() + left_pad + cell_rect.right() - right_pad)
+                                        * 0.5,
+                                    sticky_screen_y,
+                                ),
+                                egui::Align2::CENTER_TOP,
+                            ),
+                            Alignment::Right => (
+                                egui::pos2(cell_rect.right() - right_pad, sticky_screen_y),
+                                egui::Align2::RIGHT_TOP,
+                            ),
+                        };
                         cell_clip.text(pos, align, text, font.clone(), text_color);
-                        if resolved.bold {
+                        if synth_bold {
                             cell_clip.text(
                                 pos + egui::vec2(0.55, 0.0),
                                 align,
                                 text,
                                 font,
                                 text_color,
-                            );
-                        }
-                        if styled.is_link {
-                            let y_ul = sticky_screen_y + pal.fonts.body + 1.0;
-                            cell_clip.line_segment(
-                                [
-                                    egui::pos2(cell_rect.left() + 6.0, y_ul),
-                                    egui::pos2(cell_rect.right() - right_pad, y_ul),
-                                ],
-                                egui::Stroke::new(1.0_f32, text_color),
                             );
                         }
                     }
@@ -898,6 +1003,16 @@ pub fn draw_grid(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
             egui::StrokeKind::Inside,
         );
     }
+
+    crate::clipboard::overlay::draw_clipboard_origin_dashed_border(
+        &body_painter,
+        app,
+        pal,
+        &plan,
+        body_rect,
+    );
+
+    crate::charts::draw_visible_chart_cells(ui, &body_painter, app, pal, &plan, body_rect);
 
     // Espaços "+ Adicionar filho" em coleções vazias
     for slot in &plan.add_slots {
@@ -1619,6 +1734,104 @@ fn truncate_text_to_width(
         }
     }
     best
+}
+
+fn paint_conditional_data_bar(
+    painter: &egui::Painter,
+    cell_rect: egui::Rect,
+    bar: &nestor_view::ConditionalDataBar,
+    dark_mode: bool,
+) {
+    let inner = cell_rect.shrink2(egui::vec2(2.0, 2.5));
+    if inner.width() <= 2.0 || inner.height() <= 2.0 {
+        return;
+    }
+    let zero_x = inner.left() + inner.width() * bar.zero_ratio;
+    let end_x = (zero_x + inner.width() * bar.value_ratio).clamp(inner.left(), inner.right());
+    let (x0, x1) = if end_x >= zero_x {
+        (zero_x, end_x)
+    } else {
+        (end_x, zero_x)
+    };
+    if x1 - x0 >= 1.0 {
+        let bar_rect =
+            egui::Rect::from_min_max(egui::pos2(x0, inner.top()), egui::pos2(x1, inner.bottom()));
+        let col = EditorApp::to_color32(bar.color);
+        let solid_alpha = if dark_mode { 135 } else { 145 };
+        match bar.fill {
+            nestor_core::DataBarFill::Solid => {
+                painter.rect_filled(
+                    bar_rect,
+                    egui::CornerRadius::same(1),
+                    egui::Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), solid_alpha),
+                );
+            }
+            nestor_core::DataBarFill::Gradient => {
+                let start_col = egui::Color32::from_rgba_unmultiplied(
+                    col.r(),
+                    col.g(),
+                    col.b(),
+                    if dark_mode { 155 } else { 170 },
+                );
+                let light = egui::Color32::from_rgba_unmultiplied(
+                    col.r().saturating_add((255 - col.r()) / 2),
+                    col.g().saturating_add((255 - col.g()) / 2),
+                    col.b().saturating_add((255 - col.b()) / 2),
+                    if dark_mode { 75 } else { 110 },
+                );
+                let (c_left, c_right) = if bar.value_ratio >= 0.0 {
+                    (start_col, light)
+                } else {
+                    (light, start_col)
+                };
+                let mut mesh = egui::Mesh::default();
+                mesh.vertices.extend_from_slice(&[
+                    egui::epaint::Vertex {
+                        pos: bar_rect.left_top(),
+                        uv: egui::epaint::WHITE_UV,
+                        color: c_left,
+                    },
+                    egui::epaint::Vertex {
+                        pos: bar_rect.right_top(),
+                        uv: egui::epaint::WHITE_UV,
+                        color: c_right,
+                    },
+                    egui::epaint::Vertex {
+                        pos: bar_rect.right_bottom(),
+                        uv: egui::epaint::WHITE_UV,
+                        color: c_right,
+                    },
+                    egui::epaint::Vertex {
+                        pos: bar_rect.left_bottom(),
+                        uv: egui::epaint::WHITE_UV,
+                        color: c_left,
+                    },
+                ]);
+                mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+                painter.add(egui::Shape::mesh(mesh));
+            }
+        }
+        if let Some(bc) = bar.border_color {
+            painter.rect_stroke(
+                bar_rect,
+                egui::CornerRadius::same(1),
+                egui::Stroke::new(1.0_f32, EditorApp::to_color32(bc)),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+    if bar.zero_ratio > 0.01 && bar.zero_ratio < 0.99 {
+        painter.line_segment(
+            [
+                egui::pos2(zero_x, inner.top()),
+                egui::pos2(zero_x, inner.bottom()),
+            ],
+            egui::Stroke::new(
+                1.0_f32,
+                egui::Color32::from_rgba_unmultiplied(80, 80, 80, 180),
+            ),
+        );
+    }
 }
 
 #[cfg(test)]

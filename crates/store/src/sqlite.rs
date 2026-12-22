@@ -22,16 +22,16 @@
 //! são gravados em `scalar_values` e são recalculados na abertura (`docs/05-persistencia-e-intercambio.md`,
 //! `docs/07-formulas.md`).
 
-use crate::{Store, StoreError, DOCUMENT_MODE_LOCAL, FORMAT_VERSION, SQLITE_APP_ID};
+use crate::{Store, StoreError, FORMAT_VERSION, SQLITE_APP_ID};
 use nestor_core::{
-    format_duration_hms, format_time_hms, parse_duration_seconds, parse_time_seconds, CellAddress,
-    CellOverride, ColumnGroup, ColumnGroupId, CustomFormatDef, CustomFormatId, Decimal, Document,
-    FieldDef, FieldId, FieldKind, Format, ListOption, NaiveDate, Record, RecordId, ScalarKind,
-    Schema, TypeDef, TypeId, UniquePolicy, UniqueScope, Value,
+    parse_duration_seconds, parse_time_seconds, CellAddress, CellOverride, ColumnGroup,
+    ColumnGroupId, CustomFormatDef, CustomFormatId, Decimal, Document, FieldDef, FieldId,
+    FieldKind, Format, ListOption, NaiveDate, Record, RecordId, ScalarKind, Schema, TypeDef,
+    TypeId, UniquePolicy, UniqueScope, Value,
 };
 use nestor_view::ViewState;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -52,243 +52,79 @@ impl SqliteStore {
         PathBuf::from(os)
     }
 
-    /// Escreve o documento em `<path>.tmp` com `synchronous = FULL`, valida com
-    /// `PRAGMA integrity_check` e só então substitui o destino, evitando perda de dados
-    /// caso haja falha no meio do salvamento.
+    #[must_use]
+    pub fn has_recovery(doc_path: &Path) -> bool {
+        crate::oplog_path_for(doc_path).exists() || Self::recovery_path_for(doc_path).exists()
+    }
+
+    /// Lê a identidade `(document_id, revision)` de um arquivo `.eda` salvo (para vincular `.recovery.oplog`).
+    #[must_use]
+    pub fn read_document_identity(path: &Path) -> Option<crate::DocumentIdentity> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .ok()?;
+        let row: Option<(Vec<u8>, i64)> = conn
+            .query_row(
+                "SELECT document_id, revision FROM document_meta WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if let Some((blob, rev)) = row {
+            if blob.len() == 16 && rev >= 0 {
+                let mut document_id = [0u8; 16];
+                document_id.copy_from_slice(&blob);
+                return Some(crate::DocumentIdentity {
+                    document_id,
+                    revision: rev as u64,
+                });
+            }
+        }
+        None
+    }
+
+    /// Escreve o documento em `<path>.tmp` com pragmas otimizados, valida integridade
+    /// (`PRAGMA foreign_key_check`), sincroniza no disco e substitui o destino atomicamente.
     fn write_sqlite_atomic(
         &self,
         path: &Path,
         doc: &Document,
         view: &ViewState,
-    ) -> Result<(), StoreError> {
+    ) -> Result<crate::DocumentIdentity, StoreError> {
+        let t0 = std::time::Instant::now();
+        let prev_identity = if path.exists() {
+            Self::read_document_identity(path)
+        } else {
+            None
+        };
         let tmp_path = nestor_core::atomic_fs::reserve_unique_temp_path(path, false)?;
 
-        let write_result = (|| -> Result<(), StoreError> {
+        let write_result = (|| -> Result<crate::DocumentIdentity, StoreError> {
             let mut conn = Connection::open(&tmp_path)?;
-            conn.execute_batch(&format!(
-                "PRAGMA application_id = {SQLITE_APP_ID};
-                 PRAGMA foreign_keys = ON;
-                 PRAGMA synchronous = FULL;"
-            ))?;
-            create_schema_v5(&conn)?;
+            let identity = crate::v6::write_v6(&mut conn, doc, view, prev_identity)?;
 
-            let tx = conn.transaction()?;
-            tx.execute(
-                "INSERT INTO document_meta (id, format_version, mode, title, root_type_id)
-                 VALUES (1, ?1, ?2, ?3, ?4)",
-                params![
-                    FORMAT_VERSION,
-                    DOCUMENT_MODE_LOCAL,
-                    doc.title,
-                    doc.schema.root_type.to_string(),
-                ],
-            )?;
-
-            // Schema (tipos e campos em ordem)
-            for (tid, td) in &doc.schema.types {
-                tx.execute(
-                    "INSERT INTO record_types (id, name) VALUES (?1, ?2)",
-                    params![tid.to_string(), td.name],
-                )?;
-                for (pos, f) in td.fields.iter().enumerate() {
-                    let (kind_tag, scalar_tag, item_type_str) = match f.kind {
-                        FieldKind::Scalar(sk) => ("scalar", Some(scalar_to_str(sk)), None),
-                        FieldKind::List { item_type } => {
-                            ("list", None, Some(item_type.to_string()))
-                        }
-                    };
-                    let fmt_json = serde_json::to_string(&f.format)?;
-                    let list_opts_json = if f.list_options.is_empty() {
-                        None
-                    } else {
-                        Some(serde_json::to_string(&f.list_options)?)
-                    };
-                    let width_val: Option<f64> = f
-                        .width
-                        .map(f64::from)
-                        .or_else(|| view.column_widths.get(&f.id).map(|w| f64::from(*w)));
-                    tx.execute(
-                        "INSERT INTO fields (id, type_id, position, name, kind, scalar_kind, item_type_id, format_json, width, list_options_json, formula_canonical, unique_policy, unique_scope)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-                        params![
-                            f.id.to_string(),
-                            tid.to_string(),
-                            pos as i64,
-                            f.name,
-                            kind_tag,
-                            scalar_tag,
-                            item_type_str,
-                            fmt_json,
-                            width_val,
-                            list_opts_json,
-                            f.formula.as_deref(),
-                            unique_policy_to_str(f.unique_policy),
-                            unique_scope_to_str(f.unique_scope),
-                        ],
-                    )?;
-                }
+            let fk_err: Option<String> = conn
+                .query_row("PRAGMA foreign_key_check", [], |r| r.get::<_, String>(0))
+                .optional()?;
+            if let Some(tbl) = fk_err {
+                return Err(StoreError::CorruptedDocument(format!(
+                    "foreign_key_check falhou na tabela {tbl}"
+                )));
             }
-
-            // Grupos hierárquicos de colunas (R68)
-            for g in &doc.schema.column_groups {
-                let fids: Vec<String> = g.fields.iter().map(ToString::to_string).collect();
-                tx.execute(
-                    "INSERT INTO column_groups (id, type_id, fields_json, summary_on_left)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![
-                        g.id.to_string(),
-                        g.type_id.to_string(),
-                        serde_json::to_string(&fids)?,
-                        i64::from(g.summary_on_left),
-                    ],
-                )?;
-            }
-
-            // Meus formatos personalizados (R110)
-            for cf in &doc.schema.custom_formats {
-                tx.execute(
-                    "INSERT INTO custom_formats (id, name, canonical) VALUES (?1, ?2, ?3)",
-                    params![cf.id.to_string(), cf.name, cf.canonical],
-                )?;
-            }
-
-            // Registros, relações pai-filho e valores escalares
-            let lookup = BulkWriteLookup::from_schema(&doc.schema);
-            {
-                let mut stmt_rec = tx.prepare(
-                    "INSERT INTO records (id, type_id, parent_id, parent_field_id, position)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                )?;
-                let mut stmt_val = tx.prepare(
-                    "INSERT INTO scalar_values (record_id, field_id, value_kind, value_text, invalid_target)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                )?;
-
-                for (pos, &root_id) in doc.root_records.iter().enumerate() {
-                    write_record_subtree(
-                        doc,
-                        &lookup,
-                        root_id,
-                        None,
-                        pos,
-                        &mut stmt_rec,
-                        &mut stmt_val,
-                    )?;
-                }
-            }
-            tx.execute_batch(
-                "CREATE INDEX IF NOT EXISTS idx_records_parent ON records(parent_id, parent_field_id, position);",
-            )?;
-
-            // Exceções de formatação por célula
-            {
-                let mut stmt_fmt = tx.prepare(
-                    "INSERT INTO cell_formats (record_id, field_id, format_json)
-                     VALUES (?1, ?2, ?3)",
-                )?;
-                for (addr, fmt) in &doc.cell_formats {
-                    if !fmt.is_empty() {
-                        stmt_fmt.execute(params![
-                            addr.record_id.to_string(),
-                            addr.field_id.to_string(),
-                            serde_json::to_string(fmt)?,
-                        ])?;
-                    }
-                }
-            }
-
-            // Exceções de valor/fórmula por célula em colunas calculadas (F03/F04)
-            {
-                let mut stmt_ovr = tx.prepare(
-                    "INSERT INTO cell_overrides (record_id, field_id, override_kind, value_kind, value_text, invalid_target)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                )?;
-                for (addr, ovr) in &doc.cell_overrides {
-                    match ovr {
-                        CellOverride::Literal(val) => {
-                            let (kind, text, inv_target) = encode_value(val);
-                            stmt_ovr.execute(params![
-                                addr.record_id.to_string(),
-                                addr.field_id.to_string(),
-                                "literal",
-                                Some(kind),
-                                text,
-                                inv_target,
-                            ])?;
-                        }
-                        CellOverride::Formula(canon) => {
-                            stmt_ovr.execute(params![
-                                addr.record_id.to_string(),
-                                addr.field_id.to_string(),
-                                "formula",
-                                Option::<&str>::None,
-                                canon,
-                                Option::<&str>::None,
-                            ])?;
-                        }
-                    }
-                }
-            }
-
-            // Visão padrão salva
-            let view_json = serde_json::to_string(view)?;
-            tx.execute(
-                "INSERT INTO saved_views (name, view_json) VALUES ('default', ?1)",
-                params![view_json],
-            )?;
-
-            // Perfis e histórico de importação (.eda v5)
-            for p in &doc.import_profiles {
-                tx.execute(
-                    "INSERT INTO perfis_importacao (id, nome, tipo, bloco_destino, criado_em, atualizado_em, versao_formato, config)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                    params![
-                        p.id,
-                        p.name,
-                        p.kind,
-                        p.target_block,
-                        p.created_at,
-                        p.updated_at,
-                        i64::from(p.format_version),
-                        p.config_json,
-                    ],
-                )?;
-            }
-            for h in &doc.import_history {
-                let blocks_json = serde_json::to_string(&h.target_blocks)?;
-                tx.execute(
-                    "INSERT INTO historico_importacoes (id, ocorrido_em, arquivo_origem, modo, blocos_destino, novos, atualizados, excluidos, ignorados, erros, perfil_usado, backup_arquivo)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                    params![
-                        h.id,
-                        h.occurred_at,
-                        h.source_file,
-                        h.mode,
-                        blocks_json,
-                        h.inserted as i64,
-                        h.updated as i64,
-                        h.deleted as i64,
-                        h.ignored as i64,
-                        h.errors as i64,
-                        h.profile_used.as_deref(),
-                        h.backup_file.as_deref(),
-                    ],
-                )?;
-            }
-
-            tx.commit()?;
-
-            let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
-            if check != "ok" {
-                return Err(StoreError::CorruptedDocument(check));
-            }
-            Ok(())
+            Ok(identity)
         })();
 
-        if let Err(err) = write_result {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
-        }
+        let identity = match write_result {
+            Ok(id) => id,
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        };
 
         if let Ok(f) = fs::File::open(&tmp_path) {
             let _ = f.sync_all();
@@ -297,10 +133,17 @@ impl SqliteStore {
             let _ = fs::remove_file(&tmp_path);
             return Err(err.into());
         }
-        Ok(())
+        tracing::info!(
+            elapsed_ms = t0.elapsed().as_millis() as u64,
+            records = doc.total_records(),
+            revision = identity.revision,
+            "saved .eda v6 atomically"
+        );
+        Ok(identity)
     }
 
     fn read_sqlite(&self, path: &Path) -> Result<(Document, ViewState), StoreError> {
+        let t0 = std::time::Instant::now();
         // Verifica assinatura mágica SQLite + `application_id` antes de consultar tabelas
         // para rejeitar arquivos arbitrários ou de outros aplicativos com falha clara.
         verify_sqlite_header(path)?;
@@ -308,6 +151,7 @@ impl SqliteStore {
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
+        let _ = conn.execute_batch("PRAGMA cache_size = -64000;");
 
         let quick: String = conn
             .query_row("PRAGMA quick_check", [], |r| r.get(0))
@@ -321,11 +165,11 @@ impl SqliteStore {
             return Err(StoreError::InvalidFileFormat);
         }
 
-        let (format_version, _mode, title, root_type_str): (i64, String, String, String) = conn
+        let format_version: i64 = conn
             .query_row(
-                "SELECT format_version, mode, title, root_type_id FROM document_meta WHERE id = 1",
+                "SELECT format_version FROM document_meta WHERE id = 1",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| r.get(0),
             )
             .map_err(|_| StoreError::InvalidFileFormat)?;
 
@@ -334,9 +178,24 @@ impl SqliteStore {
                 "format_version inválido: {format_version}"
             )));
         }
-        if format_version > FORMAT_VERSION {
-            return Err(StoreError::UnsupportedFutureVersion(format_version));
+        if format_version >= 6 {
+            let res = crate::v6::read_v6(&conn, format_version)?;
+            tracing::info!(
+                elapsed_ms = t0.elapsed().as_millis() as u64,
+                records = res.0.total_records(),
+                format_version,
+                "loaded .eda document"
+            );
+            return Ok(res);
         }
+
+        let (_mode, title, root_type_str): (String, String, String) = conn
+            .query_row(
+                "SELECT mode, title, root_type_id FROM document_meta WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|_| StoreError::InvalidFileFormat)?;
 
         if format_version < FORMAT_VERSION {
             // Backup versionado antes de migrar, sem sobrescrever backups anteriores e propagando erro.
@@ -856,7 +715,8 @@ impl Store for SqliteStore {
     }
 
     fn save(&self, path: &Path, doc: &Document, view: &ViewState) -> Result<(), StoreError> {
-        self.write_sqlite_atomic(path, doc, view)
+        self.write_sqlite_atomic(path, doc, view)?;
+        Ok(())
     }
 
     fn save_recovery(
@@ -866,10 +726,26 @@ impl Store for SqliteStore {
         view: &ViewState,
     ) -> Result<(), StoreError> {
         let rec_path = Self::recovery_path_for(path);
-        self.write_sqlite_atomic(&rec_path, doc, view)
+        self.write_sqlite_atomic(&rec_path, doc, view)?;
+        Ok(())
     }
 
     fn load_recovery(&self, path: &Path) -> Result<Option<(Document, ViewState)>, StoreError> {
+        if let Some(oplog) = crate::read_oplog(path)? {
+            if let Some(base_id) = Self::read_document_identity(path) {
+                if oplog.header.identity == base_id {
+                    let (mut doc, view) = self.read_sqlite(path)?;
+                    let mut history = nestor_core::UndoHistory::new();
+                    for op in oplog.operations {
+                        let _ = history.apply(&mut doc, op, "recovery");
+                    }
+                    return Ok(Some((doc, view)));
+                }
+                tracing::warn!(
+                    "ignoring .recovery.oplog because base .eda identity/revision changed"
+                );
+            }
+        }
         let rec_path = Self::recovery_path_for(path);
         if !rec_path.exists() {
             return Ok(None);
@@ -878,6 +754,7 @@ impl Store for SqliteStore {
     }
 
     fn clear_recovery(&self, path: &Path) -> Result<(), StoreError> {
+        crate::remove_oplog(path);
         let rec_path = Self::recovery_path_for(path);
         if rec_path.exists() {
             fs::remove_file(rec_path)?;
@@ -908,115 +785,6 @@ fn table_exists(conn: &Connection, table: &str) -> Result<bool, StoreError> {
     Ok(exists.is_some())
 }
 
-fn create_schema_v5(conn: &Connection) -> Result<(), StoreError> {
-    conn.execute_batch(
-        "CREATE TABLE document_meta (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
-            format_version INTEGER NOT NULL,
-            mode TEXT NOT NULL,
-            title TEXT NOT NULL,
-            root_type_id TEXT NOT NULL
-        );
-        CREATE TABLE record_types (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL
-        );
-        CREATE TABLE fields (
-            id TEXT PRIMARY KEY,
-            type_id TEXT NOT NULL REFERENCES record_types(id) ON DELETE CASCADE,
-            position INTEGER NOT NULL,
-            name TEXT NOT NULL,
-            kind TEXT NOT NULL,
-            scalar_kind TEXT,
-            item_type_id TEXT,
-            format_json TEXT NOT NULL,
-            width REAL,
-            list_options_json TEXT,
-            formula_canonical TEXT,
-            unique_policy TEXT,
-            unique_scope TEXT
-        );
-        CREATE TABLE column_groups (
-            id TEXT PRIMARY KEY,
-            type_id TEXT NOT NULL REFERENCES record_types(id) ON DELETE CASCADE,
-            fields_json TEXT NOT NULL,
-            summary_on_left INTEGER NOT NULL DEFAULT 0
-        );
-        CREATE TABLE custom_formats (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            canonical TEXT NOT NULL
-        );
-        CREATE TABLE records (
-            id TEXT PRIMARY KEY,
-            type_id TEXT NOT NULL REFERENCES record_types(id),
-            parent_id TEXT,
-            parent_field_id TEXT,
-            position INTEGER NOT NULL
-        );
-        CREATE TABLE scalar_values (
-            record_id TEXT NOT NULL REFERENCES records(id) ON DELETE CASCADE,
-            field_id TEXT NOT NULL,
-            value_kind TEXT NOT NULL,
-            value_text TEXT NOT NULL,
-            invalid_target TEXT,
-            PRIMARY KEY (record_id, field_id)
-        );
-        CREATE TABLE cell_formats (
-            record_id TEXT NOT NULL REFERENCES records(id) ON DELETE CASCADE,
-            field_id TEXT NOT NULL,
-            format_json TEXT NOT NULL,
-            PRIMARY KEY (record_id, field_id)
-        );
-        CREATE TABLE cell_overrides (
-            record_id TEXT NOT NULL REFERENCES records(id) ON DELETE CASCADE,
-            field_id TEXT NOT NULL,
-            override_kind TEXT NOT NULL,
-            value_kind TEXT,
-            value_text TEXT NOT NULL,
-            invalid_target TEXT,
-            PRIMARY KEY (record_id, field_id)
-        );
-        CREATE TABLE saved_views (
-            name TEXT PRIMARY KEY,
-            view_json TEXT NOT NULL
-        );
-        CREATE TABLE perfis_importacao (
-            id TEXT PRIMARY KEY,
-            nome TEXT NOT NULL,
-            tipo TEXT NOT NULL,
-            bloco_destino TEXT NOT NULL,
-            criado_em TEXT NOT NULL,
-            atualizado_em TEXT NOT NULL,
-            versao_formato INTEGER NOT NULL,
-            config TEXT NOT NULL
-        );
-        CREATE TABLE historico_importacoes (
-            id TEXT PRIMARY KEY,
-            ocorrido_em TEXT NOT NULL,
-            arquivo_origem TEXT NOT NULL,
-            modo TEXT NOT NULL,
-            blocos_destino TEXT NOT NULL,
-            novos INTEGER NOT NULL,
-            atualizados INTEGER NOT NULL,
-            excluidos INTEGER NOT NULL,
-            ignorados INTEGER NOT NULL,
-            erros INTEGER NOT NULL,
-            perfil_usado TEXT,
-            backup_arquivo TEXT
-        );",
-    )?;
-    Ok(())
-}
-
-const fn unique_policy_to_str(policy: UniquePolicy) -> &'static str {
-    match policy {
-        UniquePolicy::None => "none",
-        UniquePolicy::Warn => "warn",
-        UniquePolicy::Enforce => "enforce",
-    }
-}
-
 fn str_to_unique_policy(raw: Option<&str>) -> UniquePolicy {
     match raw.unwrap_or("none") {
         "warn" => UniquePolicy::Warn,
@@ -1025,115 +793,11 @@ fn str_to_unique_policy(raw: Option<&str>) -> UniquePolicy {
     }
 }
 
-const fn unique_scope_to_str(scope: UniqueScope) -> &'static str {
-    match scope {
-        UniqueScope::Block => "block",
-        UniqueScope::WithinParent => "within_parent",
-    }
-}
-
 fn str_to_unique_scope(raw: Option<&str>) -> UniqueScope {
     match raw.unwrap_or("block") {
         "within_parent" => UniqueScope::WithinParent,
         _ => UniqueScope::Block,
     }
-}
-
-struct BulkWriteLookup {
-    calc_fields: HashSet<FieldId>,
-    type_ids: HashMap<TypeId, String>,
-    field_ids: HashMap<FieldId, String>,
-}
-
-impl BulkWriteLookup {
-    fn from_schema(schema: &Schema) -> Self {
-        let mut calc_fields = HashSet::new();
-        let mut type_ids = HashMap::with_capacity(schema.types.len());
-        let mut field_ids = HashMap::new();
-        for (&tid, td) in &schema.types {
-            type_ids.insert(tid, tid.to_string());
-            for f in &td.fields {
-                field_ids.insert(f.id, f.id.to_string());
-                if f.is_calculated() {
-                    calc_fields.insert(f.id);
-                }
-            }
-        }
-        Self {
-            calc_fields,
-            type_ids,
-            field_ids,
-        }
-    }
-}
-
-fn write_record_subtree(
-    doc: &Document,
-    lookup: &BulkWriteLookup,
-    record_id: RecordId,
-    parent: Option<(&str, &str)>,
-    pos: usize,
-    stmt_rec: &mut rusqlite::Statement<'_>,
-    stmt_val: &mut rusqlite::Statement<'_>,
-) -> Result<(), StoreError> {
-    let Some(rec) = doc.record(record_id) else {
-        return Ok(());
-    };
-    let rec_id_s = rec.id.to_string();
-    let type_id_s = lookup
-        .type_ids
-        .get(&rec.type_id)
-        .map(String::as_str)
-        .unwrap_or("");
-    let (pid_s, pfid_s) = match parent {
-        Some((p, f)) => (Some(p), Some(f)),
-        None => (None, None),
-    };
-    stmt_rec.execute(params![&rec_id_s, type_id_s, pid_s, pfid_s, pos as i64,])?;
-
-    for (&fid, val) in &rec.scalar_values {
-        if val.is_null() {
-            continue;
-        }
-        // Colunas calculadas derivam de `formula_canonical` + `cell_overrides`; ignorar
-        // `scalar_values` evita persistir resultados defasados no `.eda` v4.
-        if lookup.calc_fields.contains(&fid) {
-            continue;
-        }
-        let (kind, text, inv_target) = encode_value(val);
-        let fid_owned;
-        let fid_s = match lookup.field_ids.get(&fid) {
-            Some(s) => s.as_str(),
-            None => {
-                fid_owned = fid.to_string();
-                fid_owned.as_str()
-            }
-        };
-        stmt_val.execute(params![&rec_id_s, fid_s, kind, text, inv_target,])?;
-    }
-
-    for (&fid, children) in &rec.child_lists {
-        let fid_owned;
-        let pfid_str = match lookup.field_ids.get(&fid) {
-            Some(s) => s.as_str(),
-            None => {
-                fid_owned = fid.to_string();
-                fid_owned.as_str()
-            }
-        };
-        for (cpos, &cid) in children.iter().enumerate() {
-            write_record_subtree(
-                doc,
-                lookup,
-                cid,
-                Some((&rec_id_s, pfid_str)),
-                cpos,
-                stmt_rec,
-                stmt_val,
-            )?;
-        }
-    }
-    Ok(())
 }
 
 fn verify_sqlite_header(path: &Path) -> Result<(), StoreError> {
@@ -1145,15 +809,6 @@ fn verify_sqlite_header(path: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn scalar_to_str(sk: ScalarKind) -> &'static str {
-    match sk {
-        ScalarKind::Text => "text",
-        ScalarKind::Number => "number",
-        ScalarKind::Date => "date",
-        ScalarKind::Boolean => "boolean",
-    }
-}
-
 fn str_to_scalar(s: &str) -> Result<ScalarKind, StoreError> {
     match s {
         "text" => Ok(ScalarKind::Text),
@@ -1163,24 +818,6 @@ fn str_to_scalar(s: &str) -> Result<ScalarKind, StoreError> {
         _ => Err(StoreError::CorruptedDocument(format!(
             "scalar_kind desconhecido: {s}"
         ))),
-    }
-}
-
-fn encode_value(val: &Value) -> (&'static str, String, Option<&'static str>) {
-    match val {
-        Value::Null => ("null", String::new(), None),
-        Value::Text(s) => ("text", s.clone(), None),
-        Value::Number(d) => ("number", d.to_string_canonical(), None),
-        Value::Date(d) => ("date", d.format_iso(), None),
-        Value::Time(secs) => ("time", format_time_hms(*secs), None),
-        Value::DateTime { date, seconds } => (
-            "datetime",
-            format!("{}T{}", date.format_iso(), format_time_hms(*seconds)),
-            None,
-        ),
-        Value::Duration(secs) => ("duration", format_duration_hms(*secs), None),
-        Value::Boolean(b) => ("boolean", if *b { "1" } else { "0" }.to_string(), None),
-        Value::Invalid { raw, target } => ("invalid", raw.clone(), Some(scalar_to_str(*target))),
     }
 }
 
@@ -1391,6 +1028,13 @@ pub fn diagnose_eda_file(path: &Path, work_dir: &Path) -> Result<EdaSizeDiagnosi
         })
         .unwrap_or(0)
         .max(0) as u64;
+    let format_ver = conn
+        .query_row(
+            "SELECT format_version FROM document_meta WHERE id = 1",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(5);
     let objects = query_dbstat(&conn, path);
     drop(conn);
 
@@ -1413,9 +1057,12 @@ pub fn diagnose_eda_file(path: &Path, work_dir: &Path) -> Result<EdaSizeDiagnosi
         "noparentidx",
         "DROP INDEX IF EXISTS idx_records_parent; VACUUM;",
     );
-    let v6_without_rowid_bytes = run_copy_experiment(
-        "v6_wor",
-        "PRAGMA foreign_keys = OFF;
+    let v6_without_rowid_bytes = if format_ver >= 6 {
+        vacuum_8k_bytes.or(Some(file_bytes))
+    } else {
+        run_copy_experiment(
+            "v6_wor",
+            "PRAGMA foreign_keys = OFF;
         CREATE TABLE scalar_values_v6 (
             record_id TEXT NOT NULL,
             field_id TEXT NOT NULL,
@@ -1429,10 +1076,14 @@ pub fn diagnose_eda_file(path: &Path, work_dir: &Path) -> Result<EdaSizeDiagnosi
         ALTER TABLE scalar_values_v6 RENAME TO scalar_values;
         DROP INDEX IF EXISTS idx_records_parent;
         VACUUM;",
-    );
-    let v6_compact_int_ids_bytes = run_copy_experiment(
-        "v6_int",
-        "PRAGMA foreign_keys = OFF;
+        )
+    };
+    let v6_compact_int_ids_bytes = if format_ver >= 6 {
+        vacuum_8k_bytes.or(Some(file_bytes))
+    } else {
+        run_copy_experiment(
+            "v6_int",
+            "PRAGMA foreign_keys = OFF;
         CREATE TABLE rec_map (uuid TEXT PRIMARY KEY, rid INTEGER NOT NULL) WITHOUT ROWID;
         INSERT INTO rec_map SELECT id, rowid FROM records;
         CREATE TABLE fld_map (uuid TEXT PRIMARY KEY, fid INTEGER NOT NULL) WITHOUT ROWID;
@@ -1466,7 +1117,8 @@ pub fn diagnose_eda_file(path: &Path, work_dir: &Path) -> Result<EdaSizeDiagnosi
         DROP TABLE rec_map;
         DROP TABLE fld_map;
         VACUUM;",
-    );
+        )
+    };
 
     Ok(EdaSizeDiagnosis {
         file_bytes,
@@ -1578,8 +1230,11 @@ mod tests {
         // Versão futura deve falhar com UnsupportedFutureVersion.
         {
             let conn = Connection::open(&path).unwrap();
-            conn.execute("UPDATE document_meta SET format_version = 999", [])
-                .unwrap();
+            conn.execute(
+                "UPDATE document_meta SET format_version = 999, min_reader_version = 999",
+                [],
+            )
+            .unwrap();
         }
         assert!(matches!(
             store.load(&path),
@@ -1955,15 +1610,27 @@ mod tests {
         store.save(&orphan_path, &doc, &ViewState::new()).unwrap();
         {
             let conn = Connection::open(&orphan_path).unwrap();
-            let orphan_id = RecordId::new().to_string();
-            let missing_parent = RecordId::new().to_string();
+            conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+            let item_type_seq: i64 = conn
+                .query_row(
+                    "SELECT seq FROM record_types WHERE uuid = ?1",
+                    params![ids.item_type.0.as_bytes().as_slice()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let ped_itens_seq: i64 = conn
+                .query_row(
+                    "SELECT seq FROM fields WHERE uuid = ?1",
+                    params![ids.ped_itens.0.as_bytes().as_slice()],
+                    |r| r.get(0),
+                )
+                .unwrap();
             conn.execute(
-                "INSERT INTO records (id, type_id, parent_id, parent_field_id, position) VALUES (?1, ?2, ?3, ?4, 0)",
+                "INSERT INTO records (seq, uuid, type_seq, parent_seq, parent_field_seq, position) VALUES (99999, ?1, ?2, 88888, ?3, 0)",
                 params![
-                    orphan_id,
-                    ids.item_type.to_string(),
-                    missing_parent,
-                    ids.ped_itens.to_string()
+                    RecordId::new().0.as_bytes().as_slice(),
+                    item_type_seq,
+                    ped_itens_seq,
                 ],
             )
             .unwrap();
@@ -1976,21 +1643,42 @@ mod tests {
             "filho órfão deveria falhar"
         );
 
-        // 2b. Ciclo de parent_id (A <-> B) também deve retornar CorruptedDocument
+        // 2b. Ciclo de parent_seq (A <-> B) também deve retornar CorruptedDocument
         let cycle_path = temp_file("cycle_bad");
         store.save(&cycle_path, &doc, &ViewState::new()).unwrap();
         {
             let conn = Connection::open(&cycle_path).unwrap();
-            let ra = RecordId::new().to_string();
-            let rb = RecordId::new().to_string();
+            conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+            let item_type_seq: i64 = conn
+                .query_row(
+                    "SELECT seq FROM record_types WHERE uuid = ?1",
+                    params![ids.item_type.0.as_bytes().as_slice()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let ped_itens_seq: i64 = conn
+                .query_row(
+                    "SELECT seq FROM fields WHERE uuid = ?1",
+                    params![ids.ped_itens.0.as_bytes().as_slice()],
+                    |r| r.get(0),
+                )
+                .unwrap();
             conn.execute(
-                "INSERT INTO records (id, type_id, parent_id, parent_field_id, position) VALUES (?1, ?2, ?3, ?4, 0)",
-                params![ra, ids.item_type.to_string(), rb, ids.ped_itens.to_string()],
+                "INSERT INTO records (seq, uuid, type_seq, parent_seq, parent_field_seq, position) VALUES (99991, ?1, ?2, 99992, ?3, 0)",
+                params![
+                    RecordId::new().0.as_bytes().as_slice(),
+                    item_type_seq,
+                    ped_itens_seq,
+                ],
             )
             .unwrap();
             conn.execute(
-                "INSERT INTO records (id, type_id, parent_id, parent_field_id, position) VALUES (?1, ?2, ?3, ?4, 0)",
-                params![rb, ids.item_type.to_string(), ra, ids.ped_itens.to_string()],
+                "INSERT INTO records (seq, uuid, type_seq, parent_seq, parent_field_seq, position) VALUES (99992, ?1, ?2, 99991, ?3, 0)",
+                params![
+                    RecordId::new().0.as_bytes().as_slice(),
+                    item_type_seq,
+                    ped_itens_seq,
+                ],
             )
             .unwrap();
         }
@@ -2065,8 +1753,8 @@ mod tests {
         assert_eq!(has_idx, 1);
         let calc_rows: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM scalar_values WHERE field_id = ?1",
-                params![calc_fid.to_string()],
+                "SELECT COUNT(*) FROM scalar_values sv JOIN fields f ON f.seq = sv.field_seq WHERE f.uuid = ?1",
+                params![calc_fid.0.as_bytes().as_slice()],
                 |r| r.get(0),
             )
             .unwrap();
@@ -2210,5 +1898,148 @@ mod tests {
             }
             let _ = fs::remove_file(&tmp);
         }
+    }
+
+    #[test]
+    fn sqlite_v6_persists_extended_font_conditional_formats_charts_and_capabilities() {
+        let (mut doc, ids) = build_demo_document();
+        let mut hist = UndoHistory::new();
+        let root0 = doc.root_records[0];
+
+        let rich_fmt = Format {
+            font_family: Some("Inter".into()),
+            font_size: Some(145),
+            bold: Some(true),
+            italic: Some(true),
+            underline: Some(nestor_core::UnderlineStyle::Double),
+            strikethrough: Some(true),
+            script: Some(nestor_core::TextScript::Superscript),
+            ignore_data_bar: Some(true),
+            ..Format::default()
+        };
+        hist.apply(
+            &mut doc,
+            Operation::Format(nestor_core::FormatOp::SetColumnFormat {
+                type_id: ids.root_type,
+                field_id: ids.ped_cliente,
+                format: rich_fmt.clone(),
+            }),
+            "col fmt",
+        )
+        .unwrap();
+        hist.apply(
+            &mut doc,
+            Operation::Format(nestor_core::FormatOp::SetCellFormat {
+                address: CellAddress::new(root0, ids.ped_cliente),
+                format: rich_fmt.clone(),
+            }),
+            "cell fmt",
+        )
+        .unwrap();
+
+        let r_hl = nestor_core::ConditionalFormatRule::new(
+            ids.item_unit,
+            nestor_core::ConditionalRuleKind::Highlight {
+                condition: nestor_core::HighlightCondition::GreaterThan("10".into()),
+                style: Format {
+                    bold: Some(true),
+                    ..Format::default()
+                },
+            },
+        );
+        let gantt = nestor_core::BlockChartDef::new_gantt(
+            ids.item_type,
+            "Cronograma",
+            nestor_core::GanttChartConfig {
+                task_field: Some(ids.item_prod),
+                start_field: ids.item_qtde,
+                end_field: ids.item_unit,
+                progress_field: None,
+                scale_scope: nestor_core::GanttScaleScope::WholeBlock,
+                done_color: Some(nestor_core::ColorRgba::new(22, 163, 74, 255)),
+                remaining_color: Some(nestor_core::ColorRgba::new(245, 158, 11, 255)),
+                zero_color: Some(nestor_core::ColorRgba::new(148, 163, 184, 255)),
+            },
+        );
+        hist.apply(
+            &mut doc,
+            Operation::Format(nestor_core::FormatOp::SetConditionalFormats {
+                rules: vec![r_hl.clone()],
+            }),
+            "cf",
+        )
+        .unwrap();
+        hist.apply(
+            &mut doc,
+            Operation::Format(nestor_core::FormatOp::SetCharts {
+                charts: vec![gantt.clone()],
+            }),
+            "chart",
+        )
+        .unwrap();
+
+        let path = temp_file("v6_full");
+        let store = SqliteStore::new();
+        store.save(&path, &doc, &ViewState::new()).unwrap();
+
+        {
+            let conn = Connection::open(&path).unwrap();
+            let ver: i64 = conn
+                .query_row(
+                    "SELECT format_version FROM document_meta WHERE id = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(ver, 6);
+            let cap_cnt: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM document_capabilities WHERE name IN ('conditional_formats', 'block_charts')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(cap_cnt, 2);
+        }
+
+        let (loaded, _) = store.load(&path).unwrap();
+        assert_eq!(
+            loaded.schema.find_field(ids.ped_cliente).unwrap().1.format,
+            rich_fmt
+        );
+        assert_eq!(loaded.schema.conditional_formats, vec![r_hl]);
+        assert_eq!(loaded.schema.charts, vec![gantt]);
+
+        // Forward compatibility: documento v7 com capability desconhecida opcional abre normalmente
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(
+                "UPDATE document_meta SET format_version = 7, min_reader_version = 6 WHERE id = 1",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO document_capabilities (name, min_version, required_for_read, required_for_write) VALUES ('charts', 7, 0, 1)",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(store.load(&path).is_ok());
+
+        // Capability futura obrigatória para leitura deve retornar UnsupportedFutureVersion(7)
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(
+                "UPDATE document_capabilities SET required_for_read = 1 WHERE name = 'charts'",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            store.load(&path),
+            Err(StoreError::UnsupportedFutureVersion(7))
+        ));
+
+        let _ = fs::remove_file(&path);
     }
 }

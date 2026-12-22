@@ -37,7 +37,7 @@ pub use catalog::{
 };
 pub use dag::DependencyGraph;
 pub use error::FormulaError;
-pub use eval::{AllRecordsScope, EvalCache, VisibilityScope};
+pub use eval::{compile_canonical_expr, AllRecordsScope, EvalCache, VisibilityScope};
 pub use lexer::SyntaxError;
 pub use translate::{
     block_relation, canonical_to_display, compile_user_formula, completion_context,

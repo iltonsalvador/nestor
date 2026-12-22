@@ -29,8 +29,6 @@ use crate::icons::{draw_icon, Icon};
 use crate::menu::{primary_green_button, secondary_button};
 use crate::state::EditorApp;
 use crate::theme::Palette;
-use nestor_core::{CellOverride, DataOp, NaiveDate, Operation, ScalarKind};
-use nestor_format::parse_user_input_with_format;
 use nestor_formulas::completion_context;
 use nestor_i18n::{fmt1, fmt2};
 use nestor_layout::GridTarget;
@@ -195,6 +193,31 @@ pub fn draw_address_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
             }
         });
 
+        let show_formula_opts = app.formula_edit.as_ref().is_some_and(|s| {
+            s.apply_whole_column && (s.show_keep_overrides_option || s.missing_children_count > 0)
+        });
+        if show_formula_opts {
+            let t = app.t();
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                if let Some(session) = app.formula_edit.as_mut() {
+                    if session.show_keep_overrides_option {
+                        ui.checkbox(
+                            &mut session.keep_existing_as_overrides,
+                            &t.formulas.keep_data_as_overrides,
+                        );
+                    }
+                    if session.missing_children_count > 0 {
+                        let lbl = fmt1(
+                            &t.formulas.create_missing_children,
+                            session.missing_children_count,
+                        );
+                        ui.checkbox(&mut session.create_missing_children, lbl);
+                    }
+                }
+            });
+        }
+
         if let Some(rem) = app.pending_formula_removal.clone() {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -342,13 +365,6 @@ fn draw_formula_editor_controls(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Pa
             session.apply_whole_column = true;
             scope_changed = true;
         }
-    }
-
-    if session.apply_whole_column && session.show_keep_overrides_option {
-        ui.checkbox(
-            &mut session.keep_existing_as_overrides,
-            &t.formulas.keep_data_as_overrides,
-        );
     }
 
     let comp_before = completion_context(
@@ -503,49 +519,15 @@ fn commit_address_bar(app: &mut EditorApp) {
             return;
         }
     }
-    let (kind, col_fmt, is_calc) = app
-        .document
-        .schema
-        .find_field(addr.field_id)
-        .map(|(_, f)| {
-            (
-                f.scalar_kind().unwrap_or(ScalarKind::Text),
-                f.format.clone(),
-                f.is_calculated(),
-            )
-        })
-        .unwrap_or((ScalarKind::Text, Default::default(), false));
-    let parsed = parse_user_input_with_format(
-        &app.address_bar_buffer,
-        kind,
-        Some(&col_fmt),
-        NaiveDate::current_system_year(),
-    );
-    if parsed.is_invalid() {
+    let buf = app.address_bar_buffer.clone();
+    let op_lbl = t.messages.op_edit_cell_bar.clone();
+    if let Err(kind) = app.commit_cell_text_value(addr, &buf, &op_lbl) {
         app.error_banner = Some(fmt2(
             &t.messages.invalid_cell_bar,
             app.scalar_kind_label(kind),
-            &app.address_bar_buffer,
+            &buf,
         ));
         return;
     }
     app.address_bar_dirty = false;
-    if is_calc {
-        let lbl = t.formulas.op_set_override.clone();
-        app.apply_op(
-            Operation::Data(DataOp::SetCellOverride {
-                address: addr,
-                override_val: CellOverride::Literal(parsed),
-            }),
-            &lbl,
-        );
-    } else {
-        app.apply_op(
-            Operation::Data(DataOp::SetCellValue {
-                address: addr,
-                value: parsed,
-            }),
-            &t.messages.op_edit_cell_bar,
-        );
-    }
 }

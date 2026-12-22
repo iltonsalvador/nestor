@@ -38,7 +38,7 @@ pub use navigation::{
 };
 pub use viewport::{
     compute_cell_bounds, compute_viewport, CellBounds, ViewportPlan, VisibleAddSlot, VisibleBand,
-    VisibleCell, VisibleCollapsedBadge, VisibleRecordBar,
+    VisibleCell, VisibleChartCell, VisibleCollapsedBadge, VisibleRecordBar,
 };
 
 use nestor_core::{ChangeInvalidation, Document, RecordId};
@@ -197,7 +197,11 @@ impl LayoutEngine {
         inv: &ChangeInvalidation,
         report: &ViewChangeReport,
     ) {
-        if inv.full_rebuild || inv.schema_changed {
+        if inv.full_rebuild
+            || inv.schema_changed
+            || inv.touched_collections.len() > 256
+            || report.affected_roots.len() > 256
+        {
             self.rebuild(doc, view, cache);
             return;
         }
@@ -254,6 +258,9 @@ impl LayoutEngine {
                     return;
                 }
             }
+        }
+        if !inv.touched_fields.is_empty() {
+            let _ = self.metrics.sync_font_heights_on_change(doc, view, cache);
         }
     }
 

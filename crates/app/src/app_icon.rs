@@ -400,11 +400,77 @@ fn adler32(data: &[u8]) -> u32 {
 ///
 /// Em Wayland o compositor ignora `ViewportBuilder::with_icon` e resolve o ícone da
 /// barra de tarefas / Alt+Tab pelo `app_id` via arquivos `.desktop` + tema `hicolor`.
+/// Codifica um arquivo `.ico` Win32 padrão (ICONDIR + ICONDIRENTRY + DIBs) para instaladores.
+#[allow(dead_code)]
+#[must_use]
+pub fn encode_win32_ico(sizes: &[u32]) -> Vec<u8> {
+    let dibs: Vec<(u32, Vec<u8>)> = sizes
+        .iter()
+        .copied()
+        .map(|sz| (sz, encode_icon_dib(sz)))
+        .collect();
+    let count = dibs.len() as u16;
+    let header_len = 6 + dibs.len() * 16;
+    let total_len = header_len + dibs.iter().map(|(_, d)| d.len()).sum::<usize>();
+
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&0u16.to_le_bytes()); // idReserved
+    out.extend_from_slice(&1u16.to_le_bytes()); // idType = 1 (ICON)
+    out.extend_from_slice(&count.to_le_bytes());
+
+    let mut offset = header_len as u32;
+    for (sz, dib) in &dibs {
+        let dim = if *sz >= 256 { 0u8 } else { *sz as u8 };
+        out.push(dim); // bWidth
+        out.push(dim); // bHeight
+        out.push(0); // bColorCount
+        out.push(0); // bReserved
+        out.extend_from_slice(&1u16.to_le_bytes()); // wPlanes
+        out.extend_from_slice(&32u16.to_le_bytes()); // wBitCount
+        out.extend_from_slice(&(dib.len() as u32).to_le_bytes());
+        out.extend_from_slice(&offset.to_le_bytes());
+        offset += dib.len() as u32;
+    }
+    for (_, dib) in dibs {
+        out.extend_from_slice(&dib);
+    }
+    out
+}
+
+/// Exporta os ícones oficiais de empacotamento (`nestor-48.png`, `nestor-128.png`,
+/// `nestor-256.png` e `nestor.ico`) para `out_dir`.
+#[allow(dead_code)]
+pub fn export_packaging_icons(out_dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(out_dir)?;
+    for sz in [48u32, 128, 256] {
+        std::fs::write(
+            out_dir.join(format!("nestor-{sz}.png")),
+            encode_png_rgba(sz),
+        )?;
+    }
+    std::fs::write(
+        out_dir.join("nestor.ico"),
+        encode_win32_ico(&[16, 24, 32, 48, 64, 256]),
+    )?;
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "macos"), not(debug_assertions)))]
+fn is_system_installed_linux_binary() -> bool {
+    std::env::current_exe()
+        .ok()
+        .is_some_and(|p| p == std::path::Path::new("/usr/bin/nestor"))
+        && std::path::Path::new("/usr/share/applications/nestor.desktop").exists()
+}
+
 #[cfg(all(unix, not(target_os = "macos")))]
 #[allow(dead_code)]
 pub fn ensure_linux_desktop_integration() {
     #[cfg(not(debug_assertions))]
     {
+        if is_system_installed_linux_binary() {
+            return;
+        }
         let Some(data_dir) = resolve_xdg_data_dir() else {
             return;
         };
@@ -570,5 +636,18 @@ mod tests {
         assert_eq!(png[24], 8); // bit depth
         assert_eq!(png[25], 6); // RGBA
         assert!(png.ends_with(b"IEND\xAE\x42\x60\x82"));
+    }
+
+    #[test]
+    fn encode_win32_ico_valid_header_and_entries() {
+        let sizes = [16, 32, 48, 256];
+        let ico = encode_win32_ico(&sizes);
+        assert_eq!(&ico[0..2], &0u16.to_le_bytes()); // reserved
+        assert_eq!(&ico[2..4], &1u16.to_le_bytes()); // ICON type
+        assert_eq!(u16::from_le_bytes([ico[4], ico[5]]) as usize, sizes.len());
+        // Última entrada (256px) usa 0 em largura/altura conforme especificação ICO.
+        let last_entry = 6 + (sizes.len() - 1) * 16;
+        assert_eq!(ico[last_entry], 0);
+        assert_eq!(ico[last_entry + 1], 0);
     }
 }

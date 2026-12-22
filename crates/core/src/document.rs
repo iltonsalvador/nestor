@@ -175,8 +175,97 @@ impl Document {
     /// Verifica se uma subárvore contém algum `RecordId` já existente no documento ou repetido internamente.
     #[must_use]
     pub fn validate_new_subtree_ids(&self, subtree: &RecordSubtree) -> Option<RecordId> {
+        if subtree.children.is_empty() {
+            return self
+                .id_index
+                .contains_key(&subtree.id)
+                .then_some(subtree.id);
+        }
         let mut seen = std::collections::HashSet::new();
         self.find_duplicate_subtree_id(subtree, &mut seen)
+    }
+
+    /// Percorre todos os registros existentes do bloco pai de `child_type` na ordem do documento
+    /// e executa `visit` para cada pai cuja coleção física de `child_type` esteja vazia.
+    ///
+    /// Considera todos os filhos físicos (inclusive ocultos por filtro ou em blocos recolhidos)
+    /// e nunca cria pais intermediários ausentes.
+    fn visit_parents_without_child(
+        &self,
+        child_type: TypeId,
+        mut visit: impl FnMut(RecordId, FieldId),
+    ) {
+        let Some((parent_type, coll_field)) = self.schema.parent_of_type(child_type) else {
+            return;
+        };
+        let mut path_from_root = Vec::new();
+        let mut cur = parent_type;
+        let mut guard = 0usize;
+        while cur != self.schema.root_type {
+            let Some((anc, fid)) = self.schema.parent_of_type(cur) else {
+                return;
+            };
+            path_from_root.push(fid);
+            cur = anc;
+            guard += 1;
+            if guard > self.schema.types.len() {
+                return;
+            }
+        }
+        path_from_root.reverse();
+
+        if path_from_root.is_empty() {
+            for &rid in &self.root_records {
+                if self
+                    .record(rid)
+                    .is_some_and(|r| r.children(coll_field).is_empty())
+                {
+                    visit(rid, coll_field);
+                }
+            }
+            return;
+        }
+
+        let mut current_level: Vec<RecordId> = self.root_records.clone();
+        let mut next_level: Vec<RecordId> = Vec::new();
+        for step_field in path_from_root {
+            next_level.clear();
+            for &rid in &current_level {
+                if let Some(rec) = self.record(rid) {
+                    next_level.extend_from_slice(rec.children(step_field));
+                }
+            }
+            std::mem::swap(&mut current_level, &mut next_level);
+            if current_level.is_empty() {
+                return;
+            }
+        }
+        for rid in current_level {
+            if self
+                .record(rid)
+                .is_some_and(|r| r.children(coll_field).is_empty())
+            {
+                visit(rid, coll_field);
+            }
+        }
+    }
+
+    /// Conta quantos registros pai diretos existentes ainda não possuem nenhum filho de `child_type`.
+    /// Retorna `0` para o bloco raiz ou quando todos os pais já possuem ao menos um filho físico.
+    #[must_use]
+    pub fn count_parents_without_child(&self, child_type: TypeId) -> usize {
+        let mut count = 0usize;
+        self.visit_parents_without_child(child_type, |_, _| count += 1);
+        count
+    }
+
+    /// Coleta `(parent_id, collection_field)` de todos os pais diretos existentes sem filho de `child_type`,
+    /// na ordem do documento.
+    #[must_use]
+    pub fn collect_parents_without_child(&self, child_type: TypeId) -> Vec<(RecordId, FieldId)> {
+        let mut out = Vec::new();
+        self.visit_parents_without_child(child_type, |pid, fid| out.push((pid, fid)));
+        out
     }
 
     fn find_duplicate_subtree_id(

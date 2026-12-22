@@ -647,6 +647,7 @@ impl EditorApp {
             }),
             &op_lbl,
         );
+        self.pending_auto_infer_columns.insert(fid);
         self.focused_header = Some(FocusedHeaderTarget::Column(type_id, fid));
         self.view.selection = Some(Selection::Columns(vec![(type_id, fid)]));
         self.header_rename = Some(HeaderRenameSession {
@@ -1061,6 +1062,9 @@ impl EditorApp {
             .find_field(field_id)
             .is_some_and(|(_, f)| !f.is_calculated())
             && self.document.column_has_any_data(field_id);
+        let missing_children_count = self
+            .document
+            .count_parents_without_child(target.context_type());
 
         self.formula_edit = Some(FormulaEditSession {
             target,
@@ -1069,6 +1073,8 @@ impl EditorApp {
             apply_whole_column: default_whole_col,
             keep_existing_as_overrides: true,
             show_keep_overrides_option,
+            create_missing_children: false,
+            missing_children_count,
             error: None,
             request_focus: true,
             set_cursor_to: Some(cursor_byte),
@@ -1184,6 +1190,19 @@ impl EditorApp {
                     }));
                 }
             }
+            if session.create_missing_children {
+                for (parent_id, collection_field) in
+                    self.document.collect_parents_without_child(type_id)
+                {
+                    let new_id = RecordId::new();
+                    ops.push(Operation::Data(DataOp::InsertChildRecord {
+                        parent_id,
+                        collection_field,
+                        record: RecordSubtree::new_empty(new_id, type_id),
+                        index: 0,
+                    }));
+                }
+            }
             let lbl = self.t().formulas.op_set_formula.clone();
             if ops.len() == 1 {
                 self.apply_op(ops.into_iter().next().unwrap(), &lbl);
@@ -1212,6 +1231,33 @@ impl EditorApp {
         if let Some(GridTarget::Cell(addr)) = self.active_target {
             self.sync_address_bar_from_cell(addr);
         }
+    }
+
+    /// Cria um registro filho vazio em cada pai direto existente que ainda não possui filho
+    /// de `child_type` (operação única e isolada no histórico de Desfazer).
+    pub fn create_missing_children_for_type(&mut self, child_type: TypeId) -> usize {
+        let parents = self.document.collect_parents_without_child(child_type);
+        let count = parents.len();
+        if count == 0 {
+            return 0;
+        }
+        let mut ops = Vec::with_capacity(count);
+        for (parent_id, collection_field) in parents {
+            let new_id = RecordId::new();
+            ops.push(Operation::Data(DataOp::InsertChildRecord {
+                parent_id,
+                collection_field,
+                record: RecordSubtree::new_empty(new_id, child_type),
+                index: 0,
+            }));
+        }
+        let lbl = self.t().formulas.op_create_missing_children.clone();
+        if ops.len() == 1 {
+            self.apply_op(ops.into_iter().next().unwrap(), &lbl);
+        } else {
+            self.apply_op(Operation::Batch(ops), &lbl);
+        }
+        count
     }
 
     pub fn insert_formula_header_reference(

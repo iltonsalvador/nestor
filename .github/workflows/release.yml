@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.1.0). Leave empty for a dry-run build without creating a GitHub Release.'
+        description: 'Release tag (e.g. v0.4.0). Leave empty for a dry-run build without creating a GitHub Release.'
         required: false
         type: string
         default: ''
@@ -150,7 +150,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libx11-dev libxcb1-dev libxcursor-dev libxrandr-dev libxi-dev libwayland-dev libxkbcommon-dev pkg-config
+          sudo apt-get install -y libx11-dev libxcb1-dev libxcursor-dev libxrandr-dev libxi-dev libwayland-dev libxkbcommon-dev pkg-config dpkg
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -159,10 +159,21 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --package nestor --target ${{ matrix.target }}
 
-      - name: Package Linux archive
+      - name: Inspect Linux shared library dependencies
         if: runner.os == 'Linux'
         shell: bash
         env:
+          TARGET: ${{ matrix.target }}
+          BIN_NAME: ${{ matrix.bin_name }}
+        run: |
+          set -euo pipefail
+          readelf -d "target/${TARGET}/release/${BIN_NAME}" | grep NEEDED || true
+
+      - name: Package Linux portable archive and Debian (.deb) installer
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
           LABEL: ${{ needs.verify.outputs.label }}
           TARGET: ${{ matrix.target }}
           BIN_NAME: ${{ matrix.bin_name }}
@@ -177,24 +188,58 @@ jobs:
           tar -czf "dist/${ARCHIVE}" -C staging "${STAGE_NAME}"
           (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
 
-      - name: Package Windows archive
+          chmod +x packaging/debian/build-deb.sh
+          ./packaging/debian/build-deb.sh "target/${TARGET}/release/${BIN_NAME}" "${VERSION}" dist amd64
+          dpkg-deb --info "dist/nestor_${VERSION}_amd64.deb"
+          dpkg-deb --contents "dist/nestor_${VERSION}_amd64.deb"
+
+      - name: Package Windows portable archive and Inno Setup (.exe) installer
         if: runner.os == 'Windows'
         shell: pwsh
         env:
+          VERSION: ${{ needs.verify.outputs.version }}
           LABEL: ${{ needs.verify.outputs.label }}
           TARGET: ${{ matrix.target }}
           BIN_NAME: ${{ matrix.bin_name }}
         run: |
           $ErrorActionPreference = "Stop"
+          $binPath = (Resolve-Path "target\$env:TARGET\release\$env:BIN_NAME").Path
           $stageName = "nestor-$env:LABEL-$env:TARGET"
           $archive = "$stageName.zip"
           $stageDir = Join-Path "staging" $stageName
-          New-Item -ItemType Directory -Force -Path $stageDir, "dist" | Out-Null
-          Copy-Item "target\$env:TARGET\release\$env:BIN_NAME" (Join-Path $stageDir $env:BIN_NAME)
+          $iconDir = Join-Path "staging" "icons"
+          New-Item -ItemType Directory -Force -Path $stageDir, $iconDir, "dist" | Out-Null
+
+          # Portable ZIP
+          Copy-Item $binPath (Join-Path $stageDir $env:BIN_NAME)
           Copy-Item "LICENSE", "README.md" $stageDir
           Compress-Archive -Path $stageDir -DestinationPath (Join-Path "dist" $archive) -Force
           $hash = (Get-FileHash -Path (Join-Path "dist" $archive) -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $archive" | Out-File -FilePath (Join-Path "dist" "$archive.sha256") -Encoding ascii -NoNewline
+
+          # Export official icon (.ico) and compile Inno Setup installer
+          & $binPath --export-icons $iconDir
+          $iconPath = (Resolve-Path (Join-Path $iconDir "nestor.ico")).Path
+          $distAbs = (Resolve-Path "dist").Path
+          $setupBase = "nestor-$env:LABEL-x86_64-windows-setup"
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $isccPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          } else {
+            $isccPath = $iscc.Source
+          }
+          & $isccPath `
+            "/DAppVersion=$env:VERSION" `
+            "/DBinPath=$binPath" `
+            "/DIconPath=$iconPath" `
+            "/DOutputDir=$distAbs" `
+            "/DOutputBaseFilename=$setupBase" `
+            "packaging\windows\nestor.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $setupFile = "$setupBase.exe"
+          $setupHash = (Get-FileHash -Path (Join-Path "dist" $setupFile) -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$setupHash  $setupFile" | Out-File -FilePath (Join-Path "dist" "$setupFile.sha256") -Encoding ascii -NoNewline
 
       - name: Upload release artifact
         uses: actions/upload-artifact@v7
@@ -233,5 +278,7 @@ jobs:
           generate_release_notes: true
           files: |
             dist/*.tar.gz
+            dist/*.deb
             dist/*.zip
+            dist/*-setup.exe
             dist/SHA256SUMS.txt

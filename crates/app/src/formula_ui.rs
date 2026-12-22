@@ -64,6 +64,8 @@ pub struct FormulaEditSession {
     pub apply_whole_column: bool,
     pub keep_existing_as_overrides: bool,
     pub show_keep_overrides_option: bool,
+    pub create_missing_children: bool,
+    pub missing_children_count: usize,
     pub error: Option<FormulaCompileError>,
     pub request_focus: bool,
     pub set_cursor_to: Option<usize>,

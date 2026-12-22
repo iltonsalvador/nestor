@@ -81,7 +81,23 @@ pub fn draw_status_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(&app.status_message).size(pal.fonts.small));
+                if app.is_saving() {
+                    ui.label(
+                        egui::RichText::new(&t.messages.saving_in_progress)
+                            .size(pal.fonts.small)
+                            .strong()
+                            .color(pal.accent),
+                    );
+                } else if app.is_opening() {
+                    ui.label(
+                        egui::RichText::new(&t.messages.opening_in_progress)
+                            .size(pal.fonts.small)
+                            .strong()
+                            .color(pal.accent),
+                    );
+                } else {
+                    ui.label(egui::RichText::new(&app.status_message).size(pal.fonts.small));
+                }
                 ui.separator();
 
                 let addr_str = if let Some(Selection::AllVisible) = &app.view.selection {

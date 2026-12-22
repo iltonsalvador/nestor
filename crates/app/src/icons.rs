@@ -94,6 +94,15 @@ pub enum Icon {
     CheckboxUnchecked,
     Clock,
     Fx,
+    ConditionalFormat,
+    ChartGantt,
+    FontGrow,
+    FontShrink,
+    TextBold,
+    TextItalic,
+    TextUnderline,
+    TextUnderlineDouble,
+    TextStrikethrough,
 }
 
 #[inline]
@@ -776,5 +785,377 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.line_segment([pt(r, 0.54, 0.52), pt(r, 0.84, 0.82)], thin);
             painter.line_segment([pt(r, 0.84, 0.52), pt(r, 0.54, 0.82)], thin);
         }
+        Icon::ConditionalFormat => {
+            // Grade 3x2 com barra colorida e semáforo vetorial
+            let frame = Rect::from_min_max(pt(r, 0.12, 0.16), pt(r, 0.88, 0.84));
+            painter.rect_stroke(frame, CornerRadius::same(2), thin, StrokeKind::Middle);
+            let bar1 = Rect::from_min_max(pt(r, 0.18, 0.24), pt(r, 0.78, 0.38));
+            painter.rect_filled(bar1, CornerRadius::same(1), Color32::from_rgb(76, 175, 80));
+            let bar2 = Rect::from_min_max(pt(r, 0.18, 0.44), pt(r, 0.62, 0.58));
+            painter.rect_filled(bar2, CornerRadius::same(1), Color32::from_rgb(245, 176, 40));
+            let bar3 = Rect::from_min_max(pt(r, 0.18, 0.64), pt(r, 0.46, 0.78));
+            painter.rect_filled(bar3, CornerRadius::same(1), Color32::from_rgb(220, 68, 68));
+        }
+        Icon::ChartGantt => {
+            // Barras escalonadas de Gantt (azul realizado, laranja restante, cinza 0%)
+            let blue = Color32::from_rgb(45, 125, 210);
+            let orange = Color32::from_rgb(235, 138, 45);
+            let gray = Color32::from_rgb(150, 158, 168);
+            painter.rect_filled(
+                Rect::from_min_max(pt(r, 0.12, 0.20), pt(r, 0.50, 0.34)),
+                CornerRadius::same(2),
+                blue,
+            );
+            painter.rect_filled(
+                Rect::from_min_max(pt(r, 0.50, 0.20), pt(r, 0.66, 0.34)),
+                CornerRadius::same(2),
+                orange,
+            );
+            painter.rect_filled(
+                Rect::from_min_max(pt(r, 0.30, 0.44), pt(r, 0.62, 0.58)),
+                CornerRadius::same(2),
+                blue,
+            );
+            painter.rect_filled(
+                Rect::from_min_max(pt(r, 0.62, 0.44), pt(r, 0.88, 0.58)),
+                CornerRadius::same(2),
+                orange,
+            );
+            painter.rect_filled(
+                Rect::from_min_max(pt(r, 0.44, 0.68), pt(r, 0.84, 0.82)),
+                CornerRadius::same(2),
+                gray,
+            );
+        }
+        Icon::FontGrow => {
+            // Letra A + seta para cima
+            painter.add(Shape::line(
+                vec![pt(r, 0.14, 0.82), pt(r, 0.38, 0.24), pt(r, 0.62, 0.82)],
+                stroke,
+            ));
+            painter.line_segment([pt(r, 0.23, 0.62), pt(r, 0.53, 0.62)], thin);
+            painter.add(Shape::line(
+                vec![pt(r, 0.66, 0.36), pt(r, 0.78, 0.20), pt(r, 0.90, 0.36)],
+                thin,
+            ));
+        }
+        Icon::FontShrink => {
+            // Letra A + seta para baixo
+            painter.add(Shape::line(
+                vec![pt(r, 0.16, 0.82), pt(r, 0.38, 0.30), pt(r, 0.60, 0.82)],
+                stroke,
+            ));
+            painter.line_segment([pt(r, 0.24, 0.64), pt(r, 0.52, 0.64)], thin);
+            painter.add(Shape::line(
+                vec![pt(r, 0.66, 0.26), pt(r, 0.78, 0.42), pt(r, 0.90, 0.26)],
+                thin,
+            ));
+        }
+        Icon::TextBold => {
+            // Letra B vetorial encorpada (nítida em qualquer DPI)
+            let heavy = Stroke::new((sw * 1.45).clamp(1.8, 3.0), color);
+            painter.line_segment([pt(r, 0.28, 0.18), pt(r, 0.28, 0.82)], heavy);
+            painter.add(Shape::line(
+                vec![
+                    pt(r, 0.28, 0.18),
+                    pt(r, 0.56, 0.18),
+                    pt(r, 0.68, 0.25),
+                    pt(r, 0.68, 0.39),
+                    pt(r, 0.56, 0.48),
+                    pt(r, 0.28, 0.48),
+                ],
+                heavy,
+            ));
+            painter.add(Shape::line(
+                vec![
+                    pt(r, 0.28, 0.48),
+                    pt(r, 0.60, 0.48),
+                    pt(r, 0.74, 0.57),
+                    pt(r, 0.74, 0.73),
+                    pt(r, 0.60, 0.82),
+                    pt(r, 0.28, 0.82),
+                ],
+                heavy,
+            ));
+        }
+        Icon::TextItalic => {
+            // Letra I inclinada com serifas horizontais
+            painter.line_segment([pt(r, 0.38, 0.18), pt(r, 0.74, 0.18)], stroke);
+            painter.line_segment([pt(r, 0.58, 0.18), pt(r, 0.42, 0.82)], stroke);
+            painter.line_segment([pt(r, 0.26, 0.82), pt(r, 0.62, 0.82)], stroke);
+        }
+        Icon::TextUnderline => {
+            // Letra U vetorial + traço horizontal inferior simples
+            painter.add(Shape::line(
+                vec![
+                    pt(r, 0.28, 0.16),
+                    pt(r, 0.28, 0.52),
+                    pt(r, 0.38, 0.66),
+                    pt(r, 0.62, 0.66),
+                    pt(r, 0.72, 0.52),
+                    pt(r, 0.72, 0.16),
+                ],
+                stroke,
+            ));
+            painter.line_segment([pt(r, 0.20, 0.84), pt(r, 0.80, 0.84)], stroke);
+        }
+        Icon::TextUnderlineDouble => {
+            // Letra U vetorial + dois traços horizontais inferiores nítidos
+            painter.add(Shape::line(
+                vec![
+                    pt(r, 0.28, 0.12),
+                    pt(r, 0.28, 0.44),
+                    pt(r, 0.38, 0.56),
+                    pt(r, 0.62, 0.56),
+                    pt(r, 0.72, 0.44),
+                    pt(r, 0.72, 0.12),
+                ],
+                stroke,
+            ));
+            painter.line_segment([pt(r, 0.18, 0.72), pt(r, 0.82, 0.72)], thin);
+            painter.line_segment([pt(r, 0.18, 0.88), pt(r, 0.82, 0.88)], thin);
+        }
+        Icon::TextStrikethrough => {
+            // Letra S vetorial + linha horizontal central contínua
+            painter.add(Shape::line(
+                vec![
+                    pt(r, 0.68, 0.22),
+                    pt(r, 0.54, 0.16),
+                    pt(r, 0.36, 0.18),
+                    pt(r, 0.30, 0.30),
+                    pt(r, 0.38, 0.44),
+                    pt(r, 0.62, 0.56),
+                    pt(r, 0.70, 0.68),
+                    pt(r, 0.62, 0.82),
+                    pt(r, 0.42, 0.84),
+                    pt(r, 0.28, 0.76),
+                ],
+                thin,
+            ));
+            painter.line_segment([pt(r, 0.14, 0.50), pt(r, 0.86, 0.50)], stroke);
+        }
+    }
+}
+
+/// Desenha vetorialmente um ícone de conjunto de formatação condicional (`0.4.0`),
+/// garantindo nitidez em qualquer DPI sem depender de glifos de fonte/emoji do sistema.
+pub fn draw_conditional_icon(
+    painter: &Painter,
+    rect: Rect,
+    style: nestor_core::IconSetStyle,
+    level: usize,
+) {
+    use nestor_core::IconSetStyle;
+
+    let side = rect.width().min(rect.height()).max(8.0);
+    let r = Rect::from_center_size(rect.center(), vec2(side, side));
+    let green = Color32::from_rgb(46, 160, 67);
+    let lime = Color32::from_rgb(132, 189, 58);
+    let yellow = Color32::from_rgb(235, 179, 25);
+    let orange = Color32::from_rgb(235, 120, 35);
+    let red = Color32::from_rgb(218, 54, 51);
+    let dark = Color32::from_rgb(55, 65, 81);
+    let muted = Color32::from_rgb(165, 172, 182);
+    let blue = Color32::from_rgb(56, 139, 224);
+
+    match style {
+        IconSetStyle::TrafficLights3 => {
+            let c = match level {
+                0 => red,
+                1 => yellow,
+                _ => green,
+            };
+            painter.circle_filled(r.center(), side * 0.38, c);
+        }
+        IconSetStyle::TrafficLights3Rimmed => {
+            let c = match level {
+                0 => red,
+                1 => yellow,
+                _ => green,
+            };
+            painter.circle_filled(r.center(), side * 0.44, Color32::from_rgb(60, 65, 72));
+            painter.circle_filled(r.center(), side * 0.34, c);
+        }
+        IconSetStyle::TrafficLights4 => {
+            let c = match level {
+                0 => dark,
+                1 => red,
+                2 => yellow,
+                _ => green,
+            };
+            painter.circle_filled(r.center(), side * 0.38, c);
+        }
+        IconSetStyle::Arrows3 => match level {
+            0 => draw_dir_arrow(painter, r, 0.0, 1.0, red),
+            1 => draw_dir_arrow(painter, r, 1.0, 0.0, yellow),
+            _ => draw_dir_arrow(painter, r, 0.0, -1.0, green),
+        },
+        IconSetStyle::Arrows4 => match level {
+            0 => draw_dir_arrow(painter, r, 0.0, 1.0, red),
+            1 => draw_dir_arrow(painter, r, 0.72, 0.72, orange),
+            2 => draw_dir_arrow(painter, r, 0.72, -0.72, lime),
+            _ => draw_dir_arrow(painter, r, 0.0, -1.0, green),
+        },
+        IconSetStyle::Arrows5 => match level {
+            0 => draw_dir_arrow(painter, r, 0.0, 1.0, red),
+            1 => draw_dir_arrow(painter, r, 0.72, 0.72, orange),
+            2 => draw_dir_arrow(painter, r, 1.0, 0.0, yellow),
+            3 => draw_dir_arrow(painter, r, 0.72, -0.72, lime),
+            _ => draw_dir_arrow(painter, r, 0.0, -1.0, green),
+        },
+        IconSetStyle::Symbols3 => {
+            let (bg, fg) = match level {
+                0 => (red, Color32::WHITE),
+                1 => (yellow, Color32::from_rgb(40, 32, 8)),
+                _ => (green, Color32::WHITE),
+            };
+            painter.circle_filled(r.center(), side * 0.42, bg);
+            let s = Stroke::new((side * 0.13).clamp(1.2, 2.2), fg);
+            match level {
+                0 => {
+                    painter.line_segment([pt(r, 0.34, 0.34), pt(r, 0.66, 0.66)], s);
+                    painter.line_segment([pt(r, 0.66, 0.34), pt(r, 0.34, 0.66)], s);
+                }
+                1 => {
+                    painter.line_segment([pt(r, 0.50, 0.28), pt(r, 0.50, 0.56)], s);
+                    painter.circle_filled(pt(r, 0.50, 0.71), (side * 0.07).max(1.1), fg);
+                }
+                _ => {
+                    painter.add(Shape::line(
+                        vec![pt(r, 0.30, 0.52), pt(r, 0.44, 0.67), pt(r, 0.72, 0.34)],
+                        s,
+                    ));
+                }
+            }
+        }
+        IconSetStyle::Flags3 => {
+            let c = match level {
+                0 => red,
+                1 => yellow,
+                _ => green,
+            };
+            let pole = Stroke::new((side * 0.11).clamp(1.1, 1.8), dark);
+            painter.line_segment([pt(r, 0.28, 0.16), pt(r, 0.28, 0.86)], pole);
+            let poly = vec![pt(r, 0.32, 0.18), pt(r, 0.84, 0.34), pt(r, 0.32, 0.54)];
+            painter.add(Shape::convex_polygon(poly, c, Stroke::NONE));
+        }
+        IconSetStyle::Stars3 => {
+            let gold = Color32::from_rgb(240, 180, 24);
+            let rim = Stroke::new(1.0_f32, Color32::from_rgb(160, 120, 20));
+            let pts = star_polygon(r.center(), side * 0.44, side * 0.19);
+            match level {
+                0 => {
+                    painter.add(Shape::closed_line(pts, Stroke::new(1.1_f32, muted)));
+                }
+                1 => {
+                    // Meia estrela preenchida à esquerda + contorno completo
+                    let left_clip =
+                        Rect::from_min_max(r.left_top(), pos2(r.center().x, r.bottom()));
+                    let lp = painter.with_clip_rect(left_clip);
+                    draw_filled_star(&lp, r.center(), side * 0.44, side * 0.19, gold);
+                    painter.add(Shape::closed_line(pts, rim));
+                }
+                _ => {
+                    draw_filled_star(painter, r.center(), side * 0.44, side * 0.19, gold);
+                    painter.add(Shape::closed_line(pts, rim));
+                }
+            }
+        }
+        IconSetStyle::Ratings4 => {
+            let active = (level + 1).min(4);
+            for i in 0..4usize {
+                let x0 = 0.12 + (i as f32) * 0.21;
+                let x1 = x0 + 0.15;
+                let top = 0.70 - (i as f32) * 0.17;
+                let bar = Rect::from_min_max(pt(r, x0, top), pt(r, x1, 0.86));
+                let c = if i < active {
+                    blue
+                } else {
+                    muted.linear_multiply(0.45)
+                };
+                painter.rect_filled(bar, CornerRadius::same(1), c);
+            }
+        }
+        IconSetStyle::Quarters5 => {
+            let rad = side * 0.40;
+            let c = r.center();
+            painter.circle_filled(c, rad, Color32::from_rgba_unmultiplied(255, 255, 255, 220));
+            let quads = level.min(4);
+            if quads == 4 {
+                painter.circle_filled(c, rad, dark);
+            } else if quads > 0 {
+                // Desenha setor circular de -90° em sentido horário (quads * 90°)
+                let steps = quads * 8;
+                let mut fan = Vec::with_capacity(steps + 2);
+                fan.push(c);
+                for s in 0..=steps {
+                    let ang = -std::f32::consts::FRAC_PI_2
+                        + (s as f32 / (steps as f32))
+                            * (quads as f32 * std::f32::consts::FRAC_PI_2);
+                    fan.push(pos2(c.x + rad * ang.cos(), c.y + rad * ang.sin()));
+                }
+                for i in 1..fan.len() - 1 {
+                    painter.add(Shape::convex_polygon(
+                        vec![c, fan[i], fan[i + 1]],
+                        dark,
+                        Stroke::NONE,
+                    ));
+                }
+            }
+            painter.circle_stroke(c, rad, Stroke::new(1.1_f32, dark));
+        }
+    }
+}
+
+fn draw_dir_arrow(painter: &Painter, r: Rect, dx: f32, dy: f32, color: Color32) {
+    let len = (dx * dx + dy * dy).sqrt().max(0.001);
+    let ux = dx / len;
+    let uy = dy / len;
+    let px = -uy;
+    let py = ux;
+    let side = r.width().min(r.height());
+    let c = r.center();
+    let tip = pos2(c.x + ux * side * 0.36, c.y + uy * side * 0.36);
+    let tail = pos2(c.x - ux * side * 0.34, c.y - uy * side * 0.34);
+    let head_base = pos2(c.x + ux * side * 0.04, c.y + uy * side * 0.04);
+    let wing_l = pos2(
+        head_base.x + px * side * 0.28,
+        head_base.y + py * side * 0.28,
+    );
+    let wing_r = pos2(
+        head_base.x - px * side * 0.28,
+        head_base.y - py * side * 0.28,
+    );
+    painter.line_segment(
+        [tail, head_base],
+        Stroke::new((side * 0.18).clamp(1.6, 2.8), color),
+    );
+    painter.add(Shape::convex_polygon(
+        vec![tip, wing_l, wing_r],
+        color,
+        Stroke::NONE,
+    ));
+}
+
+fn star_polygon(center: Pos2, r_outer: f32, r_inner: f32) -> Vec<Pos2> {
+    let mut pts = Vec::with_capacity(10);
+    for i in 0..10 {
+        let ang = -std::f32::consts::FRAC_PI_2 + (i as f32) * std::f32::consts::PI / 5.0;
+        let rad = if i % 2 == 0 { r_outer } else { r_inner };
+        pts.push(pos2(center.x + rad * ang.cos(), center.y + rad * ang.sin()));
+    }
+    pts
+}
+
+fn draw_filled_star(painter: &Painter, center: Pos2, r_outer: f32, r_inner: f32, color: Color32) {
+    let pts = star_polygon(center, r_outer, r_inner);
+    for i in 0..10 {
+        let a = pts[i];
+        let b = pts[(i + 1) % 10];
+        painter.add(Shape::convex_polygon(
+            vec![center, a, b],
+            color,
+            Stroke::NONE,
+        ));
     }
 }

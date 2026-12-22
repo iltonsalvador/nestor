@@ -1,0 +1,20 @@
+[Desktop Entry]
+Type=Application
+Name=Nestor
+GenericName=Nested Data Editor
+GenericName[pt_BR]=Editor de Dados Aninhados
+GenericName[es]=Editor de Datos Anidados
+GenericName[fr]=Éditeur de Données Imbriquées
+GenericName[zh_CN]=嵌套数据编辑器
+Comment=Spreadsheet-like editor for hierarchical nested data (.eda)
+Comment[pt_BR]=Editor em grade para dados hierárquicos aninhados (.eda)
+Comment[es]=Editor en cuadrícula para datos jerárquicos anidados (.eda)
+Comment[fr]=Éditeur tabulaire pour données hiérarchiques imbriquées (.eda)
+Comment[zh_CN]=用于层级嵌套数据的电子表格编辑器 (.eda)
+Exec=/usr/bin/nestor %f
+Icon=nestor
+Terminal=false
+Categories=Office;Spreadsheet;Utility;
+MimeType=application/x-nestor-eda;
+StartupWMClass=nestor
+StartupNotify=true

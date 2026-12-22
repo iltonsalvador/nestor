@@ -29,6 +29,7 @@
 *.eda
 *.eda.lock
 *.eda.recovery
+*.eda.recovery.oplog
 *.eda.tmp
 *.eda.bak
 
@@ -46,7 +47,9 @@ Thumbs.db
 
 # Tools
 rust-code-analysis-cli
+/analise/
 
 # Scripts
 *.py
 *.sh
+!/packaging/**/*.sh

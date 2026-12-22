@@ -57,6 +57,7 @@ pub(super) fn draw_column_config_popover(ctx: &egui::Context, app: &mut EditorAp
                             && sk != current_kind
                         {
                             let lbl = t.messages.op_change_col_type.clone();
+                            app.pending_auto_infer_columns.remove(&st.field_id);
                             app.apply_op(
                                 Operation::Schema(SchemaOp::ChangeFieldKind {
                                     type_id: st.type_id,
@@ -69,6 +70,10 @@ pub(super) fn draw_column_config_popover(ctx: &egui::Context, app: &mut EditorAp
                         }
                     }
                 });
+                if secondary_button(ui, &t.context_menu.interpret_column, pal).clicked() {
+                    app.interpret_column_type_and_format(st.type_id, st.field_id);
+                    keep_open = false;
+                }
 
                 menu_separator(ui, pal);
                 ui.label(egui::RichText::new(&t.dialogs.col_cfg_align).size(pal.fonts.small));
@@ -566,54 +571,47 @@ pub(super) fn draw_active_dialog(ctx: &egui::Context, app: &mut EditorApp, pal: 
                 app.confirm_csv_export(*selected_type, *delimiter, *only_visible);
             }
         }
-        ActiveDialog::PasteConfirmExtra {
-            start_cell,
-            matrix,
-            extra_rows,
+        ActiveDialog::PasteValidationConflict {
+            source,
+            target_selection,
+            mode,
+            issues,
+            valid_count,
         } => {
-            egui::Window::new(&t.dialogs.paste_extra_title)
+            let mut paste_valid = false;
+            egui::Window::new(&t.clipboard.conflict_title)
                 .collapsible(false)
-                .resizable(false)
+                .resizable(true)
+                .default_width(420.0)
                 .show(ctx, |ui| {
-                    ui.label(fmt1(&t.dialogs.paste_extra_prompt, *extra_rows));
+                    ui.label(fmt1(&t.clipboard.conflict_intro, issues.len()));
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(210.0)
+                        .show(ui, |ui| {
+                            for issue in issues.iter().take(100) {
+                                let kind_lbl = app.scalar_kind_label(issue.expected_kind);
+                                ui.label(format!(
+                                    "• {} — \"{}\" → {}",
+                                    issue.column_name, issue.raw_value, kind_lbl
+                                ));
+                            }
+                        });
+                    ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button(&t.dialogs.paste_extra_yes).clicked() {
-                            if let Some(plan) = build_paste_batch(
-                                &app.document,
-                                &app.view_cache,
-                                *start_cell,
-                                matrix,
-                                true,
-                            ) {
-                                app.apply_op(
-                                    Operation::Batch(plan.operations),
-                                    &t.messages.op_paste_tsv,
-                                );
-                            }
+                        let valid_lbl = fmt1(&t.clipboard.conflict_paste_valid, *valid_count);
+                        if *valid_count > 0 && primary_green_button(ui, &valid_lbl, pal).clicked() {
+                            paste_valid = true;
                             keep = false;
                         }
-                        if ui.button(&t.dialogs.paste_extra_only_existing).clicked() {
-                            if let Some(plan) = build_paste_batch(
-                                &app.document,
-                                &app.view_cache,
-                                *start_cell,
-                                matrix,
-                                false,
-                            ) {
-                                if !plan.operations.is_empty() {
-                                    app.apply_op(
-                                        Operation::Batch(plan.operations),
-                                        &t.messages.op_paste_tsv,
-                                    );
-                                }
-                            }
-                            keep = false;
-                        }
-                        if ui.button(&t.dialogs.cancel_btn).clicked() {
+                        if secondary_button(ui, &t.dialogs.cancel_btn, pal).clicked() {
                             keep = false;
                         }
                     });
                 });
+            if paste_valid {
+                app.confirm_paste_valid_only((**source).clone(), target_selection.clone(), *mode);
+            }
         }
         ActiveDialog::RecoveryPrompt { path } => {
             egui::Window::new(&t.dialogs.recovery_title)

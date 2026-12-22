@@ -22,6 +22,8 @@
 //! fórmulas `*VISÍVEIS` respeitem os filtros ativos (`docs/04-grade-layout-e-desempenho.md`).
 
 use crate::aggregate::{AdditiveAggAccum, AggKind, AggResult, AggStream};
+use crate::charts::GanttScaleCache;
+use crate::conditional::ConditionalCache;
 use crate::filter::{distinct_key, CompiledColumnFilter};
 use crate::sort::{cmp_records_direct, sort_record_ids_direct, sort_record_ids_with};
 use crate::{ViewHashMap, ViewHashSet, ViewState};
@@ -253,6 +255,10 @@ pub struct ViewCache {
     active_filter_types: HashSet<TypeId>,
     /// Cache incremental de avaliação de fórmulas e índice hash O(1).
     pub eval_cache: EvalCache,
+    /// Cache incremental de estatísticas e ASTs de formatação condicional (`0.4.0`).
+    pub(crate) conditional_cache: RwLock<ConditionalCache>,
+    /// Cache de escalas horizontais de gráficos Gantt por `(ChartId, Option<parent_id>)`.
+    pub(crate) gantt_cache: RwLock<GanttScaleCache>,
     /// Contador de recálculos do total geral (instrumentação para testes `[D03]`).
     #[cfg(test)]
     pub grand_total_recompute_count: usize,
@@ -262,6 +268,16 @@ impl Clone for ViewCache {
     fn clone(&self) -> Self {
         let distinct = self
             .distinct_cache
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let conditional = self
+            .conditional_cache
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let gantt = self
+            .gantt_cache
             .read()
             .map(|g| g.clone())
             .unwrap_or_default();
@@ -279,6 +295,8 @@ impl Clone for ViewCache {
             distinct_cache: RwLock::new(distinct),
             active_filter_types: self.active_filter_types.clone(),
             eval_cache: self.eval_cache.clone(),
+            conditional_cache: RwLock::new(conditional),
+            gantt_cache: RwLock::new(gantt),
             #[cfg(test)]
             grand_total_recompute_count: self.grand_total_recompute_count,
         }
@@ -543,6 +561,12 @@ impl ViewCache {
         if let Ok(mut guard) = self.distinct_cache.write() {
             guard.clear();
         }
+        if let Ok(mut guard) = self.conditional_cache.write() {
+            guard.clear_all();
+        }
+        if let Ok(mut guard) = self.gantt_cache.write() {
+            guard.clear();
+        }
     }
 
     fn any_subtree_needs_traversal(&self, doc: &Document, view: &ViewState) -> bool {
@@ -559,7 +583,12 @@ impl ViewCache {
         view: &ViewState,
         inv: &ChangeInvalidation,
     ) -> ViewChangeReport {
-        if inv.full_rebuild || inv.schema_changed {
+        if inv.full_rebuild
+            || inv.schema_changed
+            || inv.touched_collections.len() > 256
+            || inv.inserted_records.len() > 256
+            || inv.removed_records.len() > 256
+        {
             self.rebuild(doc, view);
             return ViewChangeReport {
                 roots_changed: true,
@@ -569,7 +598,9 @@ impl ViewCache {
             };
         }
 
-        self.clear_distinct_cache();
+        if let Ok(mut guard) = self.distinct_cache.write() {
+            guard.clear();
+        }
         let mut report = ViewChangeReport::default();
 
         let calc_affected = self.eval_cache.invalidate_on_change(doc, inv);
@@ -577,6 +608,21 @@ impl ViewCache {
         for fid in calc_affected {
             if !all_touched_fields.contains(&fid) {
                 all_touched_fields.push(fid);
+            }
+        }
+        if let Ok(mut guard) = self.conditional_cache.write() {
+            if !inv.inserted_records.is_empty()
+                || !inv.removed_records.is_empty()
+                || !inv.touched_collections.is_empty()
+            {
+                guard.clear_stats();
+            } else {
+                guard.invalidate_fields(&all_touched_fields);
+            }
+        }
+        if !doc.schema.charts.is_empty() {
+            if let Ok(mut guard) = self.gantt_cache.write() {
+                guard.clear();
             }
         }
 

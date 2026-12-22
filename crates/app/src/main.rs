@@ -25,6 +25,8 @@ mod about;
 mod address_bar;
 mod app_icon;
 mod bench;
+mod charts;
+mod clipboard;
 mod excel_ui;
 mod fonts;
 mod formula_ui;
@@ -225,6 +227,7 @@ impl eframe::App for NestorApplication {
 }
 
 pub(crate) fn render_app_panels(ctx: &egui::Context, app: &mut EditorApp) {
+    let rev_before = app.doc_revision;
     let pal = app.palette(ctx);
 
     egui::TopBottomPanel::top("ribbon_panel")
@@ -243,6 +246,9 @@ pub(crate) fn render_app_panels(ctx: &egui::Context, app: &mut EditorApp) {
             status_bar::draw_status_bar(ui, app, &pal);
         });
 
+    popovers::draw_conditional_side_panel(ctx, app, &pal);
+    charts::draw_charts_side_panel(ctx, app, &pal);
+
     egui::CentralPanel::default()
         .frame(egui::Frame::new().fill(pal.band_even))
         .show(ctx, |ui| {
@@ -253,6 +259,17 @@ pub(crate) fn render_app_panels(ctx: &egui::Context, app: &mut EditorApp) {
     about::draw_about_window(ctx, app, &pal);
     let t = app.t();
     gallery::draw_component_gallery(ctx, &mut app.show_dev_gallery, t, &pal);
+
+    if let Some(txt) = app.pending_os_clipboard_text.take() {
+        ctx.copy_text(txt);
+    }
+
+    // Se qualquer edição, colagem, Undo/Redo ou ajuste de gráfico mutou o documento
+    // durante este quadro (após a grade/Gantt já terem sido pintados), agenda um
+    // único repaint imediato sem gerar quadros ociosos em repouso.
+    if app.doc_revision != rev_before {
+        ctx.request_repaint();
+    }
 }
 
 fn handle_window_resize_handles(ctx: &egui::Context) {
@@ -329,6 +346,17 @@ fn resolve_cli_locale(args: &[String]) -> Locale {
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--export-icons") {
+        let Some(out_dir) = args.get(pos + 1) else {
+            eprintln!("uso: nestor --export-icons <diretorio>");
+            std::process::exit(2);
+        };
+        if let Err(err) = app_icon::export_packaging_icons(std::path::Path::new(out_dir)) {
+            eprintln!("erro ao exportar ícones: {err}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!(
             "{} {} - {}",
@@ -895,5 +923,127 @@ mod tests {
 
         let _ = std::fs::remove_file(doc_path);
         let _ = std::fs::remove_file(xl_path);
+    }
+
+    #[test]
+    fn headless_ui_renders_full_font_and_conditional_formatting_with_auto_row_height() {
+        use nestor_core::{
+            CellAddress, ColorRgba, ColorScaleStop, ConditionalFormatRule, ConditionalRuleKind,
+            DataBarFill, Decimal, Format, HighlightCondition, IconSetStyle, TextScript,
+            ThresholdValue, UnderlineStyle,
+        };
+        use nestor_view::Selection;
+
+        let (doc, ids) = nestor_core::synthetic::build_demo_document();
+        let mut app = EditorApp::new_headless_bench(Locale::PtBr);
+        app.document = std::sync::Arc::new(doc);
+        app.view = nestor_view::ViewState::new();
+        app.view_cache = nestor_view::ViewCache::build(&app.document, &app.view);
+        app.layout = nestor_layout::LayoutEngine::build(&app.document, &app.view, &app.view_cache);
+
+        let base_height = app.layout.total_height();
+        let root0 = app.document.root_records[0];
+        let target = CellAddress::new(root0, ids.ped_cliente);
+        app.view.selection = Some(Selection::Cell(target));
+        app.active_target = Some(nestor_layout::GridTarget::Cell(target));
+
+        // Aplica formatação completa de fonte (24 pt, duplo sublinhado, tachado, sobrescrito)
+        app.apply_format_to_selection(|f| {
+            f.font_family = Some("Liberation Mono".into());
+            f.font_size = Some(Format::font_size_from_pt(24.0));
+            f.bold = Some(true);
+            f.italic = Some(true);
+            f.underline = Some(UnderlineStyle::Double);
+            f.strikethrough = Some(true);
+            f.script = Some(TextScript::Superscript);
+            f.foreground = Some(ColorRgba::new(15, 76, 129, 255));
+            f.background = Some(ColorRgba::new(255, 245, 200, 255));
+        });
+        assert!(
+            app.layout.total_height() >= base_height,
+            "altura total deveria acomodar fonte 24pt sem encolher"
+        );
+
+        // Adiciona regras condicionais variadas (Highlight, ColorScale, DataBar, Semáforo)
+        app.add_conditional_rule(
+            ConditionalFormatRule::new(
+                ids.item_unit,
+                ConditionalRuleKind::ColorScale {
+                    min: ColorScaleStop {
+                        value: ThresholdValue::AutoMin,
+                        color: ColorRgba::new(248, 105, 107, 255),
+                    },
+                    mid: Some(ColorScaleStop {
+                        value: ThresholdValue::Percentile(Decimal::from_i64(50)),
+                        color: ColorRgba::new(255, 235, 132, 255),
+                    }),
+                    max: ColorScaleStop {
+                        value: ThresholdValue::AutoMax,
+                        color: ColorRgba::new(99, 190, 123, 255),
+                    },
+                },
+            ),
+            "cf scale",
+        );
+        app.add_conditional_rule(
+            ConditionalFormatRule::new(
+                ids.item_qtde,
+                ConditionalRuleKind::DataBar {
+                    min: ThresholdValue::AutoMin,
+                    max: ThresholdValue::AutoMax,
+                    fill: DataBarFill::Gradient,
+                    color: ColorRgba::new(99, 142, 198, 255),
+                    negative_color: Some(ColorRgba::new(220, 68, 68, 255)),
+                    border_color: None,
+                    show_value: true,
+                },
+            ),
+            "cf bar",
+        );
+        app.add_conditional_rule(
+            ConditionalFormatRule::new(
+                ids.item_qtde,
+                ConditionalRuleKind::IconSet {
+                    style: IconSetStyle::TrafficLights3,
+                    thresholds: IconSetStyle::TrafficLights3.default_thresholds(),
+                    reverse_order: false,
+                    show_icon_only: false,
+                },
+            ),
+            "cf icon",
+        );
+        app.add_conditional_rule(
+            ConditionalFormatRule::new(
+                ids.ped_cliente,
+                ConditionalRuleKind::Highlight {
+                    condition: HighlightCondition::IsNotBlank,
+                    style: Format {
+                        bold: Some(true),
+                        ..Format::default()
+                    },
+                },
+            ),
+            "cf hl",
+        );
+        app.open_cf_panel(Some(ids.item_unit));
+
+        let ctx = crate::fonts::new_embedded_only_egui_context(&app.fonts);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 760.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input.clone(), |c| {
+            render_app_panels(c, &mut app);
+        });
+        let _ = ctx.run(input, |c| {
+            render_app_panels(c, &mut app);
+        });
+
+        // Undo restaura estado sem panic
+        app.undo();
+        assert_eq!(app.document.schema.conditional_formats.len(), 3);
     }
 }

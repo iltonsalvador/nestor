@@ -23,11 +23,23 @@
 
 pub mod aggregate;
 pub mod cache;
+pub mod charts;
+pub mod conditional;
 pub mod filter;
 pub mod sort;
 
 pub use aggregate::{AggKind, AggResult};
 pub use cache::{ViewCache, ViewChangeReport};
+pub use charts::{
+    compute_gantt_bar, compute_gantt_scale, evaluate_gantt_row, progress_value_to_ratio,
+    suggest_gantt_fields, value_to_timeline_num, GanttBarState, GanttScale, GanttScaleCache,
+    PreparedGanttBar,
+};
+pub use conditional::{
+    compute_fill_ratio, contrast_foreground, evaluate_cell_conditional,
+    evaluate_cell_conditional_at, interpolate_color, ConditionalCache, ConditionalDataBar,
+    ConditionalIcon, ConditionalVisual,
+};
 pub use filter::{ColumnFilter, FilterCondition, FilterOp};
 pub use sort::{sort_record_ids, sort_record_ids_with, BlockSort, SortDirection};
 

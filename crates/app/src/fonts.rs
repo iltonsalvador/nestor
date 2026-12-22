@@ -211,6 +211,10 @@ pub fn build_embedded_font_definitions() -> egui::FontDefinitions {
         egui::FontFamily::Monospace,
         vec!["liberation_mono".to_owned(), "liberation_sans".to_owned()],
     );
+    defs.families.insert(
+        egui::FontFamily::Name(std::sync::Arc::from("liberation_sans_only")),
+        vec!["liberation_sans".to_owned(), "liberation_mono".to_owned()],
+    );
     defs
 }
 
@@ -250,9 +254,613 @@ pub fn build_font_definitions(
         defs.families
             .entry(egui::FontFamily::Monospace)
             .or_default()
+            .push(key.clone());
+        defs.families
+            .entry(egui::FontFamily::Name(std::sync::Arc::from(
+                "liberation_sans_only",
+            )))
+            .or_default()
             .push(key);
     }
     defs
+}
+
+/// Variante tipográfica para carregamento sob demanda de fontes por célula (`0.4.0`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum FontVariant {
+    Regular,
+    Bold,
+    Italic,
+    BoldItalic,
+}
+
+impl FontVariant {
+    #[must_use]
+    pub const fn from_bold_italic(bold: bool, italic: bool) -> Self {
+        match (bold, italic) {
+            (false, false) => Self::Regular,
+            (true, false) => Self::Bold,
+            (false, true) => Self::Italic,
+            (true, true) => Self::BoldItalic,
+        }
+    }
+
+    #[must_use]
+    pub const fn suffix(self) -> &'static str {
+        match self {
+            Self::Regular => "reg",
+            Self::Bold => "bold",
+            Self::Italic => "ital",
+            Self::BoldItalic => "boldital",
+        }
+    }
+}
+
+pub type CellFontKey = (String, FontVariant);
+
+/// Constrói `FontDefinitions` incluindo faces extras carregadas sob demanda para formatação de célula (`0.4.0`).
+#[must_use]
+pub fn build_font_definitions_with_extras(
+    system_ui: Option<&ResolvedSystemFont>,
+    cjk_fallback: Option<&std::sync::Arc<[u8]>>,
+    extras: &std::collections::HashMap<CellFontKey, ResolvedSystemFont>,
+) -> egui::FontDefinitions {
+    let mut defs = build_font_definitions(system_ui, cjk_fallback);
+    let has_cjk = cjk_fallback.is_some();
+    for ((family, variant), face) in extras {
+        let key = cell_font_family_key(family, *variant);
+        let mut fd = egui::FontData::from_owned(face.bytes.to_vec());
+        fd.index = face.index;
+        defs.font_data.insert(key.clone(), std::sync::Arc::new(fd));
+        let mut chain = vec![
+            key.clone(),
+            "liberation_sans".to_owned(),
+            "liberation_mono".to_owned(),
+        ];
+        if has_cjk {
+            chain.push("system_cjk_fallback".to_owned());
+        }
+        defs.families
+            .insert(egui::FontFamily::Name(std::sync::Arc::from(key)), chain);
+    }
+    defs
+}
+
+#[must_use]
+pub fn cell_font_family_key(family: &str, variant: FontVariant) -> String {
+    format!("cell::{}::{}", family.trim(), variant.suffix())
+}
+
+/// Registro assíncrono e sob demanda de famílias e variantes de fontes do sistema usadas em células (`0.4.0`).
+pub struct CellFontRegistry {
+    pub available_families: Option<Vec<String>>,
+    loading_families: Option<std::sync::mpsc::Receiver<Vec<String>>>,
+    pub loaded_faces: std::collections::HashMap<CellFontKey, ResolvedSystemFont>,
+    missing_faces: std::collections::HashSet<CellFontKey>,
+    pending_faces: std::collections::HashSet<CellFontKey>,
+    /// Famílias `FontFamily::Name(...)` efetivamente instaladas no `egui::Context` no passe atual.
+    /// Evita retornar uma família enfileirada via `ctx.set_fonts(...)` antes do próximo `begin_pass()`.
+    active_named_families: std::collections::HashMap<String, egui::FontFamily>,
+    synced_pass: Option<u64>,
+    face_tx: std::sync::mpsc::Sender<(CellFontKey, Option<ResolvedSystemFont>)>,
+    face_rx: std::sync::mpsc::Receiver<(CellFontKey, Option<ResolvedSystemFont>)>,
+}
+
+impl Default for CellFontRegistry {
+    fn default() -> Self {
+        let (face_tx, face_rx) = std::sync::mpsc::channel();
+        Self {
+            available_families: None,
+            loading_families: None,
+            loaded_faces: std::collections::HashMap::new(),
+            missing_faces: std::collections::HashSet::new(),
+            pending_faces: std::collections::HashSet::new(),
+            active_named_families: std::collections::HashMap::new(),
+            synced_pass: None,
+            face_tx,
+            face_rx,
+        }
+    }
+}
+
+/// Consulta compacta de fonte para renderização de célula (`0.4.0`).
+#[derive(Copy, Clone, Debug)]
+pub struct CellFontQuery<'a> {
+    pub family: Option<&'a str>,
+    pub monospace: bool,
+    pub bold: bool,
+    pub italic: bool,
+    pub system_ui_family: Option<&'a str>,
+    pub allow_system_fonts: bool,
+}
+
+impl CellFontRegistry {
+    /// Solicita listagem assíncrona das famílias instaladas no sistema (uma única vez, sem travar a UI).
+    pub fn ensure_family_list(&mut self, ctx: &egui::Context) {
+        if self.available_families.is_some() || self.loading_families.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.loading_families = Some(rx);
+        let ctx_clone = ctx.clone();
+        if std::thread::Builder::new()
+            .name("nestor-font-list".to_owned())
+            .spawn(move || {
+                let list = list_system_font_families();
+                let _ = tx.send(list);
+                ctx_clone.request_repaint();
+            })
+            .is_err()
+        {
+            self.loading_families = None;
+            self.available_families = Some(Vec::new());
+        }
+    }
+
+    /// Solicita carregamento assíncrono de uma face `(família, variante)` se ainda não carregada.
+    pub fn request_face(&mut self, family: &str, variant: FontVariant, ctx: &egui::Context) {
+        let trimmed = family.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("Liberation Sans")
+            || trimmed.eq_ignore_ascii_case("Liberation Mono")
+            || trimmed.eq_ignore_ascii_case("Monospace")
+        {
+            return;
+        }
+        let key = (trimmed.to_owned(), variant);
+        if self.loaded_faces.contains_key(&key)
+            || self.missing_faces.contains(&key)
+            || self.pending_faces.contains(&key)
+        {
+            return;
+        }
+        self.pending_faces.insert(key.clone());
+        let tx = self.face_tx.clone();
+        let ctx_clone = ctx.clone();
+        let fam_owned = trimmed.to_owned();
+        if std::thread::Builder::new()
+            .name("nestor-cell-font".to_owned())
+            .spawn(move || {
+                let loaded = resolve_system_font_variant(&fam_owned, variant);
+                let _ = tx.send((key, loaded));
+                ctx_clone.request_repaint();
+            })
+            .is_err()
+        {
+            self.pending_faces.remove(&(trimmed.to_owned(), variant));
+            self.missing_faces.insert((trimmed.to_owned(), variant));
+        }
+    }
+
+    /// Recebe respostas concluídas das threads de fonte. Retorna `true` se novas faces foram instaladas.
+    pub fn poll(&mut self) -> bool {
+        if let Some(rx) = &self.loading_families {
+            if let Ok(list) = rx.try_recv() {
+                self.available_families = Some(list);
+                self.loading_families = None;
+            }
+        }
+        let mut changed = false;
+        while let Ok((key, res)) = self.face_rx.try_recv() {
+            self.pending_faces.remove(&key);
+            if let Some(face) = res {
+                self.loaded_faces.insert(key, face);
+                changed = true;
+            } else {
+                self.missing_faces.insert(key);
+            }
+        }
+        changed
+    }
+
+    /// Sincroniza as famílias nomeadas efetivamente ativas no passe atual do `egui`.
+    ///
+    /// `ctx.set_fonts(...)` só é aplicado no `begin_pass()` do passe seguinte; ler diretamente
+    /// `ctx.fonts(|f| f.families())` impede que `resolve_for_cell` devolva um `FontFamily::Name`
+    /// ainda não vinculado no atlas ativo (o que causaria panic em `epaint::Fonts::font`).
+    pub fn sync_active_families(&mut self, ctx: &egui::Context) {
+        self.active_named_families.clear();
+        ctx.fonts(|f| {
+            for fam in f.families() {
+                if let egui::FontFamily::Name(name) = fam {
+                    self.active_named_families
+                        .insert(name.as_ref().to_owned(), egui::FontFamily::Name(name));
+                }
+            }
+        });
+        self.synced_pass = Some(ctx.cumulative_pass_nr());
+    }
+
+    #[must_use]
+    fn active_cell_family(&self, family: &str, variant: FontVariant) -> Option<egui::FontFamily> {
+        let key = cell_font_family_key(family, variant);
+        self.active_named_families.get(&key).cloned()
+    }
+
+    /// Indica se uma família de fonte está disponível nesta máquina (`Some(true)` para embutidas
+    /// ou encontradas no SO, `Some(false)` se não instalada, `None` enquanto a lista ainda carrega).
+    #[must_use]
+    pub fn is_family_installed(&self, family: &str) -> Option<bool> {
+        let trimmed = family.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("Liberation Sans")
+            || trimmed.eq_ignore_ascii_case("Liberation Mono")
+            || trimmed.eq_ignore_ascii_case("Monospace")
+        {
+            return Some(true);
+        }
+        if let Some(fams) = self.available_families.as_deref() {
+            return Some(fams.iter().any(|f| f.eq_ignore_ascii_case(trimmed)));
+        }
+        if self
+            .missing_faces
+            .contains(&(trimmed.to_owned(), FontVariant::Regular))
+        {
+            return Some(false);
+        }
+        None
+    }
+
+    /// Devolve a família `egui` já ativa no atlas para pré-visualização sem custo extra de carga.
+    #[must_use]
+    pub fn loaded_regular_family(&self, family: &str) -> Option<egui::FontFamily> {
+        let trimmed = family.trim();
+        if trimmed.eq_ignore_ascii_case("Liberation Mono")
+            || trimmed.eq_ignore_ascii_case("Monospace")
+        {
+            return Some(egui::FontFamily::Monospace);
+        }
+        if trimmed.eq_ignore_ascii_case("Liberation Sans") {
+            return self
+                .active_named_families
+                .get("liberation_sans_only")
+                .cloned()
+                .or(Some(egui::FontFamily::Proportional));
+        }
+        self.active_cell_family(trimmed, FontVariant::Regular)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_loaded_face_via_channel(
+        &self,
+        family: &str,
+        variant: FontVariant,
+        face: ResolvedSystemFont,
+    ) {
+        let _ = self
+            .face_tx
+            .send(((family.trim().to_owned(), variant), Some(face)));
+    }
+
+    /// Resolve a família `egui` efetiva e indica se ainda é necessário negrito sintético (`+0,55 px`)
+    /// ou itálico sintético do `egui` (quando variante real Bold/Italic não está disponível).
+    #[must_use]
+    pub fn resolve_for_cell(
+        &mut self,
+        query: CellFontQuery<'_>,
+        ctx: &egui::Context,
+    ) -> (egui::FontFamily, bool, bool) {
+        if self.synced_pass != Some(ctx.cumulative_pass_nr()) {
+            self.sync_active_families(ctx);
+        }
+        let CellFontQuery {
+            family,
+            monospace,
+            bold,
+            italic,
+            system_ui_family,
+            allow_system_fonts,
+        } = query;
+        if let Some(raw_fam) = family {
+            let fam = raw_fam.trim();
+            if fam.eq_ignore_ascii_case("Liberation Mono") || fam.eq_ignore_ascii_case("Monospace")
+            {
+                return (egui::FontFamily::Monospace, bold, italic);
+            }
+            if fam.eq_ignore_ascii_case("Liberation Sans") {
+                if let Some(bound) = self.active_named_families.get("liberation_sans_only") {
+                    return (bound.clone(), bold, italic);
+                }
+                return (egui::FontFamily::Proportional, bold, italic);
+            }
+            if !fam.is_empty() && allow_system_fonts {
+                let want = FontVariant::from_bold_italic(bold, italic);
+                if let Some(bound) = self.active_cell_family(fam, want) {
+                    return (bound, false, false);
+                }
+                let exact_key = (fam.to_owned(), want);
+                if self.loaded_faces.contains_key(&exact_key) {
+                    // Face já carregada; aguarda próximo begin_pass() para entrar em vigor no egui.
+                    ctx.request_repaint();
+                } else {
+                    self.request_face(fam, want, ctx);
+                }
+                if want != FontVariant::Regular {
+                    self.request_face(fam, FontVariant::Regular, ctx);
+                }
+                if bold && italic {
+                    if let Some(bound) = self.active_cell_family(fam, FontVariant::Bold) {
+                        return (bound, false, true);
+                    }
+                    if let Some(bound) = self.active_cell_family(fam, FontVariant::Italic) {
+                        return (bound, true, false);
+                    }
+                }
+                if let Some(bound) = self.active_cell_family(fam, FontVariant::Regular) {
+                    return (bound, bold, italic);
+                }
+                if self
+                    .loaded_faces
+                    .contains_key(&(fam.to_owned(), FontVariant::Regular))
+                {
+                    ctx.request_repaint();
+                }
+            }
+        }
+
+        if monospace {
+            return (egui::FontFamily::Monospace, bold, italic);
+        }
+
+        // Usa variantes reais Bold/Italic da fonte padrão do sistema quando disponível (`0.4.0`)
+        if allow_system_fonts && (bold || italic) {
+            if let Some(ui_fam) = system_ui_family {
+                let want = FontVariant::from_bold_italic(bold, italic);
+                if let Some(bound) = self.active_cell_family(ui_fam, want) {
+                    return (bound, false, false);
+                }
+                let exact_key = (ui_fam.to_owned(), want);
+                if self.loaded_faces.contains_key(&exact_key) {
+                    ctx.request_repaint();
+                } else {
+                    self.request_face(ui_fam, want, ctx);
+                }
+            }
+        }
+
+        (egui::FontFamily::Proportional, bold, italic)
+    }
+}
+
+/// Interpreta a saída de `fc-list : family` devolvendo famílias únicas e ordenadas.
+#[cfg(any(target_os = "linux", test))]
+#[must_use]
+pub fn parse_fc_list_families(output: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for line in output.lines() {
+        for part in line.split(',') {
+            let clean = part.trim();
+            if clean.is_empty() {
+                continue;
+            }
+            let key = clean.to_ascii_lowercase();
+            if seen.insert(key) {
+                out.push(clean.to_owned());
+            }
+        }
+    }
+    out.sort_by_key(|s| s.to_ascii_lowercase());
+    out
+}
+
+/// Extrai nomes base de famílias a partir de entradas do Registro do Windows (`Fonts`).
+#[cfg(any(target_os = "windows", test))]
+#[must_use]
+pub fn extract_windows_registry_families(entries: &[(String, String)]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (name, raw_file) in entries {
+        let lf = raw_file.trim().to_ascii_lowercase();
+        if !(lf.ends_with(".ttf")
+            || lf.ends_with(".otf")
+            || lf.ends_with(".ttc")
+            || lf.ends_with(".otc"))
+        {
+            continue;
+        }
+        let mut clean = name
+            .trim()
+            .trim_end_matches("(TrueType)")
+            .trim_end_matches("(OpenType)")
+            .trim_end_matches("(All res)")
+            .trim()
+            .to_owned();
+        for suf in [
+            " Bold Italic",
+            " Bold Oblique",
+            " Bold",
+            " Italic",
+            " Oblique",
+            " Regular",
+            " Semibold",
+            " Semilight",
+            " Light",
+            " Medium",
+            " Black",
+        ] {
+            if let Some(stripped) = clean.strip_suffix(suf) {
+                clean = stripped.trim().to_owned();
+            }
+        }
+        if clean.is_empty() {
+            continue;
+        }
+        let key = clean.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(clean);
+        }
+    }
+    out.sort_by_key(|s| s.to_ascii_lowercase());
+    out
+}
+
+/// Resolve uma variante específica (`Regular`/`Bold`/`Italic`/`BoldItalic`) no registro do Windows.
+#[cfg(any(target_os = "windows", test))]
+#[must_use]
+pub fn resolve_windows_registry_font_variant_match(
+    family: &str,
+    variant: FontVariant,
+    entries: &[(String, String)],
+    windir_fonts: &std::path::Path,
+    local_fonts: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    if variant == FontVariant::Regular {
+        return resolve_windows_registry_font_match(family, entries, windir_fonts, local_fonts);
+    }
+    let target = family.trim().to_ascii_lowercase();
+    if target.is_empty() {
+        return None;
+    }
+    let want_bold = matches!(variant, FontVariant::Bold | FontVariant::BoldItalic);
+    let want_italic = matches!(variant, FontVariant::Italic | FontVariant::BoldItalic);
+    let mut best_score = 0u8;
+    let mut best_value: Option<&str> = None;
+
+    for (name, raw_file) in entries {
+        let lf = raw_file.trim().to_ascii_lowercase();
+        if !(lf.ends_with(".ttf")
+            || lf.ends_with(".otf")
+            || lf.ends_with(".ttc")
+            || lf.ends_with(".otc"))
+        {
+            continue;
+        }
+        let clean = name
+            .trim()
+            .trim_end_matches("(TrueType)")
+            .trim_end_matches("(OpenType)")
+            .trim_end_matches("(All res)")
+            .trim()
+            .to_ascii_lowercase();
+        if !clean.starts_with(&target) {
+            continue;
+        }
+        let has_bold = clean.contains("bold");
+        let has_italic = clean.contains("italic") || clean.contains("oblique");
+        if has_bold != want_bold || has_italic != want_italic {
+            continue;
+        }
+        let score = if clean == format!("{target} bold italic")
+            || clean == format!("{target} bold")
+            || clean == format!("{target} italic")
+        {
+            3
+        } else {
+            2
+        };
+        if score > best_score {
+            best_score = score;
+            best_value = Some(raw_file.trim());
+        }
+    }
+
+    let file_str = best_value?;
+    let p = std::path::Path::new(file_str);
+    if p.is_absolute() {
+        Some(p.to_path_buf())
+    } else if let Some(local) = local_fonts {
+        let cand = local.join(p);
+        if cand.is_file() {
+            Some(cand)
+        } else {
+            Some(windir_fonts.join(p))
+        }
+    } else {
+        Some(windir_fonts.join(p))
+    }
+}
+
+#[cfg(not(test))]
+pub fn list_system_font_families() -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    {
+        run_command_with_timeout(
+            "fc-list",
+            &[":", "family"],
+            std::time::Duration::from_millis(FONT_CMD_TIMEOUT_MS.saturating_mul(2)),
+        )
+        .map(|out| parse_fc_list_families(&out))
+        .unwrap_or_default()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut entries = read_windows_registry_fonts(true);
+        entries.extend(read_windows_registry_fonts(false));
+        extract_windows_registry_families(&entries)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+pub fn list_system_font_families() -> Vec<String> {
+    Vec::new()
+}
+
+#[cfg(not(test))]
+pub fn resolve_system_font_variant(
+    family: &str,
+    variant: FontVariant,
+) -> Option<ResolvedSystemFont> {
+    #[cfg(target_os = "linux")]
+    {
+        let weight = match variant {
+            FontVariant::Bold | FontVariant::BoldItalic => "bold",
+            FontVariant::Regular | FontVariant::Italic => "regular",
+        };
+        let slant = match variant {
+            FontVariant::Italic | FontVariant::BoldItalic => "italic",
+            FontVariant::Regular | FontVariant::Bold => "roman",
+        };
+        let query = format!("{family}:weight={weight}:slant={slant}");
+        let (path, idx) = fc_match_font(&query)?;
+        if variant != FontVariant::Regular {
+            if let Some((reg_path, reg_idx)) =
+                fc_match_font(&format!("{family}:weight=regular:slant=roman"))
+            {
+                if reg_path == path && reg_idx == idx {
+                    // Sem variante real Bold/Italic instalada: sinaliza fallback sintético.
+                    return None;
+                }
+            }
+        }
+        load_validated_system_font(family, &path, idx)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut entries = read_windows_registry_fonts(true);
+        entries.extend(read_windows_registry_fonts(false));
+        let windir = std::env::var_os("WINDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        let windir_fonts = windir.join("Fonts");
+        let local_fonts = std::env::var_os("LOCALAPPDATA")
+            .map(|p| std::path::PathBuf::from(p).join(r"Microsoft\Windows\Fonts"));
+        let path = resolve_windows_registry_font_variant_match(
+            family,
+            variant,
+            &entries,
+            &windir_fonts,
+            local_fonts.as_deref(),
+        )?;
+        load_validated_system_font(family, &path, 0)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (family, variant);
+        None
+    }
+}
+
+#[cfg(test)]
+pub fn resolve_system_font_variant(
+    _family: &str,
+    _variant: FontVariant,
+) -> Option<ResolvedSystemFont> {
+    None
 }
 
 /// Instala as fontes SIL OFL 1.1 embutidas no contexto do `egui`.
@@ -1405,5 +2013,52 @@ font=Noto Sans,11,-1,5,400,0,0,0,0,0,0,0,0,0,0,1
                 }
             });
         });
+    }
+
+    #[test]
+    fn cell_font_list_parsers_and_variant_matching_work() {
+        let linux_fams = parse_fc_list_families("Noto Sans,Noto Sans UI\nDejaVu Sans\nnoto sans\n");
+        assert_eq!(linux_fams, vec!["DejaVu Sans", "Noto Sans", "Noto Sans UI"]);
+
+        let win_entries = vec![
+            ("Segoe UI (TrueType)".to_owned(), "segoeui.ttf".to_owned()),
+            (
+                "Segoe UI Bold (TrueType)".to_owned(),
+                "segoeuib.ttf".to_owned(),
+            ),
+            (
+                "Segoe UI Italic (TrueType)".to_owned(),
+                "segoeuii.ttf".to_owned(),
+            ),
+            (
+                "Segoe UI Bold Italic (TrueType)".to_owned(),
+                "segoeuiz.ttf".to_owned(),
+            ),
+            ("Legacy.woff".to_owned(), "bad.woff".to_owned()),
+        ];
+        let win_fams = extract_windows_registry_families(&win_entries);
+        assert_eq!(win_fams, vec!["Segoe UI"]);
+
+        let windir = std::path::Path::new("C:/Windows/Fonts");
+        assert_eq!(
+            resolve_windows_registry_font_variant_match(
+                "Segoe UI",
+                FontVariant::Bold,
+                &win_entries,
+                windir,
+                None
+            ),
+            Some(windir.join("segoeuib.ttf"))
+        );
+        assert_eq!(
+            resolve_windows_registry_font_variant_match(
+                "Segoe UI",
+                FontVariant::BoldItalic,
+                &win_entries,
+                windir,
+                None
+            ),
+            Some(windir.join("segoeuiz.ttf"))
+        );
     }
 }

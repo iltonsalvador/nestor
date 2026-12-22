@@ -22,10 +22,11 @@
 //! para não sobrescrever fórmulas com literais acidentalmente.
 
 use nestor_core::{
-    parse_raw_for_kind, CellAddress, DataOp, Document, FieldId, NaiveDate, Operation, RecordId,
-    RecordSubtree, ScalarKind, TypeId,
+    format_duration_hms, format_time_hms, parse_raw_for_kind, CellAddress, DataOp, Decimal,
+    Document, FieldId, Format, NaiveDate, NumberFormat, Operation, RecordId, RecordSubtree,
+    ScalarKind, TypeId, Value,
 };
-use nestor_format::{format_value_with_locale, resolve_format, NumberLocale};
+use nestor_format::{resolve_format, NumberLocale};
 use nestor_view::{Selection, ViewCache, ViewState};
 use std::collections::{BTreeMap, HashMap};
 
@@ -230,6 +231,62 @@ fn collect_visible_records_of_type(
     }
 }
 
+/// Serializa o valor tipado de uma célula para TSV compatível com Excel/LibreOffice:
+/// - Número: decimal no separador do locale ativo sem moeda/milhar (ex.: `1234,56`);
+/// - Percentual: valor × 100 com `%` (ex.: `25%`);
+/// - Data/Hora: ISO `YYYY-MM-DD` / `YYYY-MM-DD HH:MM:SS` / `HH:MM:SS`;
+/// - Booleano: `TRUE` / `FALSE`.
+#[must_use]
+pub fn format_typed_value_for_tsv(
+    val: &Value,
+    col_fmt: Option<&Format>,
+    locale: NumberLocale,
+) -> String {
+    match val {
+        Value::Null => String::new(),
+        Value::Text(s) => sanitize_tsv_cell(s),
+        Value::Number(d) => format_typed_number_for_tsv(*d, col_fmt, locale),
+        Value::Date(d) => d.format_iso(),
+        Value::Time(secs) => format_time_hms(*secs),
+        Value::DateTime { date, seconds } => {
+            format!("{} {}", date.format_iso(), format_time_hms(*seconds))
+        }
+        Value::Duration(secs) => format_duration_hms(*secs),
+        Value::Boolean(b) => {
+            if *b {
+                "TRUE".to_owned()
+            } else {
+                "FALSE".to_owned()
+            }
+        }
+        Value::Invalid { raw, .. } => sanitize_tsv_cell(raw),
+    }
+}
+
+fn format_typed_number_for_tsv(
+    n: Decimal,
+    col_fmt: Option<&Format>,
+    locale: NumberLocale,
+) -> String {
+    let is_percent = matches!(
+        col_fmt.and_then(|f| f.number_format.as_ref()),
+        Some(NumberFormat::Percent { .. })
+    );
+    let effective = if is_percent {
+        n.checked_mul(Decimal::from_i64(100)).unwrap_or(n)
+    } else {
+        n
+    };
+    let mut s = effective.to_string_canonical();
+    if locale.decimal_sep != '.' {
+        s = s.replace('.', &locale.decimal_sep.to_string());
+    }
+    if is_percent {
+        s.push('%');
+    }
+    s
+}
+
 fn format_cell_for_clipboard(
     doc: &Document,
     cache: &ViewCache,
@@ -243,8 +300,12 @@ fn format_cell_for_clipboard(
         .unwrap_or(ScalarKind::Text);
     let col_fmt = doc.schema.find_field(addr.field_id).map(|(_, f)| &f.format);
     let resolved = resolve_format(doc.cell_formats.get(&addr), col_fmt, kind);
+    let effective_fmt = Format {
+        number_format: Some(resolved.number_format),
+        ..Format::default()
+    };
     let val = cache.eval_cell_as_value(doc, addr);
-    sanitize_tsv_cell(&format_value_with_locale(&val, &resolved, locale))
+    format_typed_value_for_tsv(&val, Some(&effective_fmt), locale)
 }
 
 fn sanitize_tsv_cell(raw: &str) -> String {
@@ -476,7 +537,7 @@ mod tests {
         let mut view_rows = ViewState::new();
         view_rows.selection = Some(Selection::Records(vec![doc.root_records[0]]));
         let tsv_row = selection_to_tsv(&doc, &view_rows, &cache, &[]);
-        assert_eq!(tsv_row, "501\tAlfa Ltda\t10/11/2026");
+        assert_eq!(tsv_row, "501\tAlfa Ltda\t2026-11-10");
 
         let mut view_cols = ViewState::new();
         view_cols.selection = Some(Selection::Columns(vec![

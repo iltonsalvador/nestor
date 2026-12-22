@@ -280,6 +280,8 @@ struct SmallBtnStyle {
 struct TextToggleStyle {
     bold: bool,
     italic: bool,
+    underline: bool,
+    strikethrough: bool,
     active: bool,
 }
 
@@ -471,6 +473,27 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
             group_box(ui, &t.ribbon.group_clipboard, pal, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(3.0, 0.0);
+                    let is_cut_active = app
+                        .internal_clipboard
+                        .as_ref()
+                        .is_some_and(|c| c.op == crate::clipboard::ClipboardOpKind::Cut);
+                    if ribbon_tall_btn(
+                        ui,
+                        Icon::Scissors,
+                        &t.clipboard.cut_btn,
+                        &t.clipboard.cut_tip,
+                        pal,
+                        TallBtnStyle {
+                            has_dropdown: false,
+                            accent: pal.group_clipboard,
+                            active: is_cut_active,
+                            enabled: true,
+                        },
+                    )
+                    .clicked()
+                    {
+                        app.cut_selection();
+                    }
                     if ribbon_tall_btn(
                         ui,
                         Icon::Copy,
@@ -488,38 +511,173 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                     {
                         app.copy_selection();
                     }
-                    if ribbon_tall_btn(
+                    let paste_open = app
+                        .ribbon_popover
+                        .as_ref()
+                        .is_some_and(|p| p.kind == RibbonPopoverKind::PasteSpecial);
+                    let paste_resp = ribbon_tall_btn(
                         ui,
                         Icon::Paste,
                         &t.ribbon.paste,
                         &t.ribbon.paste_tip,
                         pal,
                         TallBtnStyle {
-                            has_dropdown: false,
+                            has_dropdown: true,
                             accent: pal.group_clipboard,
-                            active: false,
+                            active: paste_open,
                             enabled: true,
                         },
-                    )
-                    .clicked()
-                    {
-                        app.paste_from_clipboard();
+                    );
+                    if paste_resp.clicked() {
+                        app.open_ribbon_popover(
+                            RibbonPopoverKind::PasteSpecial,
+                            paste_resp.rect.left_bottom(),
+                        );
                     }
                 });
             });
 
             group_sep(ui, pal);
 
-            // 3. Grupo Fonte
+            // 3. Grupo Fonte (estilo guia Fonte do Excel em 2 linhas)
             if avail_w > 720.0 {
                 let resolved = app.active_resolved_format();
                 group_box(ui, &t.ribbon.group_font, pal, |ui| {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(2.0, 3.0);
+
+                        // Linha 1: Família de fonte + Tamanho + Aumentar/Diminuir fonte
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing = egui::vec2(3.0, 0.0);
+                            ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
+                            let active_family_label = resolved
+                                .as_ref()
+                                .and_then(|r| {
+                                    if let Some(ref fam) = r.font_family {
+                                        Some(fam.clone())
+                                    } else if r.monospace {
+                                        Some("Liberation Mono".to_owned())
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or_else(|| t.font_ui.default_family.clone());
+                            let short_fam = if active_family_label.chars().count() > 13 {
+                                let s: String = active_family_label.chars().take(12).collect();
+                                format!("{s}…")
+                            } else {
+                                active_family_label
+                            };
+                            let fam_open = app
+                                .ribbon_popover
+                                .as_ref()
+                                .is_some_and(|p| p.kind == RibbonPopoverKind::FontFamily);
+                            let fam_btn = ribbon_small_btn(
+                                ui,
+                                &short_fam,
+                                &t.font_ui.family_tip,
+                                pal,
+                                SmallBtnStyle {
+                                    icon: None,
+                                    has_dropdown: true,
+                                    accent: Some(pal.group_file),
+                                    active: fam_open,
+                                    min_width: 96.0,
+                                },
+                            );
+                            if fam_btn.clicked() {
+                                app.cell_fonts.ensure_family_list(ui.ctx());
+                                app.open_ribbon_popover(
+                                    RibbonPopoverKind::FontFamily,
+                                    fam_btn.rect.left_bottom(),
+                                );
+                            }
+
+                            let cur_pt = resolved
+                                .as_ref()
+                                .and_then(nestor_format::ResolvedFormat::font_size_pt)
+                                .unwrap_or(pal.fonts.body);
+                            let size_label = if (cur_pt.fract()).abs() < 0.05 {
+                                format!("{}", cur_pt.round() as i32)
+                            } else {
+                                format!("{cur_pt:.1}")
+                            };
+                            let size_open = app
+                                .ribbon_popover
+                                .as_ref()
+                                .is_some_and(|p| p.kind == RibbonPopoverKind::FontSize);
+                            let size_btn = ribbon_small_btn(
+                                ui,
+                                &size_label,
+                                &t.font_ui.size_tip,
+                                pal,
+                                SmallBtnStyle {
+                                    icon: None,
+                                    has_dropdown: true,
+                                    accent: Some(pal.group_file),
+                                    active: size_open,
+                                    min_width: 40.0,
+                                },
+                            );
+                            if size_btn.clicked() {
+                                app.open_ribbon_popover(
+                                    RibbonPopoverKind::FontSize,
+                                    size_btn.rect.left_bottom(),
+                                );
+                            }
+
+                            if ribbon_icon_btn(
+                                ui,
+                                Icon::FontGrow,
+                                &t.font_ui.grow_tip,
+                                pal.group_file,
+                                pal,
+                                false,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                app.bump_selection_font_size(true);
+                            }
+                            if ribbon_icon_btn(
+                                ui,
+                                Icon::FontShrink,
+                                &t.font_ui.shrink_tip,
+                                pal.group_file,
+                                pal,
+                                false,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                app.bump_selection_font_size(false);
+                            }
+                            if ribbon_icon_btn(
+                                ui,
+                                Icon::ClearFormat,
+                                &t.ribbon.clear_format_tip,
+                                pal.group_file,
+                                pal,
+                                false,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                app.clear_selection_formats();
+                            }
+                        });
+
+                        // Linha 2: N, I, S̲▾, T̶, Cor texto, Preenchimento, Mais opções de fonte
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
                             let is_bold = resolved.as_ref().is_some_and(|r| r.bold);
                             let is_italic = resolved.as_ref().is_some_and(|r| r.italic);
+                            let cur_ul = resolved
+                                .as_ref()
+                                .map(|r| r.underline)
+                                .unwrap_or(nestor_core::UnderlineStyle::None);
+                            let is_ul = cur_ul != nestor_core::UnderlineStyle::None;
+                            let is_strike = resolved.as_ref().is_some_and(|r| r.strikethrough);
+
                             if ribbon_text_toggle_btn(
                                 ui,
                                 &t.ribbon.bold_symbol,
@@ -529,6 +687,8 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                                 TextToggleStyle {
                                     bold: true,
                                     italic: false,
+                                    underline: false,
+                                    strikethrough: false,
                                     active: is_bold,
                                 },
                             )
@@ -545,12 +705,74 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                                 TextToggleStyle {
                                     bold: false,
                                     italic: true,
+                                    underline: false,
+                                    strikethrough: false,
                                     active: is_italic,
                                 },
                             )
                             .clicked()
                             {
                                 app.apply_format_to_selection(|f| f.italic = Some(!is_italic));
+                            }
+
+                            // Sublinhado dividido [S̲][▾] (Simples / Duplo)
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                                let ul_btn = ribbon_text_toggle_btn(
+                                    ui,
+                                    &t.font_ui.underline_symbol,
+                                    &t.font_ui.underline_tip,
+                                    pal.group_file,
+                                    pal,
+                                    TextToggleStyle {
+                                        bold: false,
+                                        italic: false,
+                                        underline: true,
+                                        strikethrough: false,
+                                        active: is_ul,
+                                    },
+                                );
+                                if ul_btn.clicked() {
+                                    let next_ul = if is_ul {
+                                        nestor_core::UnderlineStyle::None
+                                    } else {
+                                        nestor_core::UnderlineStyle::Single
+                                    };
+                                    app.apply_format_to_selection(|f| f.underline = Some(next_ul));
+                                }
+                                let ul_drop = paint_split_drop_btn(
+                                    ui,
+                                    egui::vec2(13.0, (pal.fonts.small + 11.0).max(22.0)),
+                                    pal,
+                                    &t.font_ui.underline_tip,
+                                );
+                                if ul_drop.clicked() {
+                                    app.open_ribbon_popover(
+                                        RibbonPopoverKind::Underline,
+                                        ul_btn.rect.left_bottom(),
+                                    );
+                                }
+                            });
+
+                            if ribbon_text_toggle_btn(
+                                ui,
+                                &t.font_ui.strike_symbol,
+                                &t.font_ui.strike_tip,
+                                pal.group_file,
+                                pal,
+                                TextToggleStyle {
+                                    bold: false,
+                                    italic: false,
+                                    underline: false,
+                                    strikethrough: true,
+                                    active: is_strike,
+                                },
+                            )
+                            .clicked()
+                            {
+                                app.apply_format_to_selection(|f| {
+                                    f.strikethrough = Some(!is_strike);
+                                });
                             }
 
                             // Botão dividido Cor do texto [A̲][▾]
@@ -562,7 +784,7 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                                 let text_btn = paint_split_main_btn(
                                     ui,
-                                    egui::vec2(24.0, 22.0),
+                                    egui::vec2(22.0, 22.0),
                                     pal,
                                     &t.ribbon.text_color_apply_tip,
                                 );
@@ -589,7 +811,7 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
 
                                 let drop_btn = paint_split_drop_btn(
                                     ui,
-                                    egui::vec2(14.0, 22.0),
+                                    egui::vec2(13.0, 22.0),
                                     pal,
                                     &t.ribbon.text_color_pick_tip,
                                 );
@@ -610,7 +832,7 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                                 let fill_btn = paint_split_main_btn(
                                     ui,
-                                    egui::vec2(24.0, 22.0),
+                                    egui::vec2(22.0, 22.0),
                                     pal,
                                     &t.ribbon.fill_color_apply_tip,
                                 );
@@ -633,7 +855,7 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
 
                                 let drop_btn = paint_split_drop_btn(
                                     ui,
-                                    egui::vec2(14.0, 22.0),
+                                    egui::vec2(13.0, 22.0),
                                     pal,
                                     &t.ribbon.fill_color_pick_tip,
                                 );
@@ -644,25 +866,28 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                                     );
                                 }
                             });
-                        });
 
-                        if ribbon_small_btn(
-                            ui,
-                            &t.ribbon.clear_format,
-                            &t.ribbon.clear_format_tip,
-                            pal,
-                            SmallBtnStyle {
-                                icon: Some(Icon::ClearFormat),
-                                has_dropdown: false,
-                                accent: None,
-                                active: false,
-                                min_width: 132.0,
-                            },
-                        )
-                        .clicked()
-                        {
-                            app.clear_selection_formats();
-                        }
+                            let more_font_open = app
+                                .ribbon_popover
+                                .as_ref()
+                                .is_some_and(|p| p.kind == RibbonPopoverKind::FontDetails);
+                            let more_font_btn = ribbon_icon_btn(
+                                ui,
+                                Icon::MoreDots,
+                                &t.font_ui.more_tip,
+                                pal.group_file,
+                                pal,
+                                more_font_open,
+                                true,
+                            );
+                            if more_font_btn.clicked() {
+                                app.cell_fonts.ensure_family_list(ui.ctx());
+                                app.open_ribbon_popover(
+                                    RibbonPopoverKind::FontDetails,
+                                    more_font_btn.rect.left_bottom(),
+                                );
+                            }
+                        });
                     });
                 });
                 group_sep(ui, pal);
@@ -890,6 +1115,66 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                                 app.adjust_decimals(-1);
                             }
                         });
+                    });
+                });
+                group_sep(ui, pal);
+            }
+
+            // 5b. Formatação condicional e Gráficos (estilo Excel)
+            if avail_w > 980.0 {
+                let cf_open = app
+                    .ribbon_popover
+                    .as_ref()
+                    .is_some_and(|p| p.kind == RibbonPopoverKind::ConditionalFormat)
+                    || app.show_cf_panel;
+                let has_rules = !app.document.schema.conditional_formats.is_empty();
+                let charts_open = app
+                    .ribbon_popover
+                    .as_ref()
+                    .is_some_and(|p| p.kind == RibbonPopoverKind::Charts)
+                    || app.show_charts_panel;
+                let has_charts = app.document.schema.charts.iter().any(|c| c.enabled);
+                group_box(ui, &t.conditional.ribbon_btn, pal, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(3.0, 0.0);
+                        let cf_btn = ribbon_tall_btn(
+                            ui,
+                            Icon::ConditionalFormat,
+                            &t.conditional.ribbon_btn,
+                            &t.conditional.ribbon_tip,
+                            pal,
+                            TallBtnStyle {
+                                has_dropdown: true,
+                                accent: pal.group_format,
+                                active: cf_open || has_rules,
+                                enabled: true,
+                            },
+                        );
+                        if cf_btn.clicked() {
+                            app.open_ribbon_popover(
+                                RibbonPopoverKind::ConditionalFormat,
+                                cf_btn.rect.left_bottom(),
+                            );
+                        }
+                        let ch_btn = ribbon_tall_btn(
+                            ui,
+                            Icon::ChartGantt,
+                            &t.charts.ribbon_btn,
+                            &t.charts.ribbon_tip,
+                            pal,
+                            TallBtnStyle {
+                                has_dropdown: true,
+                                accent: pal.group_format,
+                                active: charts_open || has_charts,
+                                enabled: true,
+                            },
+                        );
+                        if ch_btn.clicked() {
+                            app.open_ribbon_popover(
+                                RibbonPopoverKind::Charts,
+                                ch_btn.rect.left_bottom(),
+                            );
+                        }
                     });
                 });
                 group_sep(ui, pal);
@@ -1446,9 +1731,11 @@ fn ribbon_text_toggle_btn(
     let TextToggleStyle {
         bold,
         italic,
+        underline,
+        strikethrough,
         active,
     } = style;
-    let size = egui::vec2(25.0, (pal.fonts.small + 11.0).max(22.0));
+    let size = egui::vec2(23.0, (pal.fonts.small + 11.0).max(22.0));
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let (fill, border, _, text_col) = resolve_btn_colors(&resp, accent, pal, active, true);
     ui.painter().rect(
@@ -1466,6 +1753,16 @@ fn ribbon_text_toggle_btn(
             font_id: pal.fonts.body_font(),
             color: text_col,
             italics: italic,
+            underline: if underline {
+                egui::Stroke::new(1.0_f32, text_col)
+            } else {
+                egui::Stroke::NONE
+            },
+            strikethrough: if strikethrough {
+                egui::Stroke::new(1.0_f32, text_col)
+            } else {
+                egui::Stroke::NONE
+            },
             ..Default::default()
         },
     );

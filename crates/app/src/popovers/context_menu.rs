@@ -48,8 +48,7 @@ pub(super) fn draw_context_menu(ctx: &egui::Context, app: &mut EditorApp, pal: &
                         )
                         .1
                         {
-                            app.copy_selection();
-                            app.clear_selected_cells();
+                            app.cut_selection();
                             keep_open = false;
                         }
                         if menu_item(
@@ -76,6 +75,40 @@ pub(super) fn draw_context_menu(ctx: &egui::Context, app: &mut EditorApp, pal: &
                             app.paste_from_clipboard();
                             keep_open = false;
                         }
+                        if menu_item(
+                            ui,
+                            MenuItem::new(&t.clipboard.paste_values)
+                                .icon(Icon::Paste)
+                                .shortcut("Ctrl+Shift+V"),
+                            pal,
+                        )
+                        .1
+                        {
+                            app.paste_special(crate::clipboard::PasteSpecialMode::ValuesOnly);
+                            keep_open = false;
+                        }
+                        if app.internal_clipboard.is_some() {
+                            if menu_item(
+                                ui,
+                                MenuItem::new(&t.clipboard.paste_formulas).icon(Icon::Fx),
+                                pal,
+                            )
+                            .1
+                            {
+                                app.paste_special(crate::clipboard::PasteSpecialMode::FormulasOnly);
+                                keep_open = false;
+                            }
+                            if menu_item(
+                                ui,
+                                MenuItem::new(&t.clipboard.paste_format).icon(Icon::Palette),
+                                pal,
+                            )
+                            .1
+                            {
+                                app.paste_special(crate::clipboard::PasteSpecialMode::FormatOnly);
+                                keep_open = false;
+                            }
+                        }
                         menu_separator(ui, pal);
                         menu_section_label(ui, &t.context_menu.sec_format, pal);
                         if menu_item(
@@ -100,6 +133,35 @@ pub(super) fn draw_context_menu(ctx: &egui::Context, app: &mut EditorApp, pal: &
                         {
                             app.clear_selection_formats();
                             keep_open = false;
+                        }
+                        let col_has_data_bar =
+                            app.document.schema.conditional_formats.iter().any(|r| {
+                                r.enabled
+                                    && r.field_id == address.field_id
+                                    && matches!(
+                                        r.kind,
+                                        nestor_core::ConditionalRuleKind::DataBar { .. }
+                                    )
+                            });
+                        if col_has_data_bar {
+                            let is_ignored = app
+                                .document
+                                .cell_formats
+                                .get(address)
+                                .and_then(|f| f.ignore_data_bar)
+                                .unwrap_or(false);
+                            let lbl = if is_ignored {
+                                &t.context_menu.restore_data_bar_cell
+                            } else {
+                                &t.context_menu.ignore_data_bar_cell
+                            };
+                            if menu_item(ui, MenuItem::new(lbl).icon(Icon::ConditionalFormat), pal)
+                                .1
+                            {
+                                let next_val = if is_ignored { None } else { Some(true) };
+                                app.apply_format_to_selection(|f| f.ignore_data_bar = next_val);
+                                keep_open = false;
+                            }
                         }
                         if menu_item(
                             ui,
@@ -254,6 +316,19 @@ pub(super) fn draw_context_menu(ctx: &egui::Context, app: &mut EditorApp, pal: &
                         }
                         if menu_item(
                             ui,
+                            MenuItem::new(&t.clipboard.cut_btn)
+                                .icon(Icon::Scissors)
+                                .shortcut("Ctrl+X"),
+                            pal,
+                        )
+                        .1
+                        {
+                            app.select_record(*record_id, false, false);
+                            app.cut_selection();
+                            keep_open = false;
+                        }
+                        if menu_item(
+                            ui,
                             MenuItem::new(&t.context_menu.copy_record)
                                 .icon(Icon::Copy)
                                 .shortcut("Ctrl+C"),
@@ -368,6 +443,19 @@ pub(super) fn draw_context_menu(ctx: &egui::Context, app: &mut EditorApp, pal: &
                             }
                             if menu_item(
                                 ui,
+                                MenuItem::new(&t.clipboard.cut_btn)
+                                    .icon(Icon::Scissors)
+                                    .shortcut("Ctrl+X"),
+                                pal,
+                            )
+                            .1
+                            {
+                                app.select_column(*type_id, *field_id, false, false);
+                                app.cut_selection();
+                                keep_open = false;
+                            }
+                            if menu_item(
+                                ui,
                                 MenuItem::new(&t.context_menu.copy_column)
                                     .icon(Icon::Copy)
                                     .shortcut("Ctrl+C"),
@@ -404,6 +492,37 @@ pub(super) fn draw_context_menu(ctx: &egui::Context, app: &mut EditorApp, pal: &
                             .1
                             {
                                 app.open_column_config_popover(*type_id, *field_id, cm.pos);
+                                keep_open = false;
+                            }
+                            if menu_item(
+                                ui,
+                                MenuItem::new(&t.context_menu.interpret_column).icon(Icon::Check),
+                                pal,
+                            )
+                            .1
+                            {
+                                app.interpret_column_type_and_format(*type_id, *field_id);
+                                keep_open = false;
+                            }
+                            if menu_item(
+                                ui,
+                                MenuItem::new(&t.conditional.manage_rules)
+                                    .icon(Icon::ConditionalFormat),
+                                pal,
+                            )
+                            .1
+                            {
+                                app.open_cf_panel(Some(*field_id));
+                                keep_open = false;
+                            }
+                            if menu_item(
+                                ui,
+                                MenuItem::new(&t.charts.ctx_configure_gantt).icon(Icon::ChartGantt),
+                                pal,
+                            )
+                            .1
+                            {
+                                app.open_or_create_gantt_for_block(*type_id);
                                 keep_open = false;
                             }
                             if menu_item(
@@ -456,17 +575,37 @@ pub(super) fn draw_context_menu(ctx: &egui::Context, app: &mut EditorApp, pal: &
                                 .schema
                                 .find_field(*field_id)
                                 .is_some_and(|(_, f)| f.is_calculated());
-                            if col_has_formula
-                                && menu_item(
+                            if col_has_formula {
+                                let missing_n =
+                                    *cm.missing_children_count.get_or_insert_with(|| {
+                                        app.document.count_parents_without_child(*type_id)
+                                    });
+                                if missing_n > 0
+                                    && menu_item(
+                                        ui,
+                                        MenuItem::new(&fmt1(
+                                            &t.formulas.create_missing_children,
+                                            missing_n,
+                                        ))
+                                        .icon(Icon::ArrowNested),
+                                        pal,
+                                    )
+                                    .1
+                                {
+                                    app.create_missing_children_for_type(*type_id);
+                                    keep_open = false;
+                                }
+                                if menu_item(
                                     ui,
                                     MenuItem::new(&t.formulas.ctx_remove_formula)
                                         .icon(Icon::Eraser),
                                     pal,
                                 )
                                 .1
-                            {
-                                app.request_remove_column_formula(*type_id, *field_id);
-                                keep_open = false;
+                                {
+                                    app.request_remove_column_formula(*type_id, *field_id);
+                                    keep_open = false;
+                                }
                             }
                             if menu_item(
                                 ui,
@@ -609,6 +748,16 @@ pub(super) fn draw_context_menu(ctx: &egui::Context, app: &mut EditorApp, pal: &
 
                         menu_separator(ui, pal);
                         menu_section_label(ui, &t.context_menu.sec_view, pal);
+                        if menu_item(
+                            ui,
+                            MenuItem::new(&t.charts.ctx_configure_gantt).icon(Icon::ChartGantt),
+                            pal,
+                        )
+                        .1
+                        {
+                            app.open_or_create_gantt_for_block(*type_id);
+                            keep_open = false;
+                        }
                         if *type_id != app.document.schema.root_type {
                             if let Some(cfid) = collection_field {
                                 let collapsed = app.view.collapsed_blocks.contains(cfid);

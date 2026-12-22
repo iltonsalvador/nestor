@@ -22,19 +22,25 @@
 //! Inclui `NumberLocale` para separar exibição pt-BR/en da forma canônica persistida.
 
 pub mod custom;
+pub mod input;
 
 pub use custom::{
     apply_custom_format, canonical_to_localized, localized_to_canonical, month_full, month_short,
     validate_custom_format, weekday_full, weekday_short, CustomFormatError,
 };
+pub use input::{
+    format_value_for_edit, infer_column_from_values, infer_value_and_format,
+    merge_inferred_format_into_column, parse_cell_input, parse_flexible_date,
+    parse_flexible_datetime, parse_flexible_decimal, parse_flexible_duration, parse_flexible_time,
+    InferredColumnPlan, ParsedCellInput,
+};
 pub use nestor_core::format_model::{
     Alignment, BoolFormat, ColorRgba, CurrencyPosition, DateFormat, Format, NegativeStyle,
-    NumberFormat, SpecialFormat,
+    NumberFormat, SpecialFormat, TextScript, UnderlineStyle,
 };
 use nestor_core::{
-    format_duration_hms, format_time_hm, format_time_hms, parse_datetime_value,
-    parse_duration_seconds, parse_raw_for_kind, parse_time_seconds, Decimal, NaiveDate, ScalarKind,
-    Value,
+    format_duration_hms, format_time_hm, format_time_hms, parse_raw_for_kind, Decimal, NaiveDate,
+    ScalarKind, Value,
 };
 use nestor_i18n::{fmt3, Locale};
 
@@ -140,8 +146,14 @@ pub struct ResolvedFormat {
     pub alignment: Alignment,
     pub number_format: NumberFormat,
     pub date_format: DateFormat,
+    pub font_family: Option<String>,
+    /// Tamanho da fonte em décimos de ponto (`None` = usa tamanho padrão da grade).
+    pub font_size: Option<u16>,
     pub bold: bool,
     pub italic: bool,
+    pub underline: UnderlineStyle,
+    pub strikethrough: bool,
+    pub script: TextScript,
     pub foreground: Option<ColorRgba>,
     pub background: Option<ColorRgba>,
     pub wrap: bool,
@@ -150,6 +162,48 @@ pub struct ResolvedFormat {
     pub special_format: Option<SpecialFormat>,
     pub force_text: bool,
     pub custom_format: Option<String>,
+}
+
+impl ResolvedFormat {
+    /// Retorna o tamanho de fonte em pontos (`f32`), quando definido.
+    #[must_use]
+    pub fn font_size_pt(&self) -> Option<f32> {
+        self.font_size.map(|v| f32::from(v) / 10.0)
+    }
+
+    /// Sobrepõe propriedades visuais definidas em `overlay` (usado por regras condicionais).
+    pub fn apply_overlay(&mut self, overlay: &Format) {
+        if let Some(ref fam) = overlay.font_family {
+            self.font_family = Some(fam.clone());
+        }
+        if let Some(sz) = overlay.font_size {
+            self.font_size = Some(sz);
+        }
+        if let Some(b) = overlay.bold {
+            self.bold = b;
+        }
+        if let Some(i) = overlay.italic {
+            self.italic = i;
+        }
+        if let Some(ul) = overlay.underline {
+            self.underline = ul;
+        }
+        if let Some(st) = overlay.strikethrough {
+            self.strikethrough = st;
+        }
+        if let Some(sc) = overlay.script {
+            self.script = sc;
+        }
+        if let Some(fg) = overlay.foreground {
+            self.foreground = Some(fg);
+        }
+        if let Some(bg) = overlay.background {
+            self.background = Some(bg);
+        }
+        if let Some(m) = overlay.monospace {
+            self.monospace = m;
+        }
+    }
 }
 
 /// Resolve formato efetivo: `célula ?? coluna ?? padrão do tipo` (R117).
@@ -184,6 +238,12 @@ pub fn resolve_format(
             .and_then(|x| x.date_format.clone())
             .or_else(|| col.and_then(|x| x.date_format.clone()))
             .unwrap_or(DateFormat::PtBr),
+        font_family: c
+            .and_then(|x| x.font_family.clone())
+            .or_else(|| col.and_then(|x| x.font_family.clone())),
+        font_size: c
+            .and_then(|x| x.font_size)
+            .or_else(|| col.and_then(|x| x.font_size)),
         bold: c
             .and_then(|x| x.bold)
             .or_else(|| col.and_then(|x| x.bold))
@@ -192,6 +252,18 @@ pub fn resolve_format(
             .and_then(|x| x.italic)
             .or_else(|| col.and_then(|x| x.italic))
             .unwrap_or(false),
+        underline: c
+            .and_then(|x| x.underline)
+            .or_else(|| col.and_then(|x| x.underline))
+            .unwrap_or(UnderlineStyle::None),
+        strikethrough: c
+            .and_then(|x| x.strikethrough)
+            .or_else(|| col.and_then(|x| x.strikethrough))
+            .unwrap_or(false),
+        script: c
+            .and_then(|x| x.script)
+            .or_else(|| col.and_then(|x| x.script))
+            .unwrap_or(TextScript::Normal),
         foreground: c
             .and_then(|x| x.foreground)
             .or_else(|| col.and_then(|x| x.foreground)),
@@ -747,7 +819,7 @@ pub fn parse_user_input(raw: &str, kind: ScalarKind, default_year: i32) -> Value
     parse_raw_for_kind(raw, kind, default_year)
 }
 
-/// Interpreta entrada do usuário levando em conta o formato da coluna (ex.: Percentual, Especiais, Hora/Duração).
+/// Interpreta entrada do usuário levando em conta o formato da coluna/célula (ex.: Percentual, Datas, Especiais, Hora/Duração).
 #[must_use]
 pub fn parse_user_input_with_format(
     raw: &str,
@@ -755,84 +827,7 @@ pub fn parse_user_input_with_format(
     column_fmt: Option<&Format>,
     default_year: i32,
 ) -> Value {
-    let trimmed = raw.trim();
-    if let Some(fmt) = column_fmt {
-        if fmt.force_text == Some(true) || kind == ScalarKind::Text {
-            if raw.is_empty() {
-                return Value::Null;
-            }
-            if let Some(spec) = fmt.special_format {
-                match spec {
-                    SpecialFormat::Cpf
-                    | SpecialFormat::Cnpj
-                    | SpecialFormat::Cep
-                    | SpecialFormat::PhoneBr => {
-                        let digits: String =
-                            trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
-                        return if digits.is_empty() {
-                            Value::Text(raw.to_string())
-                        } else {
-                            Value::Text(digits)
-                        };
-                    }
-                    SpecialFormat::Url => return Value::Text(trimmed.to_string()),
-                }
-            }
-            return Value::Text(raw.to_string());
-        }
-
-        if kind == ScalarKind::Number {
-            if trimmed.is_empty() {
-                return Value::Null;
-            }
-            if let Some(NumberFormat::Percent { .. }) = fmt.number_format {
-                let without_pct = trimmed.strip_suffix('%').unwrap_or(trimmed).trim();
-                if let Ok(d) = Decimal::parse_user_input(without_pct) {
-                    let frac = d.div_rounded(Decimal::from_i64(100), 6).unwrap_or(d);
-                    return Value::Number(frac);
-                }
-                return Value::Invalid {
-                    raw: raw.to_string(),
-                    target: ScalarKind::Number,
-                };
-            }
-            // Aceita símbolo '%' mesmo em colunas gerais se digitado explicitamente.
-            if let Some(body) = trimmed.strip_suffix('%') {
-                if let Ok(d) = Decimal::parse_user_input(body.trim()) {
-                    let frac = d.div_rounded(Decimal::from_i64(100), 6).unwrap_or(d);
-                    return Value::Number(frac);
-                }
-            }
-        }
-
-        if kind == ScalarKind::Date {
-            if trimmed.is_empty() {
-                return Value::Null;
-            }
-            if let Some(df) = &fmt.date_format {
-                match df {
-                    DateFormat::TimeHm | DateFormat::TimeHms => {
-                        if let Some(secs) = parse_time_seconds(trimmed) {
-                            return Value::Time(secs);
-                        }
-                    }
-                    DateFormat::DurationHms => {
-                        if let Some(secs) = parse_duration_seconds(trimmed) {
-                            return Value::Duration(secs);
-                        }
-                    }
-                    DateFormat::DateTimePtBr => {
-                        if let Some((date, seconds)) = parse_datetime_value(trimmed, default_year) {
-                            return Value::DateTime { date, seconds };
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    parse_raw_for_kind(raw, kind, default_year)
+    input::parse_with_format_compat(raw, kind, column_fmt, default_year)
 }
 
 #[cfg(test)]

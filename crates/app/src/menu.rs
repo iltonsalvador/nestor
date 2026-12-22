@@ -40,6 +40,7 @@ pub struct MenuItem<'a> {
     pub checked: bool,
     pub destructive: bool,
     pub has_submenu: bool,
+    pub label_font: Option<egui::FontFamily>,
 }
 
 impl<'a> MenuItem<'a> {
@@ -54,7 +55,14 @@ impl<'a> MenuItem<'a> {
             checked: false,
             destructive: false,
             has_submenu: false,
+            label_font: None,
         }
+    }
+
+    #[must_use]
+    pub fn font_family(mut self, family: egui::FontFamily) -> Self {
+        self.label_font = Some(family);
+        self
     }
 
     #[must_use]
@@ -348,11 +356,15 @@ pub fn menu_item_nav(
         egui::pos2(text_left, rect.top()),
         egui::pos2(text_left + max_label_w, rect.bottom()),
     );
+    let label_font = spec.label_font.map_or_else(
+        || FontId::proportional(pal.fonts.body),
+        |fam| FontId::new(pal.fonts.body, fam),
+    );
     ui.painter().with_clip_rect(clip).text(
         egui::pos2(text_left, rect.center().y),
         Align2::LEFT_CENTER,
         spec.label,
-        FontId::proportional(pal.fonts.body),
+        label_font,
         fg,
     );
 

@@ -1367,6 +1367,50 @@ impl EvalCache {
         st.eval_stack = stack;
         res
     }
+
+    /// Avalia uma expressão canônica pré-compilada no contexto de `record_id`
+    /// sem poluir o cache de células (usado em regras de formatação condicional).
+    #[must_use]
+    pub fn eval_compiled_expr(
+        &self,
+        doc: &Document,
+        scope: &dyn VisibilityScope,
+        record_id: RecordId,
+        expr: &CompiledExpr,
+        is_en: bool,
+    ) -> EvalValue {
+        let mut st = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if !st.schema_built {
+            drop(st);
+            self.rebuild_schema(doc);
+            st = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        }
+        if st.last_is_en != Some(is_en) {
+            st.values.clear();
+            st.lookup_indexes.clear();
+            st.all_agg_cache.clear();
+            st.running_sum_cache.clear();
+            st.last_is_en = Some(is_en);
+        }
+        let mut stack = std::mem::take(&mut st.eval_stack);
+        stack.clear();
+        let res = eval_expr(&mut st, doc, scope, record_id, expr, is_en, &mut stack);
+        st.eval_stack = stack;
+        res
+    }
+}
+
+/// Compila uma fórmula canônica (`@F`/`@B`/`@C`) para o bloco `type_id`.
+#[must_use]
+pub fn compile_canonical_expr(
+    canon: &str,
+    type_id: TypeId,
+    schema: &nestor_core::Schema,
+) -> CompiledExpr {
+    parse_formula(canon, FormulaLocale::Canonical)
+        .ok()
+        .and_then(|p| compile_parsed_expr(&p, type_id, schema).ok())
+        .unwrap_or(CompiledExpr::Error(FormulaError::Value))
 }
 
 fn eval_cell_inner(

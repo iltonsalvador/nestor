@@ -272,7 +272,7 @@ impl EditorApp {
         let loc = self.formula_locale();
         self.address_bar_buffer = if let Some(ov) = self.document.cell_overrides.get(&addr) {
             match ov {
-                CellOverride::Literal(v) => v.to_raw_string(),
+                CellOverride::Literal(v) => self.format_cell_for_edit(addr, v),
                 CellOverride::Formula(canon) => {
                     if let Some(rec) = self.document.record(addr.record_id) {
                         canonical_to_display(canon, rec.type_id, &self.document.schema, loc)
@@ -285,21 +285,25 @@ impl EditorApp {
             if let Some(canon) = &field.formula {
                 canonical_to_display(canon, tid, &self.document.schema, loc)
             } else {
-                self.document.cell_value(addr).to_raw_string()
+                let val = self.document.cell_value(addr).clone();
+                self.format_cell_for_edit(addr, &val)
             }
         } else {
-            self.document.cell_value(addr).to_raw_string()
+            let val = self.document.cell_value(addr).clone();
+            self.format_cell_for_edit(addr, &val)
         };
         self.address_bar_dirty = false;
     }
 
     pub fn apply_op(&mut self, op: Operation, label: &str) {
         self.cancel_background_view_rebuild();
+        let op_for_oplog = self.current_path.as_ref().map(|_| op.clone());
         match self
             .history
             .apply(std::sync::Arc::make_mut(&mut self.document), op, label)
         {
             Ok(inv) => {
+                self.view_cache.eval_cache.refresh_volatiles();
                 let report = self
                     .view_cache
                     .apply_invalidation(&self.document, &self.view, &inv);
@@ -323,7 +327,10 @@ impl EditorApp {
                     }
                 }
                 self.update_quick_summary();
-                self.maybe_write_recovery();
+                self.maybe_refresh_lock_heartbeat();
+                if let Some(op_delta) = op_for_oplog {
+                    self.append_recovery_oplog_async(op_delta);
+                }
             }
             Err(e) => {
                 self.error_banner = Some(self.format_op_error(&e));
@@ -512,6 +519,11 @@ impl EditorApp {
             &t.schema_defaults.root_type_name,
         ));
         self.history.clear();
+        self.doc_identity = None;
+        self.oplog_seq = 0;
+        self.last_lock_heartbeat = None;
+        self.pending_auto_infer_columns.clear();
+        self.internal_clipboard = None;
         self.view = ViewState::new();
         self.current_path = None;
         self.sync_warning = None;
@@ -582,15 +594,68 @@ impl EditorApp {
     pub(super) fn finish_open_path(&mut self, path: PathBuf, lock: DocumentLock) {
         self.cancel_background_quick_summary();
         self.flush_background_tasks();
-        let has_recovery = SqliteStore::recovery_path_for(&path).exists();
-        match self.store.load(&path) {
+        let has_recovery = SqliteStore::has_recovery(&path);
+        let file_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+
+        if file_bytes >= ASYNC_OPEN_MIN_BYTES {
+            let path_bg = path.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let join = std::thread::spawn(move || {
+                let store = SqliteStore::new();
+                let res = store.load(&path_bg);
+                let identity = res
+                    .as_ref()
+                    .ok()
+                    .and_then(|_| SqliteStore::read_document_identity(&path_bg));
+                let _ = tx.send(BackgroundOpenResult {
+                    path: path_bg,
+                    lock,
+                    has_recovery,
+                    identity,
+                    result: res,
+                });
+            });
+            self.background_open = Some(BackgroundOpenHandle { rx, join });
+            self.status_message = self.t().messages.opening_in_progress.clone();
+            return;
+        }
+
+        let res = self.store.load(&path);
+        let identity = res
+            .as_ref()
+            .ok()
+            .and_then(|_| SqliteStore::read_document_identity(&path));
+        self.apply_loaded_document(BackgroundOpenResult {
+            path,
+            lock,
+            has_recovery,
+            identity,
+            result: res,
+        });
+    }
+
+    fn apply_loaded_document(&mut self, loaded: BackgroundOpenResult) {
+        let BackgroundOpenResult {
+            path,
+            lock,
+            has_recovery,
+            identity,
+            result,
+        } = loaded;
+        match result {
             Ok((doc, view)) => {
+                let t0 = std::time::Instant::now();
                 self.release_current_lock();
                 self.doc_lock = Some(lock);
+                self.last_lock_heartbeat = Some(std::time::Instant::now());
+                self.doc_identity = identity;
+                self.oplog_seq = 0;
                 self.sync_warning = detect_sync_or_network_path(&path);
                 self.document = std::sync::Arc::new(doc);
                 self.view = view;
                 self.history.clear();
+                self.pending_auto_infer_columns.clear();
+                self.internal_clipboard = None;
                 self.view_dirty = false;
                 self.current_path = Some(path.clone());
                 self.edit_session = None;
@@ -600,6 +665,11 @@ impl EditorApp {
                 self.save_session_state();
                 self.rebuild_view_and_layout();
                 self.select_first_cell();
+                tracing::info!(
+                    layout_ms = t0.elapsed().as_millis() as u64,
+                    records = self.document.total_records(),
+                    "applied opened document to UI"
+                );
                 self.status_message = fmt1(&self.t().messages.opened_path, path.display());
                 self.error_banner = None;
                 if has_recovery {
@@ -619,30 +689,47 @@ impl EditorApp {
 
     pub fn save(&mut self) {
         if let Some(path) = self.current_path.clone() {
-            self.flush_background_tasks();
-            let doc_snap = std::sync::Arc::clone(&self.document);
-            let view_snap = self.view.clone();
-            let revision = self.doc_revision;
-            let history_pos = self.history.position();
-            let path_bg = path.clone();
-            let (tx, rx) = std::sync::mpsc::channel();
-            let join = std::thread::spawn(move || {
-                let store = SqliteStore::new();
-                let res = match store.save(&path_bg, &doc_snap, &view_snap) {
-                    Ok(()) => Ok(store.clear_recovery(&path_bg).err()),
-                    Err(e) => Err(e),
-                };
-                let _ = tx.send(BackgroundSaveResult {
-                    path: path_bg,
-                    revision,
-                    history_pos,
-                    result: res,
-                });
-            });
-            self.background_save = Some(BackgroundSaveHandle { rx, join });
+            self.spawn_background_save(path, None, false);
         } else {
             self.save_as();
         }
+    }
+
+    fn spawn_background_save(
+        &mut self,
+        path: PathBuf,
+        new_lock: Option<DocumentLock>,
+        is_save_as: bool,
+    ) {
+        self.flush_background_tasks();
+        let doc_snap = std::sync::Arc::clone(&self.document);
+        let view_snap = self.view.clone();
+        let revision = self.doc_revision;
+        let history_pos = self.history.position();
+        let path_bg = path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let join = std::thread::spawn(move || {
+            let store = SqliteStore::new();
+            let res = match store.save(&path_bg, &doc_snap, &view_snap) {
+                Ok(()) => Ok(store.clear_recovery(&path_bg).err()),
+                Err(e) => Err(e),
+            };
+            let saved_identity = res
+                .as_ref()
+                .ok()
+                .and_then(|_| SqliteStore::read_document_identity(&path_bg));
+            let _ = tx.send(BackgroundSaveResult {
+                path: path_bg,
+                revision,
+                history_pos,
+                is_save_as,
+                new_lock,
+                saved_identity,
+                result: res,
+            });
+        });
+        self.background_save = Some(BackgroundSaveHandle { rx, join });
+        self.status_message = self.t().messages.saving_in_progress.clone();
     }
 
     pub fn save_as(&mut self) {
@@ -674,33 +761,7 @@ impl EditorApp {
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                 std::sync::Arc::make_mut(&mut self.document).title = stem.to_string();
             }
-            match self.store.save(&path, &self.document, &self.view) {
-                Ok(()) => {
-                    let rec_err = self.store.clear_recovery(&path).err();
-                    if let Some(l) = new_lock {
-                        self.release_current_lock();
-                        self.doc_lock = Some(l);
-                    }
-                    self.current_path = Some(path.clone());
-                    self.sync_warning = detect_sync_or_network_path(&path);
-                    self.history.mark_saved();
-                    self.view_dirty = false;
-                    self.session_state.record_recent_file(&path);
-                    self.save_session_state();
-                    self.status_message = fmt1(&self.t().messages.saved_as_path, path.display());
-                    if let Some(err) = rec_err {
-                        self.error_banner = Some(self.format_store_error(&err));
-                    } else {
-                        self.error_banner = None;
-                    }
-                }
-                Err(e) => {
-                    if let Some(l) = new_lock {
-                        l.release();
-                    }
-                    self.error_banner = Some(self.format_store_error(&e));
-                }
-            }
+            self.spawn_background_save(path, new_lock, true);
         }
     }
 
@@ -723,8 +784,19 @@ impl EditorApp {
     }
 
     #[must_use]
+    pub fn is_saving(&self) -> bool {
+        self.background_save.is_some()
+    }
+
+    #[must_use]
+    pub fn is_opening(&self) -> bool {
+        self.background_open.is_some()
+    }
+
+    #[must_use]
     pub fn has_background_tasks(&self) -> bool {
         self.background_save.is_some()
+            || self.background_open.is_some()
             || self.background_recovery.is_some()
             || self.background_view_rebuild.is_some()
             || self.background_quick_summary.is_some()
@@ -734,18 +806,54 @@ impl EditorApp {
     pub(super) fn apply_background_save_result(&mut self, res: BackgroundSaveResult) {
         match res.result {
             Ok(rec_err) => {
+                if let Some(l) = res.new_lock {
+                    self.release_current_lock();
+                    self.doc_lock = Some(l);
+                    self.last_lock_heartbeat = Some(std::time::Instant::now());
+                }
+                if res.is_save_as {
+                    self.current_path = Some(res.path.clone());
+                    self.sync_warning = detect_sync_or_network_path(&res.path);
+                    self.session_state.record_recent_file(&res.path);
+                    self.save_session_state();
+                }
+                self.doc_identity = res.saved_identity;
+                self.oplog_seq = 0;
                 if self.doc_revision == res.revision && self.history.position() == res.history_pos {
                     self.history.mark_saved();
                     self.view_dirty = false;
                 }
-                self.status_message = fmt1(&self.t().messages.saved_path, res.path.display());
+                self.status_message = if res.is_save_as {
+                    fmt1(&self.t().messages.saved_as_path, res.path.display())
+                } else {
+                    fmt1(&self.t().messages.saved_path, res.path.display())
+                };
                 self.error_banner = rec_err.map(|e| self.format_store_error(&e));
             }
-            Err(e) => self.error_banner = Some(self.format_store_error(&e)),
+            Err(e) => {
+                if let Some(l) = res.new_lock {
+                    l.release();
+                }
+                self.error_banner = Some(self.format_store_error(&e));
+            }
         }
     }
 
-    pub fn poll_background_tasks(&mut self) {
+    fn poll_background_file_io(&mut self) {
+        if let Some(handle) = self.background_open.take() {
+            match handle.rx.try_recv() {
+                Ok(res) => {
+                    let _ = handle.join.join();
+                    self.apply_loaded_document(res);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.background_open = Some(handle);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    let _ = handle.join.join();
+                }
+            }
+        }
         if let Some(handle) = self.background_save.take() {
             match handle.rx.try_recv() {
                 Ok(res) => {
@@ -776,6 +884,10 @@ impl EditorApp {
                 }
             }
         }
+    }
+
+    pub fn poll_background_tasks(&mut self) {
+        self.poll_background_file_io();
         if let Some(handle) = self.background_view_rebuild.take() {
             match handle.rx.try_recv() {
                 Ok(maybe_res) => {
@@ -827,6 +939,13 @@ impl EditorApp {
     }
 
     pub fn flush_background_tasks(&mut self) {
+        if let Some(handle) = self.background_open.take() {
+            let received = handle.rx.recv().ok();
+            let _ = handle.join.join();
+            if let Some(res) = received {
+                self.apply_loaded_document(res);
+            }
+        }
         if let Some(handle) = self.background_save.take() {
             let received = handle.rx.recv().ok();
             let _ = handle.join.join();
@@ -862,25 +981,47 @@ impl EditorApp {
         }
     }
 
-    pub(super) fn maybe_write_recovery(&mut self) {
-        self.poll_background_tasks();
-        if self.has_background_tasks() {
+    fn maybe_refresh_lock_heartbeat(&mut self) {
+        let Some(lock) = &self.doc_lock else {
             return;
+        };
+        let now = std::time::Instant::now();
+        let should_beat = self
+            .last_lock_heartbeat
+            .is_none_or(|prev| now.duration_since(prev).as_secs() >= 30);
+        if should_beat {
+            lock.refresh_heartbeat();
+            self.last_lock_heartbeat = Some(now);
         }
-        if let Some(path) = self.current_path.clone() {
-            self.last_recovery_ops += 1;
-            if self.last_recovery_ops >= 5 {
-                self.last_recovery_ops = 0;
-                let doc_snap = self.document.clone();
-                let view_snap = self.view.clone();
-                let (tx, rx) = std::sync::mpsc::channel();
-                let join = std::thread::spawn(move || {
-                    let res = SqliteStore::new().save_recovery(&path, &doc_snap, &view_snap);
-                    let _ = tx.send(res);
-                });
-                self.background_recovery = Some(BackgroundRecoveryHandle { rx, join });
+    }
+
+    /// Anexa o delta da operação em `.recovery.oplog` ($O(\Delta)$, Onda 2 de M7) em thread dedicada.
+    fn append_recovery_oplog_async(&mut self, op: Operation) {
+        let Some(path) = self.current_path.clone() else {
+            return;
+        };
+        if self.doc_identity.is_none() {
+            self.doc_identity = SqliteStore::read_document_identity(&path);
+        }
+        let Some(identity) = self.doc_identity else {
+            return;
+        };
+        // Aguarda eventual gravação anterior de oplog (sub-milissegundo) para preservar ordem dos frames.
+        if let Some(prev) = self.background_recovery.take() {
+            let received = prev.rx.recv().ok();
+            let _ = prev.join.join();
+            if let Some(Err(e)) = received {
+                self.error_banner = Some(self.format_store_error(&e));
             }
         }
+        self.oplog_seq = self.oplog_seq.saturating_add(1);
+        let seq = self.oplog_seq;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let join = std::thread::spawn(move || {
+            let res = nestor_store::append_oplog_operation(&path, identity, seq, &op);
+            let _ = tx.send(res);
+        });
+        self.background_recovery = Some(BackgroundRecoveryHandle { rx, join });
     }
 
     pub fn start_cell_edit(
@@ -889,14 +1030,15 @@ impl EditorApp {
         mode: EditMode,
         initial_text: Option<String>,
     ) {
-        let original_raw = match self.document.cell_overrides.get(&addr) {
-            Some(CellOverride::Literal(v)) => v.to_raw_string(),
-            _ => self.document.cell_value(addr).to_raw_string(),
+        let original_val = match self.document.cell_overrides.get(&addr) {
+            Some(CellOverride::Literal(v)) => v.clone(),
+            _ => self.document.cell_value(addr).clone(),
         };
+        let original_raw = self.format_cell_for_edit(addr, &original_val);
         let buffer = match (mode, initial_text) {
             (EditMode::Typing, Some(t)) => t,
             (EditMode::Typing, None) => String::new(),
-            (EditMode::Editing, _) => original_raw.clone(),
+            (EditMode::Editing, _) => original_raw,
         };
         self.edit_session = Some(EditSession {
             address: addr,
@@ -912,15 +1054,8 @@ impl EditorApp {
         let Some(mut session) = self.edit_session.take() else {
             return true;
         };
-        let kind = self
-            .document
-            .schema
-            .find_field(session.address.field_id)
-            .and_then(|(_, f)| f.scalar_kind())
-            .unwrap_or(ScalarKind::Text);
-        let year = NaiveDate::current_system_year();
-        let parsed = self.parse_for_field(session.address.field_id, &session.buffer, year);
-        if parsed.is_invalid() {
+        let lbl = self.t().messages.op_edit_cell.clone();
+        if let Err(kind) = self.commit_cell_text_value(session.address, &session.buffer, &lbl) {
             session.error_message = Some(fmt2(
                 &self.t().messages.invalid_cell_inline,
                 self.scalar_kind_label(kind),
@@ -929,34 +1064,6 @@ impl EditorApp {
             session.request_initial_focus = true;
             self.edit_session = Some(session);
             return false;
-        }
-        let is_calc = self
-            .document
-            .schema
-            .find_field(session.address.field_id)
-            .is_some_and(|(_, f)| f.is_calculated());
-        if is_calc || self.edit_literal_override {
-            let lbl = self.t().formulas.op_set_override.clone();
-            self.edit_literal_override = false;
-            self.apply_op(
-                Operation::Data(DataOp::SetCellOverride {
-                    address: session.address,
-                    override_val: CellOverride::Literal(parsed),
-                }),
-                &lbl,
-            );
-            return true;
-        }
-        let current = self.document.cell_value(session.address);
-        if current != &parsed {
-            let lbl = self.t().messages.op_edit_cell.clone();
-            self.apply_op(
-                Operation::Data(DataOp::SetCellValue {
-                    address: session.address,
-                    value: parsed,
-                }),
-                &lbl,
-            );
         }
         true
     }

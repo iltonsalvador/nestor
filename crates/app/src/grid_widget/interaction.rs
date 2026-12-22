@@ -203,15 +203,13 @@ pub(super) fn handle_margin_pointer(
 
     if grid_resp.secondary_clicked() {
         if let Some(band) = body_band {
-            app.context_menu = Some(ContextMenuState {
-                target: ContextTarget::RecordBar {
+            app.context_menu = Some(ContextMenuState::open(
+                ContextTarget::RecordBar {
                     record_id: band.root_id,
                     type_id: app.document.schema.root_type,
                 },
                 pos,
-                just_opened: true,
-                nav: crate::menu::MenuNavState::default(),
-            });
+            ));
         }
         return;
     }
@@ -224,6 +222,9 @@ pub(super) fn handle_margin_pointer(
     }
 
     if ui.input(|i| i.pointer.primary_pressed()) {
+        if let Some(fid) = ui.ctx().memory(|m| m.focused()) {
+            ui.ctx().memory_mut(|m| m.surrender_focus(fid));
+        }
         if app.edit_session.is_some() {
             let _ = app.commit_cell_edit();
         }
@@ -303,41 +304,35 @@ pub(super) fn handle_body_pointer(
             {
                 let (label_w, _) = collapsed_block_lane_widths(col.width);
                 if local_x >= col.x && local_x < col.x + label_w {
-                    app.context_menu = Some(ContextMenuState {
-                        target: ContextTarget::HeaderBlock {
+                    app.context_menu = Some(ContextMenuState::open(
+                        ContextTarget::HeaderBlock {
                             type_id: child_type,
                             collection_field: Some(collection_field),
                         },
                         pos,
-                        just_opened: true,
-                        nav: crate::menu::MenuNavState::default(),
-                    });
+                    ));
                     return;
                 }
             }
         }
         if let Some((bar, _)) = hit_test_record_bar(plan, local_x, local_y) {
-            app.context_menu = Some(ContextMenuState {
-                target: ContextTarget::RecordBar {
+            app.context_menu = Some(ContextMenuState::open(
+                ContextTarget::RecordBar {
                     record_id: bar.record_id,
                     type_id: bar.type_id,
                 },
                 pos,
-                just_opened: true,
-                nav: crate::menu::MenuNavState::default(),
-            });
+            ));
             return;
         }
         if let Some(GridTarget::Cell(addr)) = hit_test(plan, local_x, local_y) {
             if !app.is_cell_selected(addr) {
                 app.set_active_cell(addr);
             }
-            app.context_menu = Some(ContextMenuState {
-                target: ContextTarget::Cell { address: addr },
+            app.context_menu = Some(ContextMenuState::open(
+                ContextTarget::Cell { address: addr },
                 pos,
-                just_opened: true,
-                nav: crate::menu::MenuNavState::default(),
-            });
+            ));
         }
         return;
     }
@@ -381,6 +376,9 @@ pub(super) fn handle_body_pointer(
     }
 
     if ui.input(|i| i.pointer.primary_pressed()) {
+        if let Some(fid) = ui.ctx().memory(|m| m.focused()) {
+            ui.ctx().memory_mut(|m| m.surrender_focus(fid));
+        }
         if app.edit_session.is_some() {
             let _ = app.commit_cell_edit();
         }
@@ -631,6 +629,25 @@ pub(super) fn handle_grid_scroll_and_keys(
 
     for ev in &events {
         match ev {
+            // No egui-winit/eframe, Ctrl+C / Ctrl+X / Ctrl+V são traduzidos para
+            // Event::Copy / Event::Cut / Event::Paste(String) sem emitir Event::Key.
+            egui::Event::Copy => {
+                app.copy_selection();
+                return;
+            }
+            egui::Event::Cut => {
+                app.cut_selection();
+                return;
+            }
+            egui::Event::Paste(text) => {
+                let mode = if modifiers.shift {
+                    crate::clipboard::PasteSpecialMode::ValuesOnly
+                } else {
+                    crate::clipboard::PasteSpecialMode::All
+                };
+                app.paste_special_with_os_text(mode, Some(text.clone()));
+                return;
+            }
             egui::Event::Text(txt) if !modifiers.ctrl && !modifiers.alt && !modifiers.command => {
                 if txt == " " {
                     if modifiers.shift {
@@ -744,17 +761,24 @@ pub(super) fn handle_grid_scroll_and_keys(
             app.redo();
             return;
         }
+        if i.key_pressed(egui::Key::Escape) && app.internal_clipboard.is_some() {
+            app.clear_clipboard_highlight();
+            return;
+        }
         if cmd && i.key_pressed(egui::Key::C) {
             app.copy_selection();
             return;
         }
         if cmd && i.key_pressed(egui::Key::X) {
-            app.copy_selection();
-            app.clear_selected_cells();
+            app.cut_selection();
             return;
         }
         if cmd && i.key_pressed(egui::Key::V) {
-            app.paste_from_clipboard();
+            if i.modifiers.shift {
+                app.paste_special(crate::clipboard::PasteSpecialMode::ValuesOnly);
+            } else {
+                app.paste_from_clipboard();
+            }
             return;
         }
         if cmd && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)) {

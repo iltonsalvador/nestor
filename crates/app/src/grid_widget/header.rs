@@ -505,15 +505,13 @@ pub(super) fn draw_header(
                                 }
                             }
                         } else if let Some(menu_rect) = menu_rect_opt.filter(|r| r.contains(pos)) {
-                            app.context_menu = Some(ContextMenuState {
-                                target: ContextTarget::HeaderBlock {
+                            app.context_menu = Some(ContextMenuState::open(
+                                ContextTarget::HeaderBlock {
                                     type_id: block.type_id,
                                     collection_field: block.collection_field,
                                 },
-                                pos: egui::pos2(menu_rect.left(), menu_rect.bottom()),
-                                just_opened: true,
-                                nav: crate::menu::MenuNavState::default(),
-                            });
+                                egui::pos2(menu_rect.left(), menu_rect.bottom()),
+                            ));
                         } else if b_rect.contains(pos) {
                             // R52: clique no título apenas foca/seleciona o bloco, NÃO recolhe
                             app.focused_header = Some(FocusedHeaderTarget::Block(block.type_id));
@@ -525,15 +523,13 @@ pub(super) fn draw_header(
         if !overlay_open && ui.input(|i| i.pointer.secondary_clicked()) {
             if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
                 if b_rect.contains(pos) && pointer_hits_grid_layer(ui.ctx(), grid_layer_id, pos) {
-                    app.context_menu = Some(ContextMenuState {
-                        target: ContextTarget::HeaderBlock {
+                    app.context_menu = Some(ContextMenuState::open(
+                        ContextTarget::HeaderBlock {
                             type_id: block.type_id,
                             collection_field: block.collection_field,
                         },
                         pos,
-                        just_opened: true,
-                        nav: crate::menu::MenuNavState::default(),
-                    });
+                    ));
                 }
             }
         }
@@ -815,6 +811,27 @@ pub(super) fn draw_header(
                         }
                     }
                 }
+            }
+            LeafKind::SiblingChart {
+                chart_id,
+                type_id,
+                title,
+            } => {
+                let hit_grid = ui
+                    .input(|i| i.pointer.interact_pos())
+                    .is_some_and(|p| pointer_hits_grid_layer(ui.ctx(), grid_layer_id, p));
+                crate::charts::draw_chart_column_header(
+                    ui,
+                    &cols_header_clip,
+                    app,
+                    pal,
+                    c_rect,
+                    *chart_id,
+                    *type_id,
+                    title,
+                    overlay_open,
+                    hit_grid,
+                );
             }
             LeafKind::Scalar {
                 field_id,
@@ -1156,15 +1173,13 @@ pub(super) fn draw_header(
                             if c_rect.contains(pos)
                                 && pointer_hits_grid_layer(ui.ctx(), grid_layer_id, pos)
                             {
-                                app.context_menu = Some(ContextMenuState {
-                                    target: ContextTarget::HeaderColumn {
+                                app.context_menu = Some(ContextMenuState::open(
+                                    ContextTarget::HeaderColumn {
                                         type_id: col.owner_type,
                                         field_id: *field_id,
                                     },
                                     pos,
-                                    just_opened: true,
-                                    nav: crate::menu::MenuNavState::default(),
-                                });
+                                ));
                             }
                         }
                     }
@@ -1179,6 +1194,9 @@ pub(super) fn draw_header(
                                 && pointer_hits_grid_layer(ui.ctx(), grid_layer_id, pos)
                                 && !border_plus_zone.contains(pos)
                             {
+                                if let Some(fid) = ui.ctx().memory(|m| m.focused()) {
+                                    ui.ctx().memory_mut(|m| m.surrender_focus(fid));
+                                }
                                 if resize_rect.contains(pos) {
                                     app.resizing_col = Some((*field_id, pos.x, col.width));
                                 } else if c_rect.contains(pos)

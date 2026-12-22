@@ -22,6 +22,8 @@
 //! exatamente um campo `List` sem ciclos, garantindo caminho único de blocos na grade
 //! (`docs/03-modelo-e-arquitetura.md`).
 
+use crate::charts::BlockChartDef;
+use crate::conditional::ConditionalFormatRule;
 use crate::format_model::Format;
 use crate::ids::{ColumnGroupId, CustomFormatId, FieldId, TypeId};
 use crate::ColorRgba;
@@ -234,6 +236,10 @@ pub struct Schema {
     pub column_groups: Vec<ColumnGroup>,
     #[serde(default)]
     pub custom_formats: Vec<CustomFormatDef>,
+    #[serde(default)]
+    pub conditional_formats: Vec<ConditionalFormatRule>,
+    #[serde(default)]
+    pub charts: Vec<BlockChartDef>,
 }
 
 impl Schema {
@@ -245,6 +251,8 @@ impl Schema {
             types,
             column_groups: Vec::new(),
             custom_formats: Vec::new(),
+            conditional_formats: Vec::new(),
+            charts: Vec::new(),
         }
     }
 

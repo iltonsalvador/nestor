@@ -297,6 +297,8 @@
     "paste": "粘贴",
     "clear_content": "清除内容",
     "clear_cell_format": "清除单元格格式",
+    "ignore_data_bar_cell": "在此单元格中忽略填充条",
+    "restore_data_bar_cell": "在此单元格中恢复填充条",
     "format_or_change_type": "设置列格式 / 更改类型…",
     "record_bar_title": "记录条 ({0})",
     "fallback_record": "记录",
@@ -319,6 +321,7 @@
     "copy_column": "复制列",
     "paste_in_column": "粘贴到列",
     "clear_column_format": "清除列格式",
+    "interpret_column": "识别类型与格式",
     "rename_column": "重命名列...",
     "change_column_type": "更改列类型...",
     "totals_ellipsis": "汇总 (Σ)...",
@@ -348,12 +351,78 @@
   },
   "colors": {
     "theme_names": [
-      ["白色", "黑色", "浅灰 1", "深蓝灰", "蓝色", "橙色", "灰色", "金色", "浅蓝", "Excel 绿"],
-      ["白色 -5%", "黑色 +50%", "浅灰 -10%", "蓝灰 +80%", "蓝色 +80%", "橙色 +80%", "灰色 +80%", "金色 +80%", "浅蓝 +80%", "绿色 +80%"],
-      ["白色 -15%", "黑色 +35%", "浅灰 -25%", "蓝灰 +60%", "蓝色 +60%", "橙色 +60%", "灰色 +60%", "金色 +60%", "浅蓝 +60%", "绿色 +60%"],
-      ["白色 -25%", "黑色 +25%", "浅灰 -50%", "蓝灰 +40%", "蓝色 +40%", "橙色 +40%", "灰色 +40%", "金色 +40%", "浅蓝 +40%", "绿色 +40%"],
-      ["白色 -35%", "黑色 +15%", "浅灰 -75%", "蓝灰 -25%", "蓝色 -25%", "橙色 -25%", "灰色 -25%", "金色 -25%", "浅蓝 -25%", "绿色 -25%"],
-      ["白色 -50%", "黑色 +5%", "浅灰 -90%", "蓝灰 -50%", "蓝色 -50%", "橙色 -50%", "灰色 -50%", "金色 -50%", "浅蓝 -50%", "绿色 -50%"]
+      [
+        "白色",
+        "黑色",
+        "浅灰 1",
+        "深蓝灰",
+        "蓝色",
+        "橙色",
+        "灰色",
+        "金色",
+        "浅蓝",
+        "Excel 绿"
+      ],
+      [
+        "白色 -5%",
+        "黑色 +50%",
+        "浅灰 -10%",
+        "蓝灰 +80%",
+        "蓝色 +80%",
+        "橙色 +80%",
+        "灰色 +80%",
+        "金色 +80%",
+        "浅蓝 +80%",
+        "绿色 +80%"
+      ],
+      [
+        "白色 -15%",
+        "黑色 +35%",
+        "浅灰 -25%",
+        "蓝灰 +60%",
+        "蓝色 +60%",
+        "橙色 +60%",
+        "灰色 +60%",
+        "金色 +60%",
+        "浅蓝 +60%",
+        "绿色 +60%"
+      ],
+      [
+        "白色 -25%",
+        "黑色 +25%",
+        "浅灰 -50%",
+        "蓝灰 +40%",
+        "蓝色 +40%",
+        "橙色 +40%",
+        "灰色 +40%",
+        "金色 +40%",
+        "浅蓝 +40%",
+        "绿色 +40%"
+      ],
+      [
+        "白色 -35%",
+        "黑色 +15%",
+        "浅灰 -75%",
+        "蓝灰 -25%",
+        "蓝色 -25%",
+        "橙色 -25%",
+        "灰色 -25%",
+        "金色 -25%",
+        "浅蓝 -25%",
+        "绿色 -25%"
+      ],
+      [
+        "白色 -50%",
+        "黑色 +5%",
+        "浅灰 -90%",
+        "蓝灰 -50%",
+        "蓝色 -50%",
+        "橙色 -50%",
+        "灰色 -50%",
+        "金色 -50%",
+        "浅蓝 -50%",
+        "绿色 -50%"
+      ]
     ],
     "standard_names": [
       "深红",
@@ -506,6 +575,8 @@
     "saved_path": "已保存到 {0}",
     "rebuilding_view": "正在更新筛选与排序…",
     "saved_as_path": "已另存为 {0}",
+    "saving_in_progress": "正在保存…",
+    "opening_in_progress": "正在打开…",
     "invalid_cell_inline": "{0} 的值无效：'{1}'（按 Esc 取消）",
     "invalid_cell_bar": "{0} 的值无效：'{1}'",
     "op_edit_cell": "编辑单元格",
@@ -548,6 +619,11 @@
     "op_reorder_cols": "调整列顺序",
     "op_add_col": "添加列",
     "op_change_col_type": "更改列类型",
+    "op_auto_infer_col": "自动调整列类型与格式",
+    "op_interpret_col": "识别列数据",
+    "interpret_col_empty": "该列没有可识别的数据。",
+    "interpret_col_summary": "列已识别为 {0}（已调整 {1} 个单元格）。",
+    "interpret_col_summary_invalid": "列已识别为 {0}（已调整 {1} 个，{2} 个无效）。",
     "op_add_collection": "添加集合",
     "op_rename_block": "重命名数据块",
     "op_remove_col": "删除列",
@@ -611,6 +687,8 @@
     "scope_cell_only": "仅此单元格",
     "scope_whole_column": "整列",
     "keep_data_as_overrides": "保留现有数据作为覆盖值",
+    "create_missing_children": "为无子项的父记录创建子项 ({0})",
+    "op_create_missing_children": "为无子项的父记录创建子项",
     "confirm": "应用",
     "cancel": "取消",
     "remove_prompt": "从 {0} 移除公式：",
@@ -656,20 +734,52 @@
       "positional": "位置"
     },
     "errors": {
-      "div_zero": { "code": "#DIV/0!", "description": "除以零。" },
-      "ref": { "code": "#REF!", "description": "引用了已删除或无效的列或数据块。" },
-      "type": { "code": "#TYPE!", "description": "数据类型与当前运算或函数不兼容。" },
-      "name": { "code": "#NAME?", "description": "无法识别的函数、列或数据块名称。" },
-      "not_found": { "code": "#N/A", "description": "未找到匹配的查找值。" },
-      "cycle": { "code": "#CYCLE!", "description": "检测到公式之间的循环引用。" },
-      "value": { "code": "#VALUE!", "description": "表达式中包含无效的参数或值。" },
-      "num": { "code": "#NUM!", "description": "数值结果超出定义域或支持范围。" }
+      "div_zero": {
+        "code": "#DIV/0!",
+        "description": "除以零。"
+      },
+      "ref": {
+        "code": "#REF!",
+        "description": "引用了已删除或无效的列或数据块。"
+      },
+      "type": {
+        "code": "#TYPE!",
+        "description": "数据类型与当前运算或函数不兼容。"
+      },
+      "name": {
+        "code": "#NAME?",
+        "description": "无法识别的函数、列或数据块名称。"
+      },
+      "not_found": {
+        "code": "#N/A",
+        "description": "未找到匹配的查找值。"
+      },
+      "cycle": {
+        "code": "#CYCLE!",
+        "description": "检测到公式之间的循环引用。"
+      },
+      "value": {
+        "code": "#VALUE!",
+        "description": "表达式中包含无效的参数或值。"
+      },
+      "num": {
+        "code": "#NUM!",
+        "description": "数值结果超出定义域或支持范围。"
+      }
     },
     "keywords": {
       "bool_true": "TRUE",
       "bool_false": "FALSE",
-      "bool_true_aliases": ["YES", "真", "是"],
-      "bool_false_aliases": ["NO", "假", "否"],
+      "bool_true_aliases": [
+        "YES",
+        "真",
+        "是"
+      ],
+      "bool_false_aliases": [
+        "NO",
+        "假",
+        "否"
+      ],
       "list_display": "[列表 ({0})]"
     },
     "syntax": {
@@ -724,287 +834,430 @@
       "ALL": {
         "name": "ALL",
         "aliases": [],
-        "params": ["数据块[列]"],
+        "params": [
+          "数据块[列]"
+        ],
         "description": "返回文档中任意数据块指定列的所有值。",
         "example": "=LOOKUP([产品], ALL(目录[产品]), ALL(目录[价格]))"
       },
       "ALL_PARENT": {
         "name": "ALL_PARENT",
-        "aliases": ["ALL.PARENT", "SAME_PARENT", "SAME.PARENT"],
-        "params": ["数据块[列]"],
+        "aliases": [
+          "ALL.PARENT",
+          "SAME_PARENT",
+          "SAME.PARENT"
+        ],
+        "params": [
+          "数据块[列]"
+        ],
         "description": "返回与当前行共享同一父记录（最近公共祖先）的指定列的所有值。",
         "example": "=SUM(ALL_PARENT(付款[金额]))"
       },
       "SUM": {
         "name": "SUM",
         "aliases": [],
-        "params": ["值", "..."],
+        "params": [
+          "值",
+          "..."
+        ],
         "description": "对列表或参数中的数值求和。空白单元格按 0 计算。",
         "example": "=SUM(明细[小计])"
       },
       "SUM_VISIBLE": {
         "name": "SUM_VISIBLE",
         "aliases": [],
-        "params": ["值", "..."],
+        "params": [
+          "值",
+          "..."
+        ],
         "description": "仅对筛选后当前可见记录的数值求和。",
         "example": "=SUM_VISIBLE(明细[小计])"
       },
       "AVERAGE": {
         "name": "AVERAGE",
-        "aliases": ["AVG"],
-        "params": ["值", "..."],
+        "aliases": [
+          "AVG"
+        ],
+        "params": [
+          "值",
+          "..."
+        ],
         "description": "计算算术平均值，忽略空白单元格。",
         "example": "=AVERAGE(明细[单价])"
       },
       "AVERAGE_VISIBLE": {
         "name": "AVERAGE_VISIBLE",
-        "aliases": ["AVG_VISIBLE"],
-        "params": ["值", "..."],
+        "aliases": [
+          "AVG_VISIBLE"
+        ],
+        "params": [
+          "值",
+          "..."
+        ],
         "description": "仅对可见记录计算平均值，忽略空白。",
         "example": "=AVERAGE_VISIBLE(明细[单价])"
       },
       "MIN": {
         "name": "MIN",
         "aliases": [],
-        "params": ["值", "..."],
+        "params": [
+          "值",
+          "..."
+        ],
         "description": "返回列表或标量参数中的最小值，忽略空白。",
         "example": "=MIN(明细[单价])"
       },
       "MIN_VISIBLE": {
         "name": "MIN_VISIBLE",
         "aliases": [],
-        "params": ["值", "..."],
+        "params": [
+          "值",
+          "..."
+        ],
         "description": "返回可见记录中的最小值。",
         "example": "=MIN_VISIBLE(明细[单价])"
       },
       "MAX": {
         "name": "MAX",
         "aliases": [],
-        "params": ["值", "..."],
+        "params": [
+          "值",
+          "..."
+        ],
         "description": "返回列表或标量参数中的最大值，忽略空白。",
         "example": "=MAX(明细[单价])"
       },
       "MAX_VISIBLE": {
         "name": "MAX_VISIBLE",
         "aliases": [],
-        "params": ["值", "..."],
+        "params": [
+          "值",
+          "..."
+        ],
         "description": "返回可见记录中的最大值。",
         "example": "=MAX_VISIBLE(明细[单价])"
       },
       "COUNT": {
         "name": "COUNT",
-        "aliases": ["COUNTA"],
-        "params": ["集合或值", "..."],
+        "aliases": [
+          "COUNTA"
+        ],
+        "params": [
+          "集合或值",
+          "..."
+        ],
         "description": "统计子集合的记录数或非空单元格数量。",
         "example": "=COUNT(明细)"
       },
       "COUNT_VISIBLE": {
         "name": "COUNT_VISIBLE",
-        "aliases": ["COUNTA_VISIBLE"],
-        "params": ["集合或值", "..."],
+        "aliases": [
+          "COUNTA_VISIBLE"
+        ],
+        "params": [
+          "集合或值",
+          "..."
+        ],
         "description": "统计集合中的可见记录数或非空可见单元格数。",
         "example": "=COUNT_VISIBLE(明细)"
       },
       "COUNTNUM": {
         "name": "COUNTNUM",
         "aliases": [],
-        "params": ["值", "..."],
+        "params": [
+          "值",
+          "..."
+        ],
         "description": "统计列表中的数值个数，忽略空白和文本。",
         "example": "=COUNTNUM(明细[数量])"
       },
       "COUNTNUM_VISIBLE": {
         "name": "COUNTNUM_VISIBLE",
         "aliases": [],
-        "params": ["值", "..."],
+        "params": [
+          "值",
+          "..."
+        ],
         "description": "仅统计可见记录中的数值个数。",
         "example": "=COUNTNUM_VISIBLE(明细[数量])"
       },
       "DISTINCT": {
         "name": "DISTINCT",
         "aliases": [],
-        "params": ["列表"],
+        "params": [
+          "列表"
+        ],
         "description": "统计列表中不重复的非空值个数。",
         "example": "=DISTINCT(明细[产品])"
       },
       "DISTINCT_VISIBLE": {
         "name": "DISTINCT_VISIBLE",
         "aliases": [],
-        "params": ["列表"],
+        "params": [
+          "列表"
+        ],
         "description": "统计可见记录中不重复的非空值个数。",
         "example": "=DISTINCT_VISIBLE(明细[产品])"
       },
       "SUMIF": {
         "name": "SUMIF",
         "aliases": [],
-        "params": ["求和列表", "条件列表", "条件"],
+        "params": [
+          "求和列表",
+          "条件列表",
+          "条件"
+        ],
         "description": "对满足指定条件的数值求和。",
         "example": "=SUMIF(明细[小计], 明细[产品], \"鼠标*\")"
       },
       "SUMIFS": {
         "name": "SUMIFS",
         "aliases": [],
-        "params": ["求和列表", "条件列表1", "条件1", "..."],
+        "params": [
+          "求和列表",
+          "条件列表1",
+          "条件1",
+          "..."
+        ],
         "description": "对同时满足所有（条件列表, 条件）对的数值求和。",
         "example": "=SUMIFS(明细[小计], 明细[产品], \"鼠标*\", 明细[数量], \">2\")"
       },
       "COUNTIF": {
         "name": "COUNTIF",
         "aliases": [],
-        "params": ["列表", "条件"],
+        "params": [
+          "列表",
+          "条件"
+        ],
         "description": "统计列表中满足条件的项数。",
         "example": "=COUNTIF(明细[数量], \">3\")"
       },
       "COUNTIFS": {
         "name": "COUNTIFS",
         "aliases": [],
-        "params": ["条件列表1", "条件1", "..."],
+        "params": [
+          "条件列表1",
+          "条件1",
+          "..."
+        ],
         "description": "统计同时满足所有条件的记录数。",
         "example": "=COUNTIFS(明细[产品], \"鼠标*\", 明细[数量], \">1\")"
       },
       "AVERAGEIF": {
         "name": "AVERAGEIF",
         "aliases": [],
-        "params": ["均值列表", "条件列表", "条件"],
+        "params": [
+          "均值列表",
+          "条件列表",
+          "条件"
+        ],
         "description": "计算满足指定条件的数值平均值。",
         "example": "=AVERAGEIF(明细[单价], 明细[数量], \">=2\")"
       },
       "AVERAGEIFS": {
         "name": "AVERAGEIFS",
         "aliases": [],
-        "params": ["均值列表", "条件列表1", "条件1", "..."],
+        "params": [
+          "均值列表",
+          "条件列表1",
+          "条件1",
+          "..."
+        ],
         "description": "计算同时满足所有条件的数值平均值。",
         "example": "=AVERAGEIFS(明细[单价], 明细[产品], \"鼠标*\", 明细[数量], \">1\")"
       },
       "MAXIFS": {
         "name": "MAXIFS",
         "aliases": [],
-        "params": ["最大值列表", "条件列表1", "条件1", "..."],
+        "params": [
+          "最大值列表",
+          "条件列表1",
+          "条件1",
+          "..."
+        ],
         "description": "返回同时满足所有条件的最大值。",
         "example": "=MAXIFS(明细[单价], 明细[数量], \">1\")"
       },
       "MINIFS": {
         "name": "MINIFS",
         "aliases": [],
-        "params": ["最小值列表", "条件列表1", "条件1", "..."],
+        "params": [
+          "最小值列表",
+          "条件列表1",
+          "条件1",
+          "..."
+        ],
         "description": "返回同时满足所有条件的最小值。",
         "example": "=MINIFS(明细[单价], 明细[数量], \">1\")"
       },
       "IF": {
         "name": "IF",
         "aliases": [],
-        "params": ["条件", "为真返回值", "[为假返回值]"],
+        "params": [
+          "条件",
+          "为真返回值",
+          "[为假返回值]"
+        ],
         "description": "按短路方式评估条件并返回对应分支的结果。",
         "example": "=IF([数量] > 5, \"批发\", \"零售\")"
       },
       "AND": {
         "name": "AND",
         "aliases": [],
-        "params": ["条件1", "..."],
+        "params": [
+          "条件1",
+          "..."
+        ],
         "description": "当所有条件均为真时返回 TRUE。",
         "example": "=AND([数量] > 0, [单价] > 0)"
       },
       "OR": {
         "name": "OR",
         "aliases": [],
-        "params": ["条件1", "..."],
+        "params": [
+          "条件1",
+          "..."
+        ],
         "description": "当至少一个条件为真时返回 TRUE。",
         "example": "=OR([数量] = 0, ISBLANK([产品]))"
       },
       "NOT": {
         "name": "NOT",
         "aliases": [],
-        "params": ["逻辑值"],
+        "params": [
+          "逻辑值"
+        ],
         "description": "对布尔值取反（TRUE ↔ FALSE）。",
         "example": "=NOT(ISBLANK([客户]))"
       },
       "IFERROR": {
         "name": "IFERROR",
         "aliases": [],
-        "params": ["值", "出错返回值"],
+        "params": [
+          "值",
+          "出错返回值"
+        ],
         "description": "当第一个表达式产生错误时返回备选值。",
         "example": "=IFERROR([总计] / [数量], 0)"
       },
       "ISBLANK": {
         "name": "ISBLANK",
         "aliases": [],
-        "params": ["值"],
+        "params": [
+          "值"
+        ],
         "description": "当值为空时返回 TRUE。",
         "example": "=ISBLANK([折扣])"
       },
       "LOOKUP": {
         "name": "LOOKUP",
-        "aliases": ["XLOOKUP"],
-        "params": ["查找值", "键列", "结果列"],
+        "aliases": [
+          "XLOOKUP"
+        ],
+        "params": [
+          "查找值",
+          "键列",
+          "结果列"
+        ],
         "description": "在键列中精确查找并返回结果列中的首个匹配值（未找到返回 #N/A）。",
         "example": "=LOOKUP([产品], ALL(目录[产品]), ALL(目录[价格]))"
       },
       "FILTER": {
         "name": "FILTER",
         "aliases": [],
-        "params": ["列表", "条件"],
+        "params": [
+          "列表",
+          "条件"
+        ],
         "description": "筛选列表中满足条件的元素。",
         "example": "=SUM(FILTER(明细[小计], 明细[小计] > 100))"
       },
       "CONCAT": {
         "name": "CONCAT",
-        "aliases": ["CONCATENATE"],
-        "params": ["文本1", "..."],
+        "aliases": [
+          "CONCATENATE"
+        ],
+        "params": [
+          "文本1",
+          "..."
+        ],
         "description": "将文本和值拼接为单个字符串。",
         "example": "=CONCAT([产品], \" (x\", [数量], \")\")"
       },
       "LEFT": {
         "name": "LEFT",
         "aliases": [],
-        "params": ["文本", "[字符数]"],
+        "params": [
+          "文本",
+          "[字符数]"
+        ],
         "description": "从文本左侧提取指定数量的字符。",
         "example": "=LEFT([产品], 5)"
       },
       "RIGHT": {
         "name": "RIGHT",
         "aliases": [],
-        "params": ["文本", "[字符数]"],
+        "params": [
+          "文本",
+          "[字符数]"
+        ],
         "description": "从文本右侧提取指定数量的字符。",
         "example": "=RIGHT([编码], 4)"
       },
       "MID": {
         "name": "MID",
         "aliases": [],
-        "params": ["文本", "起始位置", "字符数"],
+        "params": [
+          "文本",
+          "起始位置",
+          "字符数"
+        ],
         "description": "从指定起始位置（从 1 开始）提取子字符串。",
         "example": "=MID([编码], 2, 3)"
       },
       "UPPER": {
         "name": "UPPER",
         "aliases": [],
-        "params": ["文本"],
+        "params": [
+          "文本"
+        ],
         "description": "将文本转换为大写。",
         "example": "=UPPER([客户])"
       },
       "LOWER": {
         "name": "LOWER",
         "aliases": [],
-        "params": ["文本"],
+        "params": [
+          "文本"
+        ],
         "description": "将文本转换为小写。",
         "example": "=LOWER([邮箱])"
       },
       "TRIM": {
         "name": "TRIM",
         "aliases": [],
-        "params": ["文本"],
+        "params": [
+          "文本"
+        ],
         "description": "移除文本首尾以及单词之间多余的空格。",
         "example": "=TRIM([客户])"
       },
       "LEN": {
         "name": "LEN",
         "aliases": [],
-        "params": ["文本"],
+        "params": [
+          "文本"
+        ],
         "description": "返回文本的字符长度。",
         "example": "=LEN([产品])"
       },
       "TEXT": {
         "name": "TEXT",
         "aliases": [],
-        "params": ["值", "格式文本"],
+        "params": [
+          "值",
+          "格式文本"
+        ],
         "description": "使用 Nestor 格式语法 (R108) 格式化值。",
         "example": "=TEXT([总计], \"¥#,##0.00\")"
       },
@@ -1025,140 +1278,199 @@
       "DATE": {
         "name": "DATE",
         "aliases": [],
-        "params": ["年", "月", "日"],
+        "params": [
+          "年",
+          "月",
+          "日"
+        ],
         "description": "根据年、月、日构造日期。",
         "example": "=DATE(2026, 12, 25)"
       },
       "YEAR": {
         "name": "YEAR",
         "aliases": [],
-        "params": ["日期"],
+        "params": [
+          "日期"
+        ],
         "description": "从日期或日期时间中提取年份。",
         "example": "=YEAR([日期])"
       },
       "MONTH": {
         "name": "MONTH",
         "aliases": [],
-        "params": ["日期"],
+        "params": [
+          "日期"
+        ],
         "description": "从日期或日期时间中提取月份（1 至 12）。",
         "example": "=MONTH([日期])"
       },
       "DAY": {
         "name": "DAY",
         "aliases": [],
-        "params": ["日期"],
+        "params": [
+          "日期"
+        ],
         "description": "从日期或日期时间中提取日（1 至 31）。",
         "example": "=DAY([日期])"
       },
       "HOUR": {
         "name": "HOUR",
         "aliases": [],
-        "params": ["时间或日期时间"],
+        "params": [
+          "时间或日期时间"
+        ],
         "description": "从时间、日期时间或时长中提取小时。",
         "example": "=HOUR([时间])"
       },
       "MINUTE": {
         "name": "MINUTE",
         "aliases": [],
-        "params": ["时间或日期时间"],
+        "params": [
+          "时间或日期时间"
+        ],
         "description": "从时间、日期时间或时长中提取分钟。",
         "example": "=MINUTE([时间])"
       },
       "SECOND": {
         "name": "SECOND",
         "aliases": [],
-        "params": ["时间或日期时间"],
+        "params": [
+          "时间或日期时间"
+        ],
         "description": "从时间、日期时间或时长中提取秒数。",
         "example": "=SECOND([时间])"
       },
       "DAYS": {
         "name": "DAYS",
         "aliases": [],
-        "params": ["结束日期", "开始日期"],
+        "params": [
+          "结束日期",
+          "开始日期"
+        ],
         "description": "返回两个日期之间相差的天数。",
         "example": "=DAYS([交付日期], [日期])"
       },
       "EDATE": {
         "name": "EDATE",
         "aliases": [],
-        "params": ["开始日期", "月数"],
+        "params": [
+          "开始日期",
+          "月数"
+        ],
         "description": "在指定日期上增加或减去整数个月。",
         "example": "=EDATE([日期], 1)"
       },
       "ROUND": {
         "name": "ROUND",
         "aliases": [],
-        "params": ["数字", "小数位数"],
+        "params": [
+          "数字",
+          "小数位数"
+        ],
         "description": "将数字四舍五入到指定的小数位数。",
         "example": "=ROUND([单价] * 1.15, 2)"
       },
       "ROUNDUP": {
         "name": "ROUNDUP",
         "aliases": [],
-        "params": ["数字", "小数位数"],
+        "params": [
+          "数字",
+          "小数位数"
+        ],
         "description": "远离零方向舍入。",
         "example": "=ROUNDUP([税率], 2)"
       },
       "ROUNDDOWN": {
         "name": "ROUNDDOWN",
         "aliases": [],
-        "params": ["数字", "小数位数"],
+        "params": [
+          "数字",
+          "小数位数"
+        ],
         "description": "向零方向舍入（截断）。",
         "example": "=ROUNDDOWN([税率], 2)"
       },
       "ABS": {
         "name": "ABS",
         "aliases": [],
-        "params": ["数字"],
+        "params": [
+          "数字"
+        ],
         "description": "返回数字的绝对值。",
         "example": "=ABS([余额])"
       },
       "MOD": {
         "name": "MOD",
         "aliases": [],
-        "params": ["被除数", "除数"],
+        "params": [
+          "被除数",
+          "除数"
+        ],
         "description": "返回两数相除的余数（符号与除数相同）。",
         "example": "=MOD([编号], 2)"
       },
       "POWER": {
         "name": "POWER",
         "aliases": [],
-        "params": ["底数", "指数"],
+        "params": [
+          "底数",
+          "指数"
+        ],
         "description": "计算底数的指定次幂。",
         "example": "=POWER([边长], 2)"
       },
       "SQRT": {
         "name": "SQRT",
         "aliases": [],
-        "params": ["数字"],
+        "params": [
+          "数字"
+        ],
         "description": "返回非负数的平方根。",
         "example": "=SQRT([面积])"
       },
       "MEDIAN": {
         "name": "MEDIAN",
         "aliases": [],
-        "params": ["值", "..."],
+        "params": [
+          "值",
+          "..."
+        ],
         "description": "返回数值的中位数，忽略空白。",
         "example": "=MEDIAN(明细[单价])"
       },
       "MODE": {
         "name": "MODE",
-        "aliases": ["MODE.SNGL"],
-        "params": ["值", "..."],
+        "aliases": [
+          "MODE.SNGL"
+        ],
+        "params": [
+          "值",
+          "..."
+        ],
         "description": "返回列表中出现频率最高的数字（若均唯一则返回 #N/A）。",
         "example": "=MODE(明细[数量])"
       },
       "STDEV": {
         "name": "STDEV",
-        "aliases": ["STDEV.S"],
-        "params": ["值", "..."],
+        "aliases": [
+          "STDEV.S"
+        ],
+        "params": [
+          "值",
+          "..."
+        ],
         "description": "计算样本标准差 (N-1)，忽略空白。",
         "example": "=STDEV(明细[单价])"
       },
       "PERCENTILE": {
         "name": "PERCENTILE",
-        "aliases": ["PERCENTILE.INC"],
-        "params": ["列表", "k (0..1)"],
+        "aliases": [
+          "PERCENTILE.INC"
+        ],
+        "params": [
+          "列表",
+          "k (0..1)"
+        ],
         "description": "返回第 k 个包含百分位数（k 介于 0 和 1 之间）。",
         "example": "=PERCENTILE(明细[单价], 0.9)"
       },
@@ -1179,7 +1491,9 @@
       "RUNNINGSUM": {
         "name": "RUNNINGSUM",
         "aliases": [],
-        "params": ["[列]"],
+        "params": [
+          "[列]"
+        ],
         "description": "返回从第一条同级记录到当前记录的列累计和。",
         "example": "=RUNNINGSUM([金额])"
       }
@@ -1396,13 +1710,13 @@
     "warn_export_long_numbers": "{0} 个有效位数超过 15 位的数字已作为文本写入以保留精度 (E51)。",
     "warn_export_cells_truncated": "{0} 个单元格超过 32,767 个字符并已被截断 (E45)。",
     "fallback_parent_col": "父级",
-    "csv_diff_header": "\uFEFF数据块{0}行{0}记录{0}列{0}类型{0}修改前{0}修改后\n",
+    "csv_diff_header": "﻿数据块{0}行{0}记录{0}列{0}类型{0}修改前{0}修改后\n",
     "csv_diff_new": "新增",
     "csv_diff_updated": "更新",
     "csv_diff_deleted": "删除",
     "csv_diff_ignored": "忽略",
     "csv_diff_error": "错误",
-    "csv_val_header": "\uFEFF来源{0}行{0}列{0}值{0}原因{0}严重性\n",
+    "csv_val_header": "﻿来源{0}行{0}列{0}值{0}原因{0}严重性\n",
     "csv_val_error": "错误",
     "csv_val_warning": "警告",
     "err_merge_needs_key": "数据块 '{0}' 至少需要一个匹配键列。",
@@ -1431,10 +1745,52 @@
     "no_label": "否",
     "true_label": "真",
     "false_label": "假",
-    "months_short": ["1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月", "12月"],
-    "months_full": ["1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月", "12月"],
-    "weekdays_short": ["周日", "周一", "周二", "周三", "周四", "周五", "周六"],
-    "weekdays_full": ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"],
+    "months_short": [
+      "1月",
+      "2月",
+      "3月",
+      "4月",
+      "5月",
+      "6月",
+      "7月",
+      "8月",
+      "9月",
+      "10月",
+      "11月",
+      "12月"
+    ],
+    "months_full": [
+      "1月",
+      "2月",
+      "3月",
+      "4月",
+      "5月",
+      "6月",
+      "7月",
+      "8月",
+      "9月",
+      "10月",
+      "11月",
+      "12月"
+    ],
+    "weekdays_short": [
+      "周日",
+      "周一",
+      "周二",
+      "周三",
+      "周四",
+      "周五",
+      "周六"
+    ],
+    "weekdays_full": [
+      "星期日",
+      "星期一",
+      "星期二",
+      "星期三",
+      "星期四",
+      "星期五",
+      "星期六"
+    ],
     "long_date_pattern": "{2}年{1}{0}日",
     "err_empty_code": "格式代码为空",
     "err_unclosed_quote": "格式中存在未闭合的引号",
@@ -1461,5 +1817,232 @@
     "op_cli_append": "CLI 追加",
     "merged_summary": "已通过配置 '{0}' 合并：+{1} 新增，~{2} 更新，{3} 错误",
     "appended_summary": "已通过配置 '{0}' 追加：+{1} 新增"
+  },
+  "font_ui": {
+    "default_family": "默认",
+    "family_tip": "字体",
+    "size_tip": "字号 (pt)",
+    "grow_tip": "增大字号",
+    "shrink_tip": "减小字号",
+    "underline_symbol": "U",
+    "underline_tip": "下划线（单/双）",
+    "underline_none": "无下划线",
+    "underline_single": "单下划线",
+    "underline_double": "双下划线",
+    "strike_symbol": "S",
+    "strike_tip": "删除线",
+    "more_tip": "更多字体选项",
+    "title": "设置字体格式",
+    "family_label": "字体",
+    "style_label": "字形",
+    "size_label": "字号",
+    "underline_label": "下划线",
+    "effects_label": "效果",
+    "normal_script": "常规",
+    "superscript": "上标",
+    "subscript": "下标",
+    "preview_label": "预览",
+    "preview_sample": "AaBbCc 123.45",
+    "search_placeholder": "搜索字体…",
+    "loading_fonts": "正在加载系统字体…",
+    "reset_font": "恢复默认字体",
+    "recent_section": "最近使用",
+    "all_fonts_section": "系统字体",
+    "not_installed_badge": "未安装",
+    "size_input_hint": "字号 (6–72)"
+  },
+  "conditional": {
+    "ribbon_btn": "条件格式",
+    "ribbon_tip": "条件格式（突出显示、数据条、色阶、图标集）",
+    "menu_title": "条件格式",
+    "sec_highlight": "突出显示单元格",
+    "sec_data_bars": "数据条",
+    "sec_color_scales": "色阶",
+    "sec_icon_sets": "交通灯与图标集",
+    "manage_rules": "管理规则…",
+    "clear_col_rules": "清除此列规则",
+    "clear_all_rules": "清除所有规则",
+    "panel_title": "条件格式规则",
+    "show_all_cols": "所有列",
+    "show_this_col": "当前列",
+    "add_rule": "+ 新建规则",
+    "delete_rule": "删除",
+    "move_up_tip": "提高优先级",
+    "move_down_tip": "降低优先级",
+    "stop_if_true": "如果为真则停止",
+    "respect_filter": "仅使用可见记录",
+    "scope_label": "范围",
+    "scope_block": "整个区块",
+    "scope_parent": "父记录内",
+    "no_rules": "尚未设置条件格式规则。",
+    "kind_highlight": "单元格/文本样式",
+    "kind_color_scale": "色阶",
+    "kind_data_bar": "数据条",
+    "kind_icon_set": "图标集",
+    "cond_gt": "大于 (>)",
+    "cond_gte": "大于或等于 (≥)",
+    "cond_lt": "小于 (<)",
+    "cond_lte": "小于或等于 (≤)",
+    "cond_eq": "等于 (=)",
+    "cond_neq": "不等于 (≠)",
+    "cond_between": "介于",
+    "cond_not_between": "未介于",
+    "cond_contains": "文本包含",
+    "cond_not_contains": "文本不包含",
+    "cond_starts": "开头为",
+    "cond_ends": "结尾为",
+    "cond_date": "相对日期",
+    "cond_blank": "为空",
+    "cond_not_blank": "不为空",
+    "cond_error": "包含错误",
+    "cond_above_avg": "高于平均值",
+    "cond_below_avg": "低于平均值",
+    "cond_top_n": "前 N 项",
+    "cond_bottom_n": "后 N 项",
+    "cond_top_pct": "前 N%",
+    "cond_bottom_pct": "后 N%",
+    "cond_duplicate": "重复值",
+    "cond_unique": "唯一值",
+    "cond_formula": "自定义公式",
+    "date_today": "今天",
+    "date_yesterday": "昨天",
+    "date_tomorrow": "明天",
+    "date_last7": "最近 7 天",
+    "date_this_month": "本月",
+    "date_last_month": "上个月",
+    "date_overdue": "已逾期 (< 今天)",
+    "preset_red": "浅红填充",
+    "preset_yellow": "黄填充",
+    "preset_green": "绿填充",
+    "preset_blue": "蓝填充",
+    "style_section": "应用格式",
+    "fill_solid": "实心填充",
+    "fill_gradient": "渐变填充",
+    "show_value": "显示数值",
+    "show_icon_only": "仅显示图标",
+    "reverse_order": "反转顺序",
+    "color_2": "双色刻度",
+    "color_3": "三色刻度",
+    "min_label": "最小值",
+    "mid_label": "中间值",
+    "max_label": "最大值",
+    "th_auto": "自动",
+    "th_number": "数字",
+    "th_percent": "百分比 (%)",
+    "th_percentile": "百分点值",
+    "formula_hint": "例如：=[数量] * [单价] > 1000",
+    "apply_formula": "应用公式",
+    "icon_traffic3": "3 交通灯",
+    "icon_traffic3_rim": "3 交通灯（带边框）",
+    "icon_traffic4": "4 交通灯",
+    "icon_arrows3": "3 箭头",
+    "icon_arrows4": "4 箭头",
+    "icon_arrows5": "5 箭头",
+    "icon_symbols3": "3 标志 (✓ ! ✕)",
+    "icon_flags3": "3 旗帜",
+    "icon_stars3": "3 星形",
+    "icon_ratings4": "4 信号条",
+    "icon_quarters5": "5 象限图",
+    "op_update_rules": "更新条件格式",
+    "sec_column": "列",
+    "sec_rules": "规则",
+    "sec_condition": "条件",
+    "sec_scope": "范围",
+    "sec_format": "格式",
+    "drag_reorder_tip": "拖动以重新排序规则优先级",
+    "toggle_rule_tip": "启用或禁用此规则",
+    "rule_type_label": "类型",
+    "condition_label": "条件",
+    "value_label": "值",
+    "text_label": "文本",
+    "period_label": "时间段",
+    "count_label": "数量",
+    "percent_label": "百分比",
+    "formula_label": "公式",
+    "scale_points_label": "色阶",
+    "bar_fill_label": "填充",
+    "icon_style_label": "样式",
+    "thresholds_label": "阈值",
+    "scope_block_tip": "在整个区块的所有记录范围内计算统计",
+    "scope_parent_tip": "在每条父记录内部分别计算统计",
+    "stop_if_true_tip": "满足此规则后，阻止后续低优先级规则应用于同一单元格",
+    "respect_filter_tip": "计算此规则时忽略被筛选隐藏的记录",
+    "preview_label": "预览",
+    "presets_label": "预设",
+    "style_bold_tip": "加粗",
+    "style_italic_tip": "斜体",
+    "style_underline_single_tip": "单下划线",
+    "style_underline_double_tip": "双下划线",
+    "style_strike_tip": "删除线",
+    "text_color_label": "文本",
+    "bg_color_label": "填充",
+    "bar_color_label": "数据条",
+    "neg_color_label": "负值",
+    "no_color": "无颜色",
+    "sum_top_one": "最大 1 项",
+    "sum_top_many": "前 {0} 项",
+    "sum_bottom_one": "最小 1 项",
+    "sum_bottom_many": "后 {0} 项",
+    "sum_top_pct": "前 {0}%",
+    "sum_bottom_pct": "后 {0}%",
+    "sum_between": "介于 {0} 与 {1}",
+    "sum_not_between": "不在 {0} 与 {1} 之间"
+  },
+  "charts": {
+    "ribbon_btn": "图表",
+    "ribbon_tip": "单元格填充条与同级甘特图",
+    "menu_fill_bar": "填充迷你图（数据条）",
+    "menu_gantt_block": "同级甘特图…",
+    "menu_manage_charts": "管理图表…",
+    "panel_title": "图表",
+    "add_gantt": "+ 新建甘特图",
+    "no_charts_hint": "尚未配置图表。添加甘特图可在区块右侧显示同级比例进度条。",
+    "block_label": "区块",
+    "title_label": "标题",
+    "task_col_label": "任务（可选）",
+    "start_col_label": "开始",
+    "end_col_label": "结束",
+    "progress_col_label": "已完成 (%)",
+    "none_option": "（无）",
+    "width_label": "宽度",
+    "enabled_label": "可见",
+    "delete_chart": "删除图表",
+    "default_gantt_title": "甘特图",
+    "invalid_order_tip": "结束时间早于开始时间",
+    "scale_note": "同一父级下所有同级行共享横轴比例（筛选时保持稳定）。",
+    "legend_done": "已完成",
+    "legend_remaining": "剩余",
+    "legend_zero": "0% 已完成",
+    "op_update_charts": "更新图表",
+    "ctx_configure_gantt": "配置甘特图…",
+    "ctx_remove_chart": "删除图表",
+    "scale_scope_label": "比例范围",
+    "scope_within_parent": "同级（同一父项）",
+    "scope_whole_block": "整个数据块",
+    "scale_note_whole_block": "整个数据块所有行共用比例（筛选时保持稳定）。",
+    "colors_section": "颜色",
+    "reset_colors": "恢复默认"
+  },
+  "clipboard": {
+    "cut_btn": "剪切",
+    "cut_tip": "剪切选中内容 (Ctrl+X)",
+    "paste_special": "选择性粘贴",
+    "paste_all": "全部粘贴",
+    "paste_values": "仅粘贴值",
+    "paste_formulas": "仅粘贴公式",
+    "paste_format": "仅粘贴格式",
+    "cut_ready": "已标记剪切（粘贴到目标位置或按 Esc 取消）",
+    "copied_ready": "已复制（TSV + 内部格式）",
+    "paste_summary": "已粘贴：{0} 个单元格已更改，{1} 个已跳过，{2} 条记录已创建",
+    "err_format_only_internal": "仅粘贴格式需要来自 Nestor 内部的复制内容。",
+    "err_formulas_only_internal": "仅粘贴公式需要来自 Nestor 内部的复制内容。",
+    "err_incompatible_schema": "无法将“{0}”的行粘贴到“{1}”：结构不兼容。",
+    "err_mismatched_col_rows": "跨不同区块粘贴列时，记录数量必须相等（来源 {0} × 目标 {1}）。",
+    "err_cut_inside_source": "无法将剪切的记录粘贴到自身或其子记录内部。",
+    "err_no_editable_target": "目标区域没有可编辑的单元格。",
+    "conflict_title": "粘贴类型不匹配",
+    "conflict_intro": "{0} 个单元格的值与目标列类型不兼容：",
+    "conflict_paste_valid": "仅粘贴有效单元格 ({0})",
+    "op_cut_paste": "剪切并粘贴"
   }
 }

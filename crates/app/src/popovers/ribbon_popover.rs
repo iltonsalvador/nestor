@@ -25,8 +25,15 @@ pub(super) fn draw_ribbon_popover(ctx: &egui::Context, app: &mut EditorApp, pal:
     let mut keep_open = true;
     let (est_w, est_h) = match st.kind {
         RibbonPopoverKind::ImportExport => (240.0, 260.0),
+        RibbonPopoverKind::PasteSpecial => (240.0, 175.0),
+        RibbonPopoverKind::FontFamily => (264.0, 340.0),
+        RibbonPopoverKind::FontSize => (148.0, 310.0),
+        RibbonPopoverKind::Underline => (210.0, 120.0),
+        RibbonPopoverKind::FontDetails => (345.0, 360.0),
         RibbonPopoverKind::TextColor | RibbonPopoverKind::FillColor => (244.0, 310.0),
         RibbonPopoverKind::NumberFormat => (320.0, 520.0),
+        RibbonPopoverKind::ConditionalFormat => (300.0, 480.0),
+        RibbonPopoverKind::Charts => (272.0, 150.0),
         RibbonPopoverKind::ExtraLevels => (220.0, 200.0),
         RibbonPopoverKind::Totals => (245.0, 280.0),
         RibbonPopoverKind::More => (275.0, 440.0),
@@ -39,6 +46,79 @@ pub(super) fn draw_ribbon_popover(ctx: &egui::Context, app: &mut EditorApp, pal:
         .fixed_pos(anchor)
         .show(ctx, |ui| {
             menu_surface_frame(pal).show(ui, |ui| match st.kind {
+                RibbonPopoverKind::PasteSpecial => {
+                    ui.set_width(232.0);
+                    menu_section_label(ui, &t.clipboard.paste_special, pal);
+                    if menu_item(
+                        ui,
+                        MenuItem::new(&t.clipboard.paste_all)
+                            .icon(Icon::Paste)
+                            .shortcut("Ctrl+V"),
+                        pal,
+                    )
+                    .1
+                    {
+                        app.paste_special(crate::clipboard::PasteSpecialMode::All);
+                        keep_open = false;
+                    }
+                    if menu_item(
+                        ui,
+                        MenuItem::new(&t.clipboard.paste_values)
+                            .icon(Icon::Paste)
+                            .shortcut("Ctrl+Shift+V"),
+                        pal,
+                    )
+                    .1
+                    {
+                        app.paste_special(crate::clipboard::PasteSpecialMode::ValuesOnly);
+                        keep_open = false;
+                    }
+                    let has_internal = app.internal_clipboard.is_some();
+                    if menu_item(
+                        ui,
+                        MenuItem::new(&t.clipboard.paste_formulas)
+                            .icon(Icon::Fx)
+                            .enabled(has_internal)
+                            .disabled_tip(&t.clipboard.err_formulas_only_internal),
+                        pal,
+                    )
+                    .1
+                    {
+                        app.paste_special(crate::clipboard::PasteSpecialMode::FormulasOnly);
+                        keep_open = false;
+                    }
+                    if menu_item(
+                        ui,
+                        MenuItem::new(&t.clipboard.paste_format)
+                            .icon(Icon::Palette)
+                            .enabled(has_internal)
+                            .disabled_tip(&t.clipboard.err_format_only_internal),
+                        pal,
+                    )
+                    .1
+                    {
+                        app.paste_special(crate::clipboard::PasteSpecialMode::FormatOnly);
+                        keep_open = false;
+                    }
+                }
+                RibbonPopoverKind::FontFamily => {
+                    draw_font_family_popover(ui, &mut st, app, pal, &mut keep_open);
+                }
+                RibbonPopoverKind::FontSize => {
+                    draw_font_size_popover(ui, &mut st, app, pal, &mut keep_open);
+                }
+                RibbonPopoverKind::Underline => {
+                    draw_underline_popover(ui, app, pal, &mut keep_open);
+                }
+                RibbonPopoverKind::FontDetails => {
+                    draw_font_details_popover(ui, &mut st, app, pal, &mut keep_open);
+                }
+                RibbonPopoverKind::ConditionalFormat => {
+                    draw_conditional_format_popover(ui, app, pal, &mut keep_open);
+                }
+                RibbonPopoverKind::Charts => {
+                    crate::charts::draw_charts_ribbon_popover(ui, app, pal, &mut keep_open);
+                }
                 RibbonPopoverKind::ImportExport => {
                     ui.set_width(270.0);
                     menu_section_label(ui, &t.ribbon.sec_recent_files, pal);
@@ -1012,6 +1092,16 @@ pub(super) fn draw_format_catalog_menu(
             }
 
             menu_separator(ui, pal);
+            if menu_item(
+                ui,
+                MenuItem::new(&t.context_menu.interpret_column).icon(Icon::Check),
+                pal,
+            )
+            .1
+            {
+                app.interpret_active_column_type_and_format();
+                *keep_open = false;
+            }
             if menu_item(
                 ui,
                 MenuItem::new(&t.ribbon.num_custom).icon(Icon::ColumnGear),
