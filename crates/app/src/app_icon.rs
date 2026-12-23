@@ -443,16 +443,30 @@ pub fn encode_win32_ico(sizes: &[u32]) -> Vec<u8> {
 pub fn export_packaging_icons(out_dir: &std::path::Path) -> std::io::Result<()> {
     std::fs::create_dir_all(out_dir)?;
     for sz in [48u32, 128, 256] {
-        std::fs::write(
-            out_dir.join(format!("nestor-{sz}.png")),
-            encode_png_rgba(sz),
-        )?;
+        write_atomic(out_dir, &format!("nestor-{sz}.png"), &encode_png_rgba(sz))?;
     }
-    std::fs::write(
-        out_dir.join("nestor.ico"),
-        encode_win32_ico(&[16, 24, 32, 48, 64, 256]),
+    write_atomic(
+        out_dir,
+        "nestor.ico",
+        &encode_win32_ico(&[16, 24, 32, 48, 64, 256]),
     )?;
     Ok(())
+}
+
+fn write_atomic(out_dir: &std::path::Path, file_name: &str, data: &[u8]) -> std::io::Result<()> {
+    let target = out_dir.join(file_name);
+    let temp = out_dir.join(format!(".{file_name}.{}.tmp", std::process::id()));
+    std::fs::write(&temp, data)?;
+    if target.exists() {
+        std::fs::remove_file(&target)?;
+    }
+    match std::fs::rename(&temp, &target) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let _ = std::fs::remove_file(&temp);
+            Err(err)
+        }
+    }
 }
 
 #[cfg(all(unix, not(target_os = "macos"), not(debug_assertions)))]
@@ -649,5 +663,27 @@ mod tests {
         let last_entry = 6 + (sizes.len() - 1) * 16;
         assert_eq!(ico[last_entry], 0);
         assert_eq!(ico[last_entry + 1], 0);
+    }
+
+    #[test]
+    fn export_packaging_icons_creates_all_files() {
+        let out_dir =
+            std::env::temp_dir().join(format!("nestor-icon-export-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out_dir);
+
+        export_packaging_icons(&out_dir).unwrap();
+
+        for file_name in [
+            "nestor-48.png",
+            "nestor-128.png",
+            "nestor-256.png",
+            "nestor.ico",
+        ] {
+            let path = out_dir.join(file_name);
+            assert!(path.is_file(), "missing exported file: {}", path.display());
+            assert!(std::fs::metadata(&path).unwrap().len() > 0);
+        }
+
+        std::fs::remove_dir_all(out_dir).unwrap();
     }
 }
