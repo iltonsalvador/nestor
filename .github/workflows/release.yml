@@ -218,15 +218,25 @@ jobs:
           "$hash  $archive" | Out-File -FilePath (Join-Path "dist" "$archive.sha256") -Encoding ascii -NoNewline
 
           # Export official icon (.ico) and compile Inno Setup installer
-          & $binPath --export-icons $iconDir
-          $iconPath = (Resolve-Path (Join-Path $iconDir "nestor.ico")).Path
+          # NOTE: nestor.exe uses windows_subsystem = "windows" in release builds,
+          # so PowerShell `&` does not wait for exit unless invoked via Start-Process -Wait.
+          $iconDirAbs = (Resolve-Path $iconDir).Path
+          $exportProc = Start-Process -FilePath $binPath -ArgumentList @("--export-icons", "`"$iconDirAbs`"") -NoNewWindow -Wait -PassThru
+          if ($exportProc.ExitCode -ne 0) {
+            throw "nestor.exe --export-icons failed with exit code $($exportProc.ExitCode)"
+          }
+          $iconPath = (Resolve-Path (Join-Path $iconDirAbs "nestor.ico")).Path
           $distAbs = (Resolve-Path "dist").Path
           $setupBase = "nestor-$env:LABEL-x86_64-windows-setup"
           $iscc = Get-Command iscc -ErrorAction SilentlyContinue
-          if (-not $iscc) {
-            $isccPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          } else {
+          if ($iscc) {
             $isccPath = $iscc.Source
+          } elseif (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") {
+            $isccPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          } elseif (Test-Path "C:\Program Files\Inno Setup 6\ISCC.exe") {
+            $isccPath = "C:\Program Files\Inno Setup 6\ISCC.exe"
+          } else {
+            throw "Inno Setup 6 (ISCC.exe) not found on runner"
           }
           & $isccPath `
             "/DAppVersion=$env:VERSION" `
