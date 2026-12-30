@@ -4426,7 +4426,8 @@ mod tests {
 
         // T04: abrir .eda v6 legado via EditorApp exibe erro claro sem modificar o arquivo
         let legacy_path = dir.join("legado_v6.eda");
-        let py_status = std::process::Command::new("python3")
+        let python_bin = if cfg!(windows) { "python" } else { "python3" };
+        let py_status = std::process::Command::new(python_bin)
             .arg("-c")
             .arg(format!(
                 "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.executescript('PRAGMA application_id = {}; CREATE TABLE document_meta (id INTEGER PRIMARY KEY CHECK (id = 1), format_version INTEGER NOT NULL, mode TEXT NOT NULL, title TEXT NOT NULL); INSERT INTO document_meta VALUES (1, 6, \"local\", \"Antigo\");'); c.close()",
@@ -4434,7 +4435,7 @@ mod tests {
             ))
             .arg(&legacy_path)
             .status()
-            .expect("python3 disponível para criar fixture v6");
+            .expect("python disponível para criar fixture v6");
         assert!(py_status.success());
         let before = std::fs::read(&legacy_path).unwrap();
         let mut app_legacy = EditorApp::new_headless_bench(Locale::PtBr);

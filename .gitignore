@@ -54,5 +54,6 @@ rust-code-analysis-cli
 
 # Scripts
 *.py
+!/tools/**/*.py
 *.sh
 !/packaging/**/*.sh

@@ -1427,14 +1427,16 @@ mod tests {
             .join("tools");
         let script = tools_dir.join("convert_eda_v6_to_v7.py");
 
+        let python_bin = if cfg!(windows) { "python" } else { "python3" };
+
         // Constrói fixture v6 rica usando o módulo de teste Python e converte via CLI
-        let build_st = std::process::Command::new("python3")
+        let build_st = std::process::Command::new(python_bin)
             .arg("-c")
             .arg("import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import test_convert_eda_v6_to_v7 as t; t.build_rich_v6_fixture(Path(sys.argv[2]), root_block_name='Pedidos Reais')")
             .arg(&tools_dir)
             .arg(&src_v6)
             .status()
-            .expect("python3 disponível");
+            .expect("python disponível");
         assert!(build_st.success());
 
         let v6_bytes_before = fs::read(&src_v6).unwrap();
@@ -1451,7 +1453,7 @@ mod tests {
         assert_eq!(fs::read(&src_v6).unwrap(), v6_bytes_before);
 
         // Executa o conversor CLI
-        let conv_out = std::process::Command::new("python3")
+        let conv_out = std::process::Command::new(python_bin)
             .arg(&script)
             .arg(&src_v6)
             .arg(&dst_v7)

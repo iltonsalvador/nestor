@@ -573,6 +573,7 @@ fn build_fase2_multitab_workbook() -> (Workbook, SheetMetaMap) {
 }
 
 #[test]
+#[ignore = "gera massas reproduzíveis em evidencias-aceite/massas/ (requer python3)"]
 fn fase2_generate_all_reproducible_datasets_and_assets() {
     let dir = massas_dir();
     let store = SqliteStore;
@@ -815,6 +816,7 @@ fn fase2_generate_all_reproducible_datasets_and_assets() {
 }
 
 #[test]
+#[ignore = "suíte de aceite Linux + Brave (requer /usr/bin/brave e utilitário ss)"]
 fn fase3_d02_d03_d04_d06_d07_d08_browser_fallback_timeout_ss_and_security() {
     let detected = detect_available_browsers();
     assert!(
@@ -1109,6 +1111,7 @@ fn fase3_d02_d03_d04_d06_d07_d08_browser_fallback_timeout_ss_and_security() {
 }
 
 #[test]
+#[ignore = "suíte de aceite local (requer bash e python3)"]
 fn fase3_d11_d12_d14_d23_d24_d26_d27_d28_d28a_d37_d39_d41_persistence_privacy_and_recovery() {
     let store = SqliteStore;
     let tmp = std::env::temp_dir().join(format!("nestor_aceite_store_{}", std::process::id()));

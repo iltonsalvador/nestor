@@ -745,7 +745,7 @@ fn find_windows_app_path(exe_name: &str) -> Option<PathBuf> {
             )
         };
         if q1 == 0 && (kind == REG_SZ || kind == REG_EXPAND_SZ) && buf_bytes >= 2 {
-            let mut wide = vec![0u16; (buf_bytes as usize + 1) / 2];
+            let mut wide = vec![0u16; (buf_bytes as usize).div_ceil(2)];
             let q2 = unsafe {
                 RegQueryValueExW(
                     hkey,
