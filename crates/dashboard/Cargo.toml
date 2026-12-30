@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[package]
+name = "nestor-dashboard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Local dashboard HTTP/WebSocket host, browser launcher, and shared viewer assets for Nestor"
+repository.workspace = true
+
+[dependencies]
+nestor-core.workspace = true
+nestor-formulas.workspace = true
+nestor-format.workspace = true
+nestor-view.workspace = true
+nestor-i18n.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+httparse.workspace = true
+tungstenite.workspace = true
+getrandom.workspace = true
+flate2 = "1.1"
+zip.workspace = true
+quick-xml.workspace = true
+
+[dev-dependencies]
+nestor-core = { workspace = true, features = ["test-fixtures"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

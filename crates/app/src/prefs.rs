@@ -24,7 +24,7 @@
 //! automaticamente (`docs/05-persistencia-e-intercambio.md`).
 
 use crate::theme::ThemeMode;
-use nestor_core::{ColorRgba, DateFormat};
+use nestor_core::{builtin_dashboard_palettes, ColorRgba, DashboardPalette, DateFormat};
 use nestor_i18n::Locale;
 use nestor_layout::{clamp_collapsed_block_width, COLLAPSED_BLOCK_WIDTH};
 use serde::{Deserialize, Serialize};
@@ -201,6 +201,10 @@ pub struct UserSettings {
     pub quick_date_format: Option<DateFormat>,
     pub auto_backup_on_import: bool,
     pub backup_dir: Option<String>,
+    pub dashboard_browser: nestor_dashboard::DashboardBrowserPref,
+    /// Biblioteca pessoal de paletas de cores customizadas do usuário para dashboards (`D28A`).
+    #[serde(default)]
+    pub dashboard_palettes: Vec<DashboardPalette>,
 }
 
 /// Alias mantido para compatibilidade interna com o restante da camada `app`.
@@ -225,6 +229,8 @@ impl Default for UserSettings {
             quick_date_format: None,
             auto_backup_on_import: true,
             backup_dir: None,
+            dashboard_browser: nestor_dashboard::DashboardBrowserPref::Auto,
+            dashboard_palettes: Vec::new(),
         }
     }
 }
@@ -276,6 +282,33 @@ impl UserSettings {
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(MIN_GRID_FONT_SIZE, MAX_GRID_FONT_SIZE));
         self.collapsed_block_width = clamp_collapsed_block_width(self.collapsed_block_width);
+        let builtin_ids: std::collections::HashSet<String> = builtin_dashboard_palettes()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut cleaned = Vec::new();
+        for mut pal in std::mem::take(&mut self.dashboard_palettes) {
+            if pal.builtin || builtin_ids.contains(&pal.id) {
+                continue;
+            }
+            pal.builtin = false;
+            if pal.validate_and_normalize().is_ok() && seen.insert(pal.id.clone()) {
+                cleaned.push(pal);
+                if cleaned.len() >= 100 {
+                    break;
+                }
+            }
+        }
+        self.dashboard_palettes = cleaned;
+    }
+
+    /// Retorna todas as paletas disponíveis (embutidas + biblioteca pessoal do usuário).
+    #[must_use]
+    pub fn all_dashboard_palettes(&self) -> Vec<DashboardPalette> {
+        let mut out = builtin_dashboard_palettes();
+        out.extend(self.dashboard_palettes.iter().cloned());
+        out
     }
 
     #[must_use]
@@ -913,5 +946,39 @@ mod tests {
         assert!(encoded.contains(r#""font_source":"embedded""#));
         let decoded: UserSettings = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded.font_source, FontSource::Embedded);
+    }
+
+    #[test]
+    fn dashboard_palettes_settings_roundtrip_and_sanitize() {
+        let root = unique_test_dir("palettes");
+        let paths = AppPaths {
+            config_dir: root.join("cfg"),
+            state_dir: root.join("state"),
+        };
+        let mut custom = DashboardPalette::corporate();
+        custom.id = "custom-team".into();
+        custom.name = "Equipe Azul".into();
+        custom.builtin = false;
+
+        let mut cfg = UserSettings {
+            dashboard_palettes: vec![
+                DashboardPalette::default_nestor(), // embutida deve ser ignorada ao sanitizar
+                custom.clone(),
+                custom.clone(), // duplicada deve ser removida
+            ],
+            ..Default::default()
+        };
+        cfg.sanitize();
+        assert_eq!(cfg.dashboard_palettes.len(), 1);
+        assert_eq!(cfg.dashboard_palettes[0].id, "custom-team");
+
+        cfg.save_to(&paths);
+        let loaded = UserSettings::load_from(&paths);
+        assert_eq!(loaded.dashboard_palettes, vec![custom]);
+        let all = loaded.all_dashboard_palettes();
+        assert_eq!(all.len(), builtin_dashboard_palettes().len() + 1);
+        assert!(all.iter().any(|p| p.id == "custom-team"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

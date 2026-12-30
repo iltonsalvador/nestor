@@ -324,7 +324,26 @@ impl<'a> Parser<'a> {
                     kind: ParsedExprKind::CanonicalScoped { type_id, field_id },
                 })
             }
+            TokenKind::CanonicalCrossSheet {
+                sheet_id,
+                type_id,
+                field_id,
+            } => {
+                let (sheet_id, type_id, field_id) = (*sheet_id, *type_id, *field_id);
+                self.next();
+                Ok(ParsedNode {
+                    span: tok.span,
+                    kind: ParsedExprKind::CanonicalCrossSheet {
+                        sheet_id,
+                        type_id,
+                        field_id,
+                    },
+                })
+            }
             TokenKind::Ident(name) => {
+                if self.peek_n(1).is_some_and(|n| n.kind == TokenKind::Bang) {
+                    return self.parse_cross_sheet_ref();
+                }
                 if self.peek_n(1).is_some_and(|n| n.kind == TokenKind::LParen) {
                     return self.parse_function_call(name.clone(), tok.span);
                 }
@@ -344,6 +363,9 @@ impl<'a> Parser<'a> {
                 })
             }
             TokenKind::QuotedBlock(_) => {
+                if self.peek_n(1).is_some_and(|n| n.kind == TokenKind::Bang) {
+                    return self.parse_cross_sheet_ref();
+                }
                 if self.has_block_col_continuation() {
                     return self.parse_scoped_ref();
                 }
@@ -418,6 +440,67 @@ impl<'a> Parser<'a> {
         Ok(ParsedNode {
             span: Span::new(start, col_tok.span.end),
             kind: ParsedExprKind::ScopedField {
+                block_path,
+                column: col.clone(),
+            },
+        })
+    }
+
+    fn parse_cross_sheet_ref(&mut self) -> Result<ParsedNode, SyntaxError> {
+        let syn = self.syn();
+        let sheet_tok = self.next().unwrap();
+        let start = sheet_tok.span.start;
+        let sheet_name = match &sheet_tok.kind {
+            TokenKind::Ident(s) | TokenKind::QuotedBlock(s) => s.clone(),
+            _ => unreachable!(),
+        };
+        let bang = self.next();
+        debug_assert!(bang.is_some_and(|t| t.kind == TokenKind::Bang));
+
+        let first_blk = self.next().ok_or_else(|| SyntaxError {
+            span: self.eof_span(),
+            message: syn.incomplete_block_path.clone(),
+        })?;
+        let mut block_path = Vec::new();
+        match &first_blk.kind {
+            TokenKind::Ident(s) | TokenKind::QuotedBlock(s) => block_path.push(s.clone()),
+            _ => {
+                return Err(SyntaxError {
+                    span: first_blk.span,
+                    message: syn.invalid_block_segment.clone(),
+                });
+            }
+        }
+        while self.peek().is_some_and(|t| t.kind == TokenKind::PathSep) {
+            self.next();
+            let seg = self.next().ok_or_else(|| SyntaxError {
+                span: self.eof_span(),
+                message: syn.incomplete_block_path.clone(),
+            })?;
+            match &seg.kind {
+                TokenKind::Ident(s) | TokenKind::QuotedBlock(s) => block_path.push(s.clone()),
+                _ => {
+                    return Err(SyntaxError {
+                        span: seg.span,
+                        message: syn.invalid_block_segment.clone(),
+                    })
+                }
+            }
+        }
+        let col_tok = self.next().ok_or_else(|| SyntaxError {
+            span: self.eof_span(),
+            message: syn.expected_column.clone(),
+        })?;
+        let TokenKind::BracketRef(col) = &col_tok.kind else {
+            return Err(SyntaxError {
+                span: col_tok.span,
+                message: syn.expected_column.clone(),
+            });
+        };
+        Ok(ParsedNode {
+            span: Span::new(start, col_tok.span.end),
+            kind: ParsedExprKind::CrossSheetField {
+                sheet_name,
                 block_path,
                 column: col.clone(),
             },

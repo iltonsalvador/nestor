@@ -266,11 +266,111 @@ pub struct ExcelExportResult {
     pub export_log: Vec<String>,
 }
 
-/// Exporta o documento para `.xlsx` de forma atômica (`.tmp` → `rename`, E02–E23, E52).
-pub fn export_document_to_xlsx(
-    doc: &Document,
-    view: &ViewState,
-    cache: Option<&ViewCache>,
+/// Entrada de uma aba para exportação multi-abas `.xlsx` (`T26`, `T27`).
+pub struct MultiSheetExportInput<'a> {
+    pub sheet_name: &'a str,
+    pub doc: &'a Document,
+    pub view: &'a ViewState,
+    pub cache: Option<&'a ViewCache>,
+}
+
+/// Pares `(nomes_de_sheet_por_bloco, nomes_de_tabela_por_bloco)` alocados por aba (`T27`).
+pub type AllocatedXlsxNames = (Vec<HashMap<TypeId, String>>, Vec<HashMap<TypeId, String>>);
+
+/// Aloca nomes válidos e globalmente únicos (case-insensitive) de planilhas Excel (`<= 31` chars)
+/// e de tabelas `ListObject` (`tb...`) para 1 ou várias abas do Nestor (`T27`).
+///
+/// - Quando `sheets.len() == 1`, preserva integralmente `<Bloco>` e `tb<BlocoPascal>`.
+/// - Quando `sheets.len() > 1`, desambigua proporcionalmente `<Aba> - <Bloco>` (respeitando o
+///   limite de 31 caracteres do Excel) e gera `ListObject` globalmente único `tb<Aba>_<Bloco>`.
+#[must_use]
+pub fn allocate_xlsx_names(
+    sheets: &[(&str, &Document)],
+    fallback_block: &str,
+) -> AllocatedXlsxNames {
+    let multi = sheets.len() > 1;
+    let mut used_sheets = HashSet::new();
+    let mut used_tables = HashSet::new();
+    let mut out_sheets = Vec::with_capacity(sheets.len());
+    let mut out_tables = Vec::with_capacity(sheets.len());
+
+    for (tab_name, doc) in sheets {
+        let mut s_map = HashMap::new();
+        let mut t_map = HashMap::new();
+        for (tid, _) in doc.schema.preorder_types() {
+            let block_name = doc
+                .schema
+                .type_def(tid)
+                .map(|t| t.name.as_str())
+                .unwrap_or(fallback_block);
+            let raw_sheet = if multi {
+                let clean_tab: String = tab_name
+                    .chars()
+                    .filter(|&c| !matches!(c, '\\' | '/' | '?' | '*' | '[' | ']' | ':'))
+                    .collect::<String>()
+                    .trim()
+                    .trim_matches('\'')
+                    .to_string();
+                let clean_blk: String = block_name
+                    .chars()
+                    .filter(|&c| !matches!(c, '\\' | '/' | '?' | '*' | '[' | ']' | ':'))
+                    .collect::<String>()
+                    .trim()
+                    .trim_matches('\'')
+                    .to_string();
+                let tab_part = if clean_tab.is_empty() {
+                    fallback_block
+                } else {
+                    clean_tab.as_str()
+                };
+                let blk_part = if clean_blk.is_empty() {
+                    fallback_block
+                } else {
+                    clean_blk.as_str()
+                };
+                // 31 chars max: " - " = 3 chars -> 28 chars disponíveis distribuídos proporcionalmente
+                let tab_len = tab_part.chars().count();
+                let blk_len = blk_part.chars().count();
+                if tab_len + 3 + blk_len <= 31 {
+                    format!("{tab_part} - {blk_part}")
+                } else {
+                    let tab_budget = if blk_len < 14 {
+                        28usize.saturating_sub(blk_len)
+                    } else if tab_len < 14 {
+                        tab_len
+                    } else {
+                        14
+                    };
+                    let blk_budget = 28usize.saturating_sub(tab_budget);
+                    format!(
+                        "{} - {}",
+                        truncate_chars(tab_part, tab_budget),
+                        truncate_chars(blk_part, blk_budget)
+                    )
+                }
+            } else {
+                block_name.to_string()
+            };
+            let raw_table = if multi {
+                format!("{tab_name}_{block_name}")
+            } else {
+                block_name.to_string()
+            };
+            let sname = sanitize_sheet_name(&raw_sheet, &mut used_sheets);
+            let tname = to_table_name(&raw_table, &mut used_tables);
+            s_map.insert(tid, sname);
+            t_map.insert(tid, tname);
+        }
+        out_sheets.push(s_map);
+        out_tables.push(t_map);
+    }
+
+    (out_sheets, out_tables)
+}
+
+/// Exporta uma ou várias abas do Nestor para `.xlsx` de forma atômica (`.tmp` → `rename`, `T26`, `T27`).
+pub fn export_workbook_to_xlsx(
+    sheets: &[MultiSheetExportInput<'_>],
     dest_path: &Path,
     opts: &ExcelExportOptions,
     progress: &dyn Fn(usize, usize),
@@ -279,375 +379,88 @@ pub fn export_document_to_xlsx(
     if cancel.load(Ordering::Relaxed) {
         return Err(ImportExportError::Cancelled);
     }
-
     let tmp_path = nestor_core::atomic_fs::reserve_unique_temp_path(dest_path, false)?;
 
     let write_res = (|| -> Result<ExcelExportResult, ImportExportError> {
-        let ordered_types: Vec<(TypeId, Option<FieldId>)> = doc
-            .schema
-            .preorder_types()
-            .into_iter()
-            .filter(|(tid, _)| {
-                opts.selected_blocks
-                    .as_ref()
-                    .is_none_or(|set| set.contains(tid))
-            })
-            .collect();
-        let fallback_eval;
-        let eval_ref = if cache.is_none() {
-            fallback_eval = Some(EvalCache::new(doc));
-            fallback_eval.as_ref()
-        } else {
-            None
-        };
-
-        // Pré-calcula nomes válidos/únicos de sheet e tabela considerando blocos exportados e pais (E03, E05–E07, E28).
-        let mut used_sheets = HashSet::new();
-        let mut used_tables = HashSet::new();
-        let mut sheet_names: HashMap<TypeId, String> = HashMap::new();
-        let mut table_names: HashMap<TypeId, String> = HashMap::new();
         let loc_strings = opts.resolved_locale().strings();
         let ex = &loc_strings.excel;
-        for (tid, _) in &doc.schema.preorder_types() {
-            let block_name = doc
-                .schema
-                .type_def(*tid)
-                .map(|t| t.name.as_str())
-                .unwrap_or(loc_strings.address_bar.fallback_block.as_str());
-            let sname = sanitize_sheet_name(block_name, &mut used_sheets);
-            let tname = to_table_name(block_name, &mut used_tables);
-            sheet_names.insert(*tid, sname);
-            table_names.insert(*tid, tname);
-        }
+        let fallback_block = loc_strings.address_bar.fallback_block.as_str();
+        let name_pairs: Vec<(&str, &Document)> =
+            sheets.iter().map(|s| (s.sheet_name, s.doc)).collect();
+        let (all_sheet_names, all_table_names) = allocate_xlsx_names(&name_pairs, fallback_block);
 
-        let hidden_cols = if opts.only_visible_columns {
-            view.hidden_fields_by_collapsed_groups(&doc.schema)
-        } else {
-            HashSet::new()
-        };
+        let is_multi = sheets.len() > 1;
+        let per_sheet_types: Vec<Vec<(TypeId, Option<FieldId>)>> = sheets
+            .iter()
+            .map(|s| {
+                s.doc
+                    .schema
+                    .preorder_types()
+                    .into_iter()
+                    .filter(|(tid, _)| {
+                        if is_multi {
+                            true
+                        } else {
+                            opts.selected_blocks
+                                .as_ref()
+                                .is_none_or(|set| set.contains(tid))
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
 
+        let total_blocks: usize = per_sheet_types.iter().map(Vec::len).sum::<usize>().max(1);
         let mut workbook = Workbook::new();
         let header_fmt = XlsxFormat::new().set_bold();
-        let mut col_fmt_cache: HashMap<FieldId, XlsxFormat> = HashMap::new();
-
-        let total_blocks = ordered_types.len().max(1);
         let mut total_rows_exported = 0usize;
+        let mut total_sheets_exported = 0usize;
         let mut warnings = Vec::new();
         let mut stats = ExportSanitizeStats::default();
         let mut exported_blocks = Vec::new();
         let mut export_log = Vec::new();
-        let fallback_col_prefix = loc_strings.schema_defaults.fallback_column_prefix.as_str();
+        let mut progress_done = 0usize;
 
         export_log.push(format!(
-            "Start export: blocks={}, only_visible_records={}, only_visible_cols={}, exclude_calc={}, low_memory={}",
-            ordered_types.len(),
+            "Start export: tabs={}, blocks={}, only_visible_records={}, only_visible_cols={}, exclude_calc={}, low_memory={}",
+            sheets.len(),
+            total_blocks,
             opts.only_visible_records,
             opts.only_visible_columns,
             opts.exclude_calculated_fields,
             opts.low_memory
         ));
 
-        let mut parent_decisions: HashMap<TypeId, ParentKeyDecision> = HashMap::new();
-        for (tid, via_field) in &ordered_types {
-            if via_field.is_some() {
-                if let Some((parent_tid, _)) = doc.schema.parent_of_type(*tid) {
-                    parent_decisions.entry(parent_tid).or_insert_with(|| {
-                        resolve_parent_key(doc, cache, eval_ref, parent_tid, opts)
-                    });
-                }
-            }
-        }
-
-        // Mapa pai RecordId -> id sequencial (E34), calculado na ordem exportada do bloco pai.
-        let mut parent_seq_ids: HashMap<RecordId, usize> = HashMap::new();
-        for (parent_tid, dec) in &parent_decisions {
-            if dec.fallback_used == Some(ParentKeyFallback::SequentialId) {
-                let parent_rids = collect_block_records_in_order(
-                    doc,
-                    cache,
-                    *parent_tid,
-                    opts.only_visible_records,
-                );
-                for (i, pid) in parent_rids.into_iter().enumerate() {
-                    parent_seq_ids.insert(pid, i + 1);
-                }
-            }
-        }
-
-        for (b_idx, (tid, via_field)) in ordered_types.iter().enumerate() {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(ImportExportError::Cancelled);
-            }
-            progress(b_idx, total_blocks);
-
-            let Some(td) = doc.schema.type_def(*tid) else {
-                continue;
-            };
-            let sname = sheet_names[tid].clone();
-            let tname = table_names[tid].clone();
-
-            let own_synthetic_key = parent_decisions
-                .get(tid)
-                .and_then(|d| d.fallback_used)
-                .or_else(|| {
-                    opts.export_uid_for_all_blocks
-                        .then_some(ParentKeyFallback::Uid)
-                });
-
-            let parent_link_info = via_field.and_then(|_| {
-                doc.schema.parent_of_type(*tid).map(|(parent_tid, _)| {
-                    let parent_sheet = sheet_names
-                        .get(&parent_tid)
-                        .cloned()
-                        .unwrap_or_else(|| ex.fallback_parent_col.clone());
-                    let dec = parent_decisions.get(&parent_tid).expect("parent_decision");
-                    (parent_tid, parent_sheet, dec.clone())
-                })
-            });
-
-            if let Some(dec) = parent_decisions.get(tid) {
-                if dec.empty_key_count > 0 {
-                    warnings.push(fmt3(
-                        &ex.warn_export_empty_parent_keys,
-                        &dec.parent_block_name,
-                        dec.empty_key_count,
-                        &dec.key_col_name,
-                    ));
-                }
-            }
-
-            let selected_cols_for_type = opts.selected_fields.as_ref().and_then(|m| m.get(tid));
-            let mut export_fields: Vec<&FieldDef> = td
-                .scalar_fields()
-                .filter(|f| selected_cols_for_type.is_none_or(|set| set.contains(&f.id)))
-                .filter(|f| !hidden_cols.contains(&f.id))
-                .filter(|f| !(opts.exclude_calculated_fields && f.is_calculated()))
-                .collect();
-
-            // I07: nunca descartar coluna real cujo nome coincida com a aba pai ou com a chave sintética;
-            // desambigua os cabeçalhos sintéticos.
-            let reserved_data_names: HashSet<String> = export_fields
-                .iter()
-                .map(|f| normalize_match_name(&f.name))
-                .collect();
-
-            let synthetic_col_name = match own_synthetic_key {
-                Some(ParentKeyFallback::Uid) => Some("uid"),
-                Some(ParentKeyFallback::SequentialId) => Some("id"),
-                None => None,
-            };
-
-            let mut raw_headers = Vec::new();
-            if let Some(syn_name) = synthetic_col_name {
-                raw_headers.push(disambiguate_synthetic_header(
-                    syn_name,
-                    "_",
-                    true,
-                    &reserved_data_names,
-                    &raw_headers,
-                ));
-            }
-            let own_syn_active = raw_headers.len();
-            if let Some((_, ref parent_name, _)) = parent_link_info {
-                raw_headers.push(disambiguate_synthetic_header(
-                    parent_name,
-                    "_pai",
-                    false,
-                    &reserved_data_names,
-                    &raw_headers,
-                ));
-            }
-            for f in &export_fields {
-                raw_headers.push(f.name.clone());
-            }
-            let mut headers = deduplicate_headers(&raw_headers, fallback_col_prefix);
-
-            let mut rows_rids =
-                collect_block_records_in_order(doc, cache, *tid, opts.only_visible_records);
-            if opts.truncate_to_excel_limits && rows_rids.len() >= EXCEL_MAX_ROWS {
-                let before = rows_rids.len();
-                rows_rids.truncate(EXCEL_MAX_ROWS - 1);
-                warnings.push(fmt3(
-                    &ex.warn_export_rows_truncated,
-                    &td.name,
-                    before,
-                    EXCEL_MAX_ROWS - 1,
-                ));
-            }
-            if opts.truncate_to_excel_limits && headers.len() > EXCEL_MAX_COLS {
-                warnings.push(fmt2(&ex.err_export_cols_exceeded, &td.name, EXCEL_MAX_COLS));
-                headers.truncate(EXCEL_MAX_COLS);
-                export_fields.truncate(EXCEL_MAX_COLS);
-            }
-
-            // E44: usa gravação em fluxo (`constant_memory`) em blocos grandes ou quando solicitado.
-            let use_streaming = opts.low_memory || rows_rids.len() >= 2_000;
-            let ws = if use_streaming {
-                workbook
-                    .add_worksheet_with_constant_memory()
-                    .map_err(|e| ImportExportError::Excel(e.to_string()))?
+        for (s_idx, sheet_in) in sheets.iter().enumerate() {
+            let effective_opts = if is_multi {
+                let mut o = opts.clone();
+                o.selected_blocks = None;
+                o.selected_fields = None;
+                o
             } else {
-                workbook.add_worksheet()
+                opts.clone()
             };
-            ws.set_name(&sname)
-                .map_err(|e| ImportExportError::Excel(e.to_string()))?;
-            ws.set_freeze_panes(1, 0)
-                .map_err(|e| ImportExportError::Excel(e.to_string()))?;
-
-            // Largura aproximada das colunas a partir de `view.column_widths` / `f.width` (E20).
-            let mut col_offset = 0u16;
-            if own_syn_active > 0 {
-                let _ = ws.set_column_width(col_offset, 38.0);
-                col_offset += 1;
-            }
-            if parent_link_info.is_some() {
-                let _ = ws.set_column_width(col_offset, 24.0);
-                col_offset += 1;
-            }
-            let parent_link_col = if parent_link_info.is_some() {
-                Some(own_syn_active as u16)
-            } else {
-                None
-            };
-            for (i, f) in export_fields.iter().enumerate() {
-                let px = f
-                    .width
-                    .map(|w| w as f32)
-                    .or_else(|| view.column_widths.get(&f.id).copied())
-                    .unwrap_or(130.0);
-                let chars = (px / 7.2).clamp(8.0, 60.0) as f64;
-                let _ = ws.set_column_width(col_offset + i as u16, chars);
-
-                col_fmt_cache.entry(f.id).or_insert_with(|| {
-                    let sk = f.scalar_kind().unwrap_or(ScalarKind::Text);
-                    let mut xfmt = XlsxFormat::new();
-                    if let Some(num_fmt) = map_nestor_format_to_excel(sk, &f.format, !opts.is_en) {
-                        xfmt = xfmt.set_num_format(num_fmt);
-                    }
-                    xfmt
-                });
-            }
-
-            // Linha de cabeçalho (A1 em diante, negrito neutro, E04, E21).
-            let mut clean_headers = Vec::with_capacity(headers.len());
-            for (ci, h) in headers.iter().enumerate() {
-                let (clean_h, ctrl_cnt) = sanitize_xml_text(h);
-                stats.sanitized_control_chars += ctrl_cnt;
-                ws.write_string_with_format(0, ci as u16, &clean_h, &header_fmt)
-                    .map_err(|e| ImportExportError::Excel(e.to_string()))?;
-                clean_headers.push(clean_h);
-            }
-
-            // Linhas de dados agrupadas por pai (E11–E13, E19, E23, E30–E34, E48–E53).
-            for (row_idx, &rid) in rows_rids.iter().enumerate() {
-                if row_idx % 128 == 0 && cancel.load(Ordering::Relaxed) {
-                    return Err(ImportExportError::Cancelled);
-                }
-                let excel_row = (row_idx + 1) as u32;
-                if own_syn_active > 0 {
-                    match own_synthetic_key {
-                        Some(ParentKeyFallback::Uid) => {
-                            ws.write_string(excel_row, 0, rid.0.to_string())
-                                .map_err(|e| ImportExportError::Excel(e.to_string()))?;
-                        }
-                        Some(ParentKeyFallback::SequentialId) => {
-                            ws.write_number(excel_row, 0, (row_idx + 1) as f64)
-                                .map_err(|e| ImportExportError::Excel(e.to_string()))?;
-                        }
-                        None => {}
-                    }
-                }
-                if let (Some(link_col), Some((_parent_tid, _, dec))) =
-                    (parent_link_col, &parent_link_info)
-                {
-                    if let Some((pid, _)) = doc.record(rid).and_then(|r| r.parent) {
-                        if let Some(kfid) = dec.key_field_id {
-                            let kaddr = CellAddress::new(pid, kfid);
-                            let kval = eval_core_value(doc, cache, eval_ref, kaddr, opts.is_en);
-                            let kfmt = col_fmt_cache.get(&kfid);
-                            write_excel_cell(
-                                ws,
-                                excel_row,
-                                link_col,
-                                &kval,
-                                kfmt,
-                                opts.truncate_to_excel_limits,
-                                &mut stats,
-                            )?;
-                        } else if dec.fallback_used == Some(ParentKeyFallback::SequentialId) {
-                            let seq = parent_seq_ids.get(&pid).copied().unwrap_or(0);
-                            if seq > 0 {
-                                ws.write_number(excel_row, link_col, seq as f64)
-                                    .map_err(|e| ImportExportError::Excel(e.to_string()))?;
-                            }
-                        } else {
-                            ws.write_string(excel_row, link_col, pid.0.to_string())
-                                .map_err(|e| ImportExportError::Excel(e.to_string()))?;
-                        }
-                    }
-                }
-
-                for (fi, f) in export_fields.iter().enumerate() {
-                    let addr = CellAddress::new(rid, f.id);
-                    let val = eval_core_value(doc, cache, eval_ref, addr, opts.is_en);
-                    let fmt_opt = col_fmt_cache.get(&f.id);
-                    write_excel_cell(
-                        ws,
-                        excel_row,
-                        col_offset + fi as u16,
-                        &val,
-                        fmt_opt,
-                        opts.truncate_to_excel_limits,
-                        &mut stats,
-                    )?;
-                }
-            }
-
-            // Adiciona ListObject cobrindo A1..última coluna (E04, E05, E52).
-            if !headers.is_empty() {
-                let last_col = (headers.len() - 1) as u16;
-                // Excel / rust_xlsxwriter exigem ao menos 1 linha de dados na tabela (E52).
-                let last_row = if rows_rids.is_empty() {
-                    1
-                } else {
-                    rows_rids.len() as u32
-                };
-                let tcols: Vec<TableColumn> = clean_headers
-                    .iter()
-                    .map(|h| TableColumn::new().set_header(h))
-                    .collect();
-                let table = Table::new()
-                    .set_name(&tname)
-                    .set_style(TableStyle::Light1)
-                    .set_columns(&tcols);
-                ws.add_table(0, 0, last_row, last_col, &table)
-                    .map_err(|e| ImportExportError::Excel(e.to_string()))?;
-            }
-
-            let own_key_col = parent_decisions
-                .get(tid)
-                .map(|d| d.key_col_name.clone())
-                .or_else(|| {
-                    td.scalar_fields()
-                        .find(|f| f.unique_policy != UniquePolicy::None)
-                        .map(|f| f.name.clone())
-                });
-            let parent_link_hdr = parent_link_col.and_then(|c| headers.get(c as usize).cloned());
-            exported_blocks.push(ExportedBlockMeta {
-                type_id: *tid,
-                sheet_name: sname.clone(),
-                table_name: tname.clone(),
-                parent_link_col: parent_link_hdr,
-                key_col_name: own_key_col,
-                headers: headers.clone(),
-            });
-            export_log.push(format!(
-                "Sheet '{sname}' (table '{tname}'): {} rows, {} cols, streaming={use_streaming}",
-                rows_rids.len(),
-                headers.len()
-            ));
-
-            total_rows_exported += rows_rids.len();
+            let exported_here = write_document_blocks_to_xlsx(
+                &mut workbook,
+                &header_fmt,
+                sheet_in.doc,
+                sheet_in.view,
+                sheet_in.cache,
+                &per_sheet_types[s_idx],
+                &all_sheet_names[s_idx],
+                &all_table_names[s_idx],
+                &effective_opts,
+                progress,
+                &mut progress_done,
+                total_blocks,
+                cancel,
+                &mut total_rows_exported,
+                &mut warnings,
+                &mut stats,
+                &mut exported_blocks,
+                &mut export_log,
+            )?;
+            total_sheets_exported += exported_here;
         }
 
         if stats.sanitized_control_chars > 0 {
@@ -673,7 +486,7 @@ pub fn export_document_to_xlsx(
         }
         export_log.push(format!(
             "Done export: {} sheets, {} rows exported, {} warnings",
-            ordered_types.len(),
+            total_sheets_exported,
             total_rows_exported,
             warnings.len()
         ));
@@ -684,8 +497,8 @@ pub fn export_document_to_xlsx(
             .map_err(|e| ImportExportError::Excel(e.to_string()))?;
 
         Ok(ExcelExportResult {
-            sheets_exported: ordered_types.len(),
-            tables_exported: ordered_types.len(),
+            sheets_exported: total_sheets_exported,
+            tables_exported: total_sheets_exported,
             rows_exported: total_rows_exported,
             warnings,
             sanitize_stats: stats,
@@ -710,6 +523,368 @@ pub fn export_document_to_xlsx(
             Err(e)
         }
     }
+}
+
+/// Exporta o documento para `.xlsx` de forma atômica (`.tmp` → `rename`, E02–E23, E52).
+pub fn export_document_to_xlsx(
+    doc: &Document,
+    view: &ViewState,
+    cache: Option<&ViewCache>,
+    dest_path: &Path,
+    opts: &ExcelExportOptions,
+    progress: &dyn Fn(usize, usize),
+    cancel: &AtomicBool,
+) -> Result<ExcelExportResult, ImportExportError> {
+    let single = [MultiSheetExportInput {
+        sheet_name: &doc.title,
+        doc,
+        view,
+        cache,
+    }];
+    export_workbook_to_xlsx(&single, dest_path, opts, progress, cancel)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_document_blocks_to_xlsx(
+    workbook: &mut Workbook,
+    header_fmt: &XlsxFormat,
+    doc: &Document,
+    view: &ViewState,
+    cache: Option<&ViewCache>,
+    ordered_types: &[(TypeId, Option<FieldId>)],
+    sheet_names: &HashMap<TypeId, String>,
+    table_names: &HashMap<TypeId, String>,
+    opts: &ExcelExportOptions,
+    progress: &dyn Fn(usize, usize),
+    progress_done: &mut usize,
+    total_blocks: usize,
+    cancel: &AtomicBool,
+    total_rows_exported: &mut usize,
+    warnings: &mut Vec<String>,
+    stats: &mut ExportSanitizeStats,
+    exported_blocks: &mut Vec<ExportedBlockMeta>,
+    export_log: &mut Vec<String>,
+) -> Result<usize, ImportExportError> {
+    let fallback_eval;
+    let eval_ref = if cache.is_none() {
+        fallback_eval = Some(EvalCache::new(doc));
+        fallback_eval.as_ref()
+    } else {
+        None
+    };
+    let loc_strings = opts.resolved_locale().strings();
+    let ex = &loc_strings.excel;
+    let hidden_cols = if opts.only_visible_columns {
+        view.hidden_fields_by_collapsed_groups(&doc.schema)
+    } else {
+        HashSet::new()
+    };
+    let mut col_fmt_cache: HashMap<FieldId, XlsxFormat> = HashMap::new();
+    let fallback_col_prefix = loc_strings.schema_defaults.fallback_column_prefix.as_str();
+
+    let mut parent_decisions: HashMap<TypeId, ParentKeyDecision> = HashMap::new();
+    for (tid, via_field) in ordered_types {
+        if via_field.is_some() {
+            if let Some((parent_tid, _)) = doc.schema.parent_of_type(*tid) {
+                parent_decisions
+                    .entry(parent_tid)
+                    .or_insert_with(|| resolve_parent_key(doc, cache, eval_ref, parent_tid, opts));
+            }
+        }
+    }
+
+    // Mapa pai RecordId -> id sequencial (E34), calculado na ordem exportada do bloco pai.
+    let mut parent_seq_ids: HashMap<RecordId, usize> = HashMap::new();
+    for (parent_tid, dec) in &parent_decisions {
+        if dec.fallback_used == Some(ParentKeyFallback::SequentialId) {
+            let parent_rids =
+                collect_block_records_in_order(doc, cache, *parent_tid, opts.only_visible_records);
+            for (i, pid) in parent_rids.into_iter().enumerate() {
+                parent_seq_ids.insert(pid, i + 1);
+            }
+        }
+    }
+
+    let mut sheets_here = 0usize;
+    for (tid, via_field) in ordered_types {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ImportExportError::Cancelled);
+        }
+        progress(*progress_done, total_blocks);
+        *progress_done += 1;
+
+        let Some(td) = doc.schema.type_def(*tid) else {
+            continue;
+        };
+        let sname = sheet_names[tid].clone();
+        let tname = table_names[tid].clone();
+
+        let own_synthetic_key = parent_decisions
+            .get(tid)
+            .and_then(|d| d.fallback_used)
+            .or_else(|| {
+                opts.export_uid_for_all_blocks
+                    .then_some(ParentKeyFallback::Uid)
+            });
+
+        let parent_link_info = via_field.and_then(|_| {
+            doc.schema.parent_of_type(*tid).map(|(parent_tid, _)| {
+                let parent_sheet = sheet_names
+                    .get(&parent_tid)
+                    .cloned()
+                    .unwrap_or_else(|| ex.fallback_parent_col.clone());
+                let dec = parent_decisions.get(&parent_tid).expect("parent_decision");
+                (parent_tid, parent_sheet, dec.clone())
+            })
+        });
+
+        if let Some(dec) = parent_decisions.get(tid) {
+            if dec.empty_key_count > 0 {
+                warnings.push(fmt3(
+                    &ex.warn_export_empty_parent_keys,
+                    &dec.parent_block_name,
+                    dec.empty_key_count,
+                    &dec.key_col_name,
+                ));
+            }
+        }
+
+        let selected_cols_for_type = opts.selected_fields.as_ref().and_then(|m| m.get(tid));
+        let mut export_fields: Vec<&FieldDef> = td
+            .scalar_fields()
+            .filter(|f| selected_cols_for_type.is_none_or(|set| set.contains(&f.id)))
+            .filter(|f| !hidden_cols.contains(&f.id))
+            .filter(|f| !(opts.exclude_calculated_fields && f.is_calculated()))
+            .collect();
+
+        // I07: nunca descartar coluna real cujo nome coincida com a aba pai ou com a chave sintética;
+        // desambigua os cabeçalhos sintéticos.
+        let reserved_data_names: HashSet<String> = export_fields
+            .iter()
+            .map(|f| normalize_match_name(&f.name))
+            .collect();
+
+        let synthetic_col_name = match own_synthetic_key {
+            Some(ParentKeyFallback::Uid) => Some("uid"),
+            Some(ParentKeyFallback::SequentialId) => Some("id"),
+            None => None,
+        };
+
+        let mut raw_headers = Vec::new();
+        if let Some(syn_name) = synthetic_col_name {
+            raw_headers.push(disambiguate_synthetic_header(
+                syn_name,
+                "_",
+                true,
+                &reserved_data_names,
+                &raw_headers,
+            ));
+        }
+        let own_syn_active = raw_headers.len();
+        if let Some((_, ref parent_name, _)) = parent_link_info {
+            raw_headers.push(disambiguate_synthetic_header(
+                parent_name,
+                "_pai",
+                false,
+                &reserved_data_names,
+                &raw_headers,
+            ));
+        }
+        for f in &export_fields {
+            raw_headers.push(f.name.clone());
+        }
+        let mut headers = deduplicate_headers(&raw_headers, fallback_col_prefix);
+
+        let mut rows_rids =
+            collect_block_records_in_order(doc, cache, *tid, opts.only_visible_records);
+        if opts.truncate_to_excel_limits && rows_rids.len() >= EXCEL_MAX_ROWS {
+            let before = rows_rids.len();
+            rows_rids.truncate(EXCEL_MAX_ROWS - 1);
+            warnings.push(fmt3(
+                &ex.warn_export_rows_truncated,
+                &td.name,
+                before,
+                EXCEL_MAX_ROWS - 1,
+            ));
+        }
+        if opts.truncate_to_excel_limits && headers.len() > EXCEL_MAX_COLS {
+            warnings.push(fmt2(&ex.err_export_cols_exceeded, &td.name, EXCEL_MAX_COLS));
+            headers.truncate(EXCEL_MAX_COLS);
+            export_fields.truncate(EXCEL_MAX_COLS);
+        }
+
+        // E44: usa gravação em fluxo (`constant_memory`) em blocos grandes ou quando solicitado.
+        let use_streaming = opts.low_memory || rows_rids.len() >= 2_000;
+        let ws = if use_streaming {
+            workbook
+                .add_worksheet_with_constant_memory()
+                .map_err(|e| ImportExportError::Excel(e.to_string()))?
+        } else {
+            workbook.add_worksheet()
+        };
+        ws.set_name(&sname)
+            .map_err(|e| ImportExportError::Excel(e.to_string()))?;
+        ws.set_freeze_panes(1, 0)
+            .map_err(|e| ImportExportError::Excel(e.to_string()))?;
+
+        // Largura aproximada das colunas a partir de `view.column_widths` / `f.width` (E20).
+        let mut col_offset = 0u16;
+        if own_syn_active > 0 {
+            let _ = ws.set_column_width(col_offset, 38.0);
+            col_offset += 1;
+        }
+        if parent_link_info.is_some() {
+            let _ = ws.set_column_width(col_offset, 24.0);
+            col_offset += 1;
+        }
+        let parent_link_col = if parent_link_info.is_some() {
+            Some(own_syn_active as u16)
+        } else {
+            None
+        };
+        for (i, f) in export_fields.iter().enumerate() {
+            let px = f
+                .width
+                .map(|w| w as f32)
+                .or_else(|| view.column_widths.get(&f.id).copied())
+                .unwrap_or(130.0);
+            let chars = (px / 7.2).clamp(8.0, 60.0) as f64;
+            let _ = ws.set_column_width(col_offset + i as u16, chars);
+
+            col_fmt_cache.entry(f.id).or_insert_with(|| {
+                let sk = f.scalar_kind().unwrap_or(ScalarKind::Text);
+                let mut xfmt = XlsxFormat::new();
+                if let Some(num_fmt) = map_nestor_format_to_excel(sk, &f.format, !opts.is_en) {
+                    xfmt = xfmt.set_num_format(num_fmt);
+                }
+                xfmt
+            });
+        }
+
+        // Linha de cabeçalho (A1 em diante, negrito neutro, E04, E21).
+        let mut clean_headers = Vec::with_capacity(headers.len());
+        for (ci, h) in headers.iter().enumerate() {
+            let (clean_h, ctrl_cnt) = sanitize_xml_text(h);
+            stats.sanitized_control_chars += ctrl_cnt;
+            ws.write_string_with_format(0, ci as u16, &clean_h, header_fmt)
+                .map_err(|e| ImportExportError::Excel(e.to_string()))?;
+            clean_headers.push(clean_h);
+        }
+
+        // Linhas de dados agrupadas por pai (E11–E13, E19, E23, E30–E34, E48–E53).
+        for (row_idx, &rid) in rows_rids.iter().enumerate() {
+            if row_idx % 128 == 0 && cancel.load(Ordering::Relaxed) {
+                return Err(ImportExportError::Cancelled);
+            }
+            let excel_row = (row_idx + 1) as u32;
+            if own_syn_active > 0 {
+                match own_synthetic_key {
+                    Some(ParentKeyFallback::Uid) => {
+                        ws.write_string(excel_row, 0, rid.0.to_string())
+                            .map_err(|e| ImportExportError::Excel(e.to_string()))?;
+                    }
+                    Some(ParentKeyFallback::SequentialId) => {
+                        ws.write_number(excel_row, 0, (row_idx + 1) as f64)
+                            .map_err(|e| ImportExportError::Excel(e.to_string()))?;
+                    }
+                    None => {}
+                }
+            }
+            if let (Some(link_col), Some((_parent_tid, _, dec))) =
+                (parent_link_col, &parent_link_info)
+            {
+                if let Some((pid, _)) = doc.record(rid).and_then(|r| r.parent) {
+                    if let Some(kfid) = dec.key_field_id {
+                        let kaddr = CellAddress::new(pid, kfid);
+                        let kval = eval_core_value(doc, cache, eval_ref, kaddr, opts.is_en);
+                        let kfmt = col_fmt_cache.get(&kfid);
+                        write_excel_cell(
+                            ws,
+                            excel_row,
+                            link_col,
+                            &kval,
+                            kfmt,
+                            opts.truncate_to_excel_limits,
+                            stats,
+                        )?;
+                    } else if dec.fallback_used == Some(ParentKeyFallback::SequentialId) {
+                        let seq = parent_seq_ids.get(&pid).copied().unwrap_or(0);
+                        if seq > 0 {
+                            ws.write_number(excel_row, link_col, seq as f64)
+                                .map_err(|e| ImportExportError::Excel(e.to_string()))?;
+                        }
+                    } else {
+                        ws.write_string(excel_row, link_col, pid.0.to_string())
+                            .map_err(|e| ImportExportError::Excel(e.to_string()))?;
+                    }
+                }
+            }
+
+            for (fi, f) in export_fields.iter().enumerate() {
+                let addr = CellAddress::new(rid, f.id);
+                let val = eval_core_value(doc, cache, eval_ref, addr, opts.is_en);
+                let fmt_opt = col_fmt_cache.get(&f.id);
+                write_excel_cell(
+                    ws,
+                    excel_row,
+                    col_offset + fi as u16,
+                    &val,
+                    fmt_opt,
+                    opts.truncate_to_excel_limits,
+                    stats,
+                )?;
+            }
+        }
+
+        // Adiciona ListObject cobrindo A1..última coluna (E04, E05, E52).
+        if !headers.is_empty() {
+            let last_col = (headers.len() - 1) as u16;
+            // Excel / rust_xlsxwriter exigem ao menos 1 linha de dados na tabela (E52).
+            let last_row = if rows_rids.is_empty() {
+                1
+            } else {
+                rows_rids.len() as u32
+            };
+            let tcols: Vec<TableColumn> = clean_headers
+                .iter()
+                .map(|h| TableColumn::new().set_header(h))
+                .collect();
+            let table = Table::new()
+                .set_name(&tname)
+                .set_style(TableStyle::Light1)
+                .set_columns(&tcols);
+            ws.add_table(0, 0, last_row, last_col, &table)
+                .map_err(|e| ImportExportError::Excel(e.to_string()))?;
+        }
+
+        let own_key_col = parent_decisions
+            .get(tid)
+            .map(|d| d.key_col_name.clone())
+            .or_else(|| {
+                td.scalar_fields()
+                    .find(|f| f.unique_policy != UniquePolicy::None)
+                    .map(|f| f.name.clone())
+            });
+        let parent_link_hdr = parent_link_col.and_then(|c| headers.get(c as usize).cloned());
+        exported_blocks.push(ExportedBlockMeta {
+            type_id: *tid,
+            sheet_name: sname.clone(),
+            table_name: tname.clone(),
+            parent_link_col: parent_link_hdr,
+            key_col_name: own_key_col,
+            headers: headers.clone(),
+        });
+        export_log.push(format!(
+            "Sheet '{sname}' (table '{tname}'): {} rows, {} cols, streaming={use_streaming}",
+            rows_rids.len(),
+            headers.len()
+        ));
+
+        *total_rows_exported += rows_rids.len();
+        sheets_here += 1;
+    }
+
+    Ok(sheets_here)
 }
 
 fn eval_core_value(
@@ -1700,6 +1875,75 @@ mod tests {
         );
         assert!(row1.iter().any(|v| v == "PED-99"));
 
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn multi_sheet_xlsx_export_disambiguates_long_names_and_homonymous_blocks_t26_t27() {
+        let (doc_a, _) = nestor_core::synthetic::build_demo_document();
+        let (doc_b, _) = nestor_core::synthetic::build_demo_document();
+        let view_a = ViewState::new();
+        let view_b = ViewState::new();
+
+        let path = std::env::temp_dir().join(format!(
+            "nestor_multitab_xlsx_{}.xlsx",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let inputs = [
+            MultiSheetExportInput {
+                sheet_name: "Relatorio Financeiro 2026 Filial Norte",
+                doc: &doc_a,
+                view: &view_a,
+                cache: None,
+            },
+            MultiSheetExportInput {
+                sheet_name: "Relatorio Financeiro 2026 Filial Sul",
+                doc: &doc_b,
+                view: &view_b,
+                cache: None,
+            },
+        ];
+        let res = export_workbook_to_xlsx(
+            &inputs,
+            &path,
+            &ExcelExportOptions::default(),
+            &|_, _| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+
+        let expected_blocks =
+            doc_a.schema.preorder_types().len() + doc_b.schema.preorder_types().len();
+        assert_eq!(res.sheets_exported, expected_blocks);
+        assert_eq!(res.tables_exported, expected_blocks);
+
+        // Todos os nomes de sheet <= 31 chars e unicos (case-insensitive)
+        let mut seen_sheets = HashSet::new();
+        let mut seen_tables = HashSet::new();
+        for meta in &res.exported_blocks {
+            assert!(
+                meta.sheet_name.chars().count() <= 31,
+                "sheet '{}' ultrapassou 31 chars",
+                meta.sheet_name
+            );
+            assert!(
+                seen_sheets.insert(meta.sheet_name.to_lowercase()),
+                "sheet duplicada: {}",
+                meta.sheet_name
+            );
+            assert!(
+                seen_tables.insert(meta.table_name.to_lowercase()),
+                "ListObject duplicado: {}",
+                meta.table_name
+            );
+        }
+
+        // Reabre com calamine e verifica todas as sheets legíveis
+        let wb = open_workbook_auto(&path).unwrap();
+        assert_eq!(wb.sheet_names().len(), expected_blocks);
         let _ = std::fs::remove_file(path);
     }
 }

@@ -23,7 +23,7 @@
 
 use crate::ast::{FormulaLocale, Span};
 use crate::error::FormulaError;
-use nestor_core::{Decimal, FieldId, TypeId};
+use nestor_core::{Decimal, FieldId, SheetId, TypeId};
 use nestor_i18n::fmt1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,8 +35,17 @@ pub enum TokenKind {
     Ident(String),
     CanonicalField(FieldId),
     CanonicalCollection(FieldId),
-    CanonicalScoped { type_id: TypeId, field_id: FieldId },
+    CanonicalScoped {
+        type_id: TypeId,
+        field_id: FieldId,
+    },
+    CanonicalCrossSheet {
+        sheet_id: SheetId,
+        type_id: TypeId,
+        field_id: FieldId,
+    },
     ErrorLit(FormulaError),
+    Bang,
     PathSep,
     LParen,
     RParen,
@@ -222,6 +231,13 @@ pub fn tokenize(input: &str, locale: FormulaLocale) -> Result<Vec<Token>, Syntax
                     });
                 }
             }
+            '!' => {
+                i += 1;
+                tokens.push(Token {
+                    kind: TokenKind::Bang,
+                    span: Span::new(start, i),
+                });
+            }
             '›' => {
                 i += ch.len_utf8();
                 tokens.push(Token {
@@ -378,6 +394,37 @@ pub fn tokenize(input: &str, locale: FormulaLocale) -> Result<Vec<Token>, Syntax
                         })?;
                         tokens.push(Token {
                             kind: TokenKind::CanonicalScoped {
+                                type_id: tid,
+                                field_id: fid,
+                            },
+                            span,
+                        });
+                    }
+                    'X' => {
+                        let mut parts = inner.split(',');
+                        let (Some(s_s), Some(t_s), Some(f_s), None) =
+                            (parts.next(), parts.next(), parts.next(), parts.next())
+                        else {
+                            return Err(SyntaxError {
+                                span,
+                                message: syn.canonical_expected_scoped.clone(),
+                            });
+                        };
+                        let sid = SheetId::parse_str(s_s.trim()).map_err(|_| SyntaxError {
+                            span,
+                            message: syn.canonical_invalid_type_id.clone(),
+                        })?;
+                        let tid = TypeId::parse_str(t_s.trim()).map_err(|_| SyntaxError {
+                            span,
+                            message: syn.canonical_invalid_type_id.clone(),
+                        })?;
+                        let fid = FieldId::parse_str(f_s.trim()).map_err(|_| SyntaxError {
+                            span,
+                            message: syn.canonical_invalid_scoped_field_id.clone(),
+                        })?;
+                        tokens.push(Token {
+                            kind: TokenKind::CanonicalCrossSheet {
+                                sheet_id: sid,
                                 type_id: tid,
                                 field_id: fid,
                             },

@@ -211,8 +211,71 @@ pub fn run_benchmarks() {
     }
 
     benchmark_real_world_100k_memory();
+    run_multitab_benchmarks(500);
 
     println!("[Memória final] {}", fmt_rss_hwm());
+}
+
+fn run_multitab_benchmarks(roots_per_sheet: usize) {
+    let (base_doc, _) = build_synthetic_benchmark(roots_per_sheet, BENCH_SEED);
+    let mut wb = nestor_core::Workbook::from_single_document(base_doc, "Aba 1");
+    let mut views = std::collections::HashMap::new();
+    views.insert(wb.active_sheet_id, ViewState::new());
+    let base_entry = wb.sheets[0].clone();
+    for i in 1..10usize {
+        let new_sid = nestor_core::SheetId::new();
+        let mut seed = [0u8; 16];
+        seed[0] = i as u8;
+        seed[15] = 0xA5;
+        let (cloned, _) = nestor_core::clone_sheet_deterministic(
+            &base_entry,
+            new_sid,
+            format!("Aba {}", i + 1),
+            true,
+            seed,
+        );
+        views.insert(new_sid, ViewState::new());
+        wb.sheets.push(cloned);
+    }
+    wb.active_sheet_id = wb.sheets[0].meta.id;
+
+    let tmp = TempBenchDir::create("multitab_v7").expect("temp bench dir");
+    let path = tmp.path().join("multitab_10.eda");
+    let store = SqliteStore::new();
+
+    let t_save = Instant::now();
+    store.save(&path, &wb, &views).expect("save multitab");
+    let save_ms = t_save.elapsed();
+
+    let t_load = Instant::now();
+    let (loaded_wb, loaded_views) = store.load(&path).expect("load multitab");
+    let load_ms = t_load.elapsed();
+
+    let mut app = EditorApp::new_headless_bench(Locale::PtBr);
+    let t_install = Instant::now();
+    app.install_workbook(loaded_wb, loaded_views);
+    let install_ms = t_install.elapsed();
+
+    let s1 = app.sheets[0].meta.id;
+    let s2 = app.sheets[1].meta.id;
+    let t_cold = Instant::now();
+    assert!(app.switch_to_sheet(s2));
+    let cold_ms = t_cold.elapsed();
+
+    let t_warm = Instant::now();
+    assert!(app.switch_to_sheet(s1));
+    assert!(app.switch_to_sheet(s2));
+    let warm_ms = t_warm.elapsed() / 2;
+
+    let ctx = fonts::new_embedded_only_egui_context(&app.fonts);
+    let _ = run_headless_frame(&ctx, &mut app, 0.0);
+    app.view.selection = None;
+    app.update_quick_summary();
+    let idle_frames = measure_idle_frames_5s(&mut app, &ctx);
+
+    println!(
+        "[Multi-abas 10x{roots_per_sheet} raízes] Save: {save_ms:?} | Load: {load_ms:?} | Install: {install_ms:?} | Troca fria: {cold_ms:?} | Troca quente: {warm_ms:?} | Ocioso 5s: {idle_frames} quadros"
+    );
 }
 
 fn add_calc_field(
@@ -1568,7 +1631,7 @@ pub fn run_real_world_100k_memory_isolated(eda_path: &std::path::Path) {
     {
         let (mut app, ctx) = {
             let store = SqliteStore::new();
-            let (loaded_doc, loaded_view) = match store.load(eda_path) {
+            let (loaded_wb, loaded_views) = match store.load(eda_path) {
                 Ok(p) => p,
                 Err(e) => {
                     eprintln!("[100000 raízes] erro ao abrir .eda caso real: {e}");
@@ -1576,10 +1639,7 @@ pub fn run_real_world_100k_memory_isolated(eda_path: &std::path::Path) {
                 }
             };
             let mut app = EditorApp::new_headless_bench(Locale::PtBr);
-            app.document = Arc::new(loaded_doc);
-            app.view = loaded_view;
-            app.rebuild_view_and_layout();
-            app.select_first_cell();
+            app.install_workbook(loaded_wb, loaded_views);
             let ctx = fonts::new_embedded_only_egui_context(&app.fonts);
             (app, ctx)
         };
@@ -1627,11 +1687,14 @@ pub fn run_real_world_100k_memory_isolated(eda_path: &std::path::Path) {
     let store = SqliteStore::new();
     let mut cycle_rss = Vec::with_capacity(20);
     for c in 0..20usize {
-        if let Ok((doc, view)) = store.load(eda_path) {
-            let vc = ViewCache::build(&doc, &view);
-            let _ = std::hint::black_box(vc.visible_roots.len());
-            drop(vc);
-            drop(doc);
+        if let Ok((wb, views)) = store.load(eda_path) {
+            if let Some(sheet) = wb.active_sheet() {
+                let view = views.get(&sheet.meta.id).cloned().unwrap_or_default();
+                let vc = ViewCache::build(&sheet.doc, &view);
+                let _ = std::hint::black_box(vc.visible_roots.len());
+                drop(vc);
+            }
+            drop(wb);
         }
         if let Some(r) = read_rss_kb() {
             cycle_rss.push((c + 1, r));
@@ -1660,11 +1723,14 @@ fn benchmark_real_world_100k_memory() {
     let eda_path = tmp.path().join("real_100k.eda");
     {
         let (doc, _) = build_synthetic_benchmark(100_000, BENCH_SEED);
-        if let Err(e) = SqliteStore::new().save(&eda_path, &doc, &ViewState::new()) {
+        let wb = nestor_core::Workbook::from_single_document(doc, "Pedidos");
+        let mut views = std::collections::HashMap::new();
+        views.insert(wb.active_sheet_id, ViewState::new());
+        if let Err(e) = SqliteStore::new().save(&eda_path, &wb, &views) {
             eprintln!("[100000 raízes] erro ao salvar .eda caso real: {e}");
             return;
         }
-        drop(doc);
+        drop(wb);
     };
 
     if let Ok(exe) = std::env::current_exe() {
@@ -1776,9 +1842,12 @@ fn benchmark_new_scenarios(tag: &str, base_doc: &Document, ids: &OrderSchemaIds,
         let mut rss_after_save = String::new();
         let mut rss_after_open = String::new();
 
+        let base_wb = nestor_core::Workbook::from_single_document(base_doc.clone(), "Pedidos");
+        let mut clean_views = std::collections::HashMap::new();
+        clean_views.insert(base_wb.active_sheet_id, clean_view);
         for rep in 0..BENCH_REPS {
             let ts = Instant::now();
-            if let Err(e) = store.save(&eda_path, base_doc, &clean_view) {
+            if let Err(e) = store.save(&eda_path, &base_wb, &clean_views) {
                 eprintln!("{tag} erro ao salvar .eda: {e}");
                 break;
             }
@@ -1790,18 +1859,24 @@ fn benchmark_new_scenarios(tag: &str, base_doc: &Document, ids: &OrderSchemaIds,
 
             let tl = Instant::now();
             match store.load(&eda_path) {
-                Ok((loaded_doc, loaded_view)) => {
+                Ok((loaded_wb, loaded_views)) => {
                     let dt_load = tl.elapsed();
                     load_samples.push(dt_load);
-                    let vc = ViewCache::build(&loaded_doc, &loaded_view);
-                    let _ly = LayoutEngine::build(&loaded_doc, &loaded_view, &vc);
-                    open_total_samples.push(tl.elapsed());
-                    if rep == 0 && track_rss {
-                        rss_after_open = fmt_rss_hwm();
+                    if let Some(sheet) = loaded_wb.active_sheet() {
+                        let loaded_view = loaded_views
+                            .get(&sheet.meta.id)
+                            .cloned()
+                            .unwrap_or_default();
+                        let vc = ViewCache::build(&sheet.doc, &loaded_view);
+                        let _ly = LayoutEngine::build(&sheet.doc, &loaded_view, &vc);
+                        open_total_samples.push(tl.elapsed());
+                        if rep == 0 && track_rss {
+                            rss_after_open = fmt_rss_hwm();
+                        }
+                        drop(_ly);
+                        drop(vc);
                     }
-                    drop(_ly);
-                    drop(vc);
-                    drop(loaded_doc);
+                    drop(loaded_wb);
                 }
                 Err(e) => {
                     eprintln!("{tag} erro ao abrir .eda: {e}");
@@ -2159,12 +2234,18 @@ mod tests {
         // Testa também diagnose_eda_file em arquivo temporário pequeno.
         let tmp = TempBenchDir::create("smoke_diag").unwrap();
         let p = tmp.path().join("smoke.eda");
-        SqliteStore::new().save(&p, &doc, &active_view).unwrap();
+        let wb = nestor_core::Workbook::from_single_document(doc, "Pedidos");
+        let mut views = std::collections::HashMap::new();
+        views.insert(wb.active_sheet_id, active_view);
+        SqliteStore::new().save(&p, &wb, &views).unwrap();
         let diag = diagnose_eda_file(&p, tmp.path()).unwrap();
         assert!(diag.file_bytes > 0);
         assert!(diag.record_count >= 60);
         assert!(diag.cell_count > 0);
         assert!(diag.v6_without_rowid_bytes.is_some());
         assert!(diag.v6_compact_int_ids_bytes.is_some());
+
+        // T34: smoke do benchmark multi-abas (10 abas com 15 raízes cada)
+        run_multitab_benchmarks(15);
     }
 }

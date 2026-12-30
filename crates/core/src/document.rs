@@ -22,7 +22,7 @@
 //! evitando que índices de vetor invalidem referências (`docs/03-modelo-e-arquitetura.md`).
 
 use crate::format_model::Format;
-use crate::ids::{CellAddress, FieldId, RecordId, TypeId};
+use crate::ids::{CellAddress, FieldId, RecordId, SheetId, TypeId};
 use crate::record::{FieldMap, Record, RecordSubtree};
 use crate::schema::Schema;
 use crate::value::{CellOverride, Value};
@@ -37,12 +37,14 @@ new_key_type! {
 /// Resultado da remoção de uma subárvore (`parent`, `index`, `subtree`).
 pub type RemovedSubtree = (Option<(RecordId, FieldId)>, usize, RecordSubtree);
 
-/// Perfil de importação ou exportação persistido no `.eda` v5 (`I77`, `E38`).
+/// Perfil de importação ou exportação persistido no `.eda` (`I77`, `E38`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportProfileRecord {
     pub id: String,
     pub name: String,
     pub kind: String,
+    #[serde(default)]
+    pub sheet_id: Option<SheetId>,
     pub target_block: String,
     pub created_at: String,
     pub updated_at: String,
@@ -50,13 +52,17 @@ pub struct ImportProfileRecord {
     pub config_json: String,
 }
 
-/// Registro histórico de uma execução de importação persistido no `.eda` v5 (`I124`).
+/// Registro histórico de uma execução de importação persistido no `.eda` (`I124`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportHistoryEntry {
     pub id: String,
     pub occurred_at: String,
     pub source_file: String,
     pub mode: String,
+    #[serde(default)]
+    pub sheet_id: Option<SheetId>,
+    #[serde(default)]
+    pub sheet_name: Option<String>,
     pub target_blocks: Vec<String>,
     pub inserted: usize,
     pub updated: usize,

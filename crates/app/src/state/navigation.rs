@@ -833,27 +833,62 @@ impl EditorApp {
                 is_new,
                 first_col_id,
             } => {
-                if trimmed.is_empty() {
-                    hr.error_msg = Some(t.grid.inline_block_empty_err.clone());
-                    hr.request_focus = true;
-                    self.header_rename = Some(hr);
-                    return false;
-                }
-                let current_name = self
-                    .document
-                    .schema
-                    .type_def(type_id)
-                    .map(|td| td.name.clone())
-                    .unwrap_or_default();
-                if trimmed != current_name {
-                    let lbl = t.messages.op_rename_block.clone();
-                    self.apply_op(
-                        Operation::Schema(SchemaOp::RenameRecordType {
-                            type_id,
-                            new_name: trimmed,
-                        }),
-                        &lbl,
-                    );
+                let is_root_synced = type_id == self.document.schema.root_type
+                    && self.active_sheet_kind().syncs_name_with_root_block();
+                if is_root_synced {
+                    match self.validate_tab_rename_msg(self.active_sheet_id, &hr.buffer) {
+                        Ok(validated) => {
+                            let current_name = self
+                                .document
+                                .schema
+                                .type_def(type_id)
+                                .map(|td| td.name.clone())
+                                .unwrap_or_default();
+                            if validated != current_name || validated != self.active_sheet_name() {
+                                let lbl = t.messages.op_rename_block.clone();
+                                if !self.apply_workbook_meta_op(
+                                    nestor_core::WorkbookMetaOp::RenameSheet {
+                                        sheet_id: self.active_sheet_id,
+                                        new_name: validated,
+                                    },
+                                    &lbl,
+                                ) {
+                                    hr.request_focus = true;
+                                    self.header_rename = Some(hr);
+                                    return false;
+                                }
+                            }
+                        }
+                        Err(msg) => {
+                            hr.error_msg = Some(msg);
+                            hr.request_focus = true;
+                            self.header_rename = Some(hr);
+                            return false;
+                        }
+                    }
+                } else {
+                    if trimmed.is_empty() {
+                        hr.error_msg = Some(t.grid.inline_block_empty_err.clone());
+                        hr.request_focus = true;
+                        self.header_rename = Some(hr);
+                        return false;
+                    }
+                    let current_name = self
+                        .document
+                        .schema
+                        .type_def(type_id)
+                        .map(|td| td.name.clone())
+                        .unwrap_or_default();
+                    if trimmed != current_name {
+                        let lbl = t.messages.op_rename_block.clone();
+                        self.apply_op(
+                            Operation::Schema(SchemaOp::RenameRecordType {
+                                type_id,
+                                new_name: trimmed,
+                            }),
+                            &lbl,
+                        );
+                    }
                 }
                 if (open_next || is_new) && is_new {
                     if let Some(col_id) = first_col_id {
@@ -979,11 +1014,11 @@ impl EditorApp {
 
     #[must_use]
     pub(super) fn has_broken_formula_refs(&self) -> bool {
-        let loc = self.formula_locale();
         for (tid, td) in &self.document.schema.types {
             for f in &td.fields {
                 if let Some(canon) = &f.formula {
-                    if canonical_to_display(canon, *tid, &self.document.schema, loc)
+                    if self
+                        .display_formula_canonical(canon, *tid, &self.document.schema)
                         .contains("#REF!")
                     {
                         return true;
@@ -994,7 +1029,8 @@ impl EditorApp {
         for (addr, ov) in &self.document.cell_overrides {
             if let CellOverride::Formula(canon) = ov {
                 if let Some(rec) = self.document.record(addr.record_id) {
-                    if canonical_to_display(canon, rec.type_id, &self.document.schema, loc)
+                    if self
+                        .display_formula_canonical(canon, rec.type_id, &self.document.schema)
                         .contains("#REF!")
                     {
                         return true;
@@ -1009,7 +1045,6 @@ impl EditorApp {
         self.edit_session = None;
         self.edit_literal_override = false;
         self.pending_formula_removal = None;
-        let loc = self.formula_locale();
 
         let (field_id, default_whole_col, display_formula) = match target {
             FormulaTarget::Column { type_id, field_id } => {
@@ -1018,7 +1053,9 @@ impl EditorApp {
                     .schema
                     .find_field(field_id)
                     .and_then(|(_, f)| f.formula.as_ref())
-                    .map(|canon| canonical_to_display(canon, type_id, &self.document.schema, loc))
+                    .map(|canon| {
+                        self.display_formula_canonical(canon, type_id, &self.document.schema)
+                    })
                     .unwrap_or_else(|| "=".to_string());
                 (field_id, true, existing)
             }
@@ -1037,7 +1074,7 @@ impl EditorApp {
                 };
                 let existing = match self.document.cell_overrides.get(&address) {
                     Some(CellOverride::Formula(canon)) => {
-                        canonical_to_display(canon, type_id, &self.document.schema, loc)
+                        self.display_formula_canonical(canon, type_id, &self.document.schema)
                     }
                     Some(CellOverride::Literal(v)) => format!("={}", v.to_raw_string()),
                     None => self
@@ -1046,7 +1083,7 @@ impl EditorApp {
                         .find_field(address.field_id)
                         .and_then(|(_, f)| f.formula.as_ref())
                         .map(|canon| {
-                            canonical_to_display(canon, type_id, &self.document.schema, loc)
+                            self.display_formula_canonical(canon, type_id, &self.document.schema)
                         })
                         .unwrap_or_else(|| "=".to_string()),
                 };
@@ -1067,6 +1104,7 @@ impl EditorApp {
             .count_parents_without_child(target.context_type());
 
         self.formula_edit = Some(FormulaEditSession {
+            origin_sheet_id: self.active_sheet_id,
             target,
             buffer,
             cursor_byte,
@@ -1090,6 +1128,7 @@ impl EditorApp {
         let Some(mut session) = self.formula_edit.take() else {
             return;
         };
+        let origin_sid = session.origin_sheet_id;
         let ctx_type = session.target.context_type();
         let field_id = match session.target {
             FormulaTarget::Column { field_id, .. } => Some(field_id),
@@ -1097,15 +1136,21 @@ impl EditorApp {
                 session.apply_whole_column.then_some(address.field_id)
             }
         };
+        let wb_ctx = self.workbook_formula_context();
+        let origin_schema = wb_ctx
+            .sheet_by_id(origin_sid)
+            .map(|s| s.schema)
+            .unwrap_or(&self.document.schema);
         session.active_refs =
-            extract_formula_references(&session.buffer, ctx_type, &self.document.schema, loc);
-        let dag = DependencyGraph::from_schema(&self.document.schema);
-        session.error = compile_user_formula(
+            extract_formula_references(&session.buffer, ctx_type, origin_schema, loc);
+        let wb_dag = WorkbookDependencyGraph::from_context(&wb_ctx);
+        session.error = compile_user_formula_in_workbook(
             &session.buffer,
+            origin_sid,
             ctx_type,
             field_id,
-            &self.document.schema,
-            &dag,
+            &wb_ctx,
+            &wb_dag,
             loc,
         )
         .err();
@@ -1117,8 +1162,12 @@ impl EditorApp {
         let Some(mut session) = self.formula_edit.take() else {
             return true;
         };
+        let origin_sid = session.origin_sheet_id;
         let trimmed = session.buffer.trim();
         if trimmed.is_empty() || trimmed == "=" {
+            if self.active_sheet_id != origin_sid {
+                self.switch_to_sheet_unchecked(origin_sid);
+            }
             if let FormulaTarget::Cell { address, .. } = session.target {
                 self.sync_address_bar_from_cell(address);
             }
@@ -1130,6 +1179,11 @@ impl EditorApp {
             return false;
         }
 
+        // Retorna à aba de origem antes de aplicar a fórmula (`T43`)
+        if self.active_sheet_id != origin_sid {
+            self.switch_to_sheet_unchecked(origin_sid);
+        }
+
         let loc = self.formula_locale();
         let ctx_type = session.target.context_type();
         let (type_id, field_id) = match session.target {
@@ -1137,15 +1191,20 @@ impl EditorApp {
             FormulaTarget::Cell { address, type_id } => (type_id, address.field_id),
         };
         let target_field = session.apply_whole_column.then_some(field_id);
-        let dag = DependencyGraph::from_schema(&self.document.schema);
-        let compiled = match compile_user_formula(
-            &session.buffer,
-            ctx_type,
-            target_field,
-            &self.document.schema,
-            &dag,
-            loc,
-        ) {
+        let compiled = {
+            let wb_ctx = self.workbook_formula_context();
+            let wb_dag = WorkbookDependencyGraph::from_context(&wb_ctx);
+            compile_user_formula_in_workbook(
+                &session.buffer,
+                origin_sid,
+                ctx_type,
+                target_field,
+                &wb_ctx,
+                &wb_dag,
+                loc,
+            )
+        };
+        let compiled = match compiled {
             Ok(c) => c,
             Err(err) => {
                 session.error = Some(err);
@@ -1220,6 +1279,9 @@ impl EditorApp {
             );
         }
 
+        self.sync_workbook_cross_sheet_deps();
+        self.sync_active_sheet_cross_sheets(true);
+
         if let Some(GridTarget::Cell(addr)) = self.active_target {
             self.sync_address_bar_from_cell(addr);
         }
@@ -1227,7 +1289,11 @@ impl EditorApp {
     }
 
     pub fn cancel_formula_edit(&mut self) {
-        self.formula_edit = None;
+        if let Some(session) = self.formula_edit.take() {
+            if self.active_sheet_id != session.origin_sheet_id {
+                self.switch_to_sheet_unchecked(session.origin_sheet_id);
+            }
+        }
         if let Some(GridTarget::Cell(addr)) = self.active_target {
             self.sync_address_bar_from_cell(addr);
         }
@@ -1279,7 +1345,41 @@ impl EditorApp {
         let inside_scope_wrapper = comp.active_func.is_some_and(|(m, arg_idx)| {
             arg_idx == 0 && matches!(m.id, FuncId::All | FuncId::SameParent)
         });
-        let ref_str_opt = if inside_scope_wrapper {
+        let ref_str_opt = if self.active_sheet_id != session.origin_sheet_id {
+            // Clique em coluna de outra aba durante edição de fórmula (`T43`)
+            let sheet_name = self.active_sheet_name().to_string();
+            if inside_scope_wrapper {
+                self.document
+                    .schema
+                    .type_def(clicked_type)
+                    .and_then(|td| td.field(clicked_field))
+                    .filter(|f| f.is_scalar())
+                    .map(|f| {
+                        let sh = if sheet_name.chars().enumerate().all(|(i, c)| {
+                            if i == 0 {
+                                c.is_alphabetic() || c == '_'
+                            } else {
+                                c.is_alphanumeric() || c == '_'
+                            }
+                        }) && !sheet_name.is_empty()
+                        {
+                            sheet_name.clone()
+                        } else {
+                            format!("'{}'", sheet_name.replace('\'', "''"))
+                        };
+                        let blk = minimal_unique_block_display(clicked_type, &self.document.schema);
+                        format!("{sh}!{blk}[{}]", f.name)
+                    })
+            } else {
+                format_cross_sheet_click_reference(
+                    &sheet_name,
+                    clicked_type,
+                    clicked_field,
+                    &self.document.schema,
+                    loc,
+                )
+            }
+        } else if inside_scope_wrapper {
             self.document
                 .schema
                 .type_def(clicked_type)
@@ -1816,7 +1916,7 @@ impl EditorApp {
             canonical,
         };
         let lbl = self.t().messages.op_custom_format.clone();
-        self.apply_op(Operation::Schema(SchemaOp::AddCustomFormat(def)), &lbl);
+        self.apply_workbook_meta_op(WorkbookMetaOp::AddCustomFormat(def), &lbl);
     }
 
     pub fn set_field_list_options(

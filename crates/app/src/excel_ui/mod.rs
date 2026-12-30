@@ -29,8 +29,8 @@ use nestor_import_export::{
     build_append_import_plan, build_append_mappings, build_export_reimport_profile,
     build_merge_column_configs, build_merge_import_plan, build_multi_append_import_plan,
     count_append_key_duplicates, export_document_to_xlsx, export_profile_json,
-    import_excel_multi_new_document, import_excel_new_document, import_profile_json,
-    inspect_target_field_formula_kind, load_multi_source_previews_and_index,
+    export_workbook_to_xlsx, import_excel_multi_new_document, import_excel_new_document,
+    import_profile_json, inspect_target_field_formula_kind, load_multi_source_previews_and_index,
     merge_diffs_to_csv_localized, preflight_excel_export, preview_excel_sheet_dirty,
     preview_excel_source, reconcile_profile_with_sheet, suggest_merge_keys,
     suggest_multi_source_relations_with_index, validate_multi_source_link_with_index,
@@ -41,9 +41,9 @@ use nestor_import_export::{
     FormulaImportPolicy, ImportErrorPolicy, ImportExportError, ImportProfileConfig, InsertPosition,
     LinkValidationSummary, MergeColumnConfig, MergeDuplicateDocPolicy, MergeDuplicateSheetPolicy,
     MergeExistingPolicy, MergeKeyColumn, MergeMissingPolicy, MergeNewPolicy, MergeOutcome,
-    MergeSourceSpec, MultiAppendOutcome, MultiSourceLinkIndex, MultiSourceRole, MultiSourceSpec,
-    OrphanPolicy, ParentKeyFallback, ProfileColumnConfig, ProfileReconcileReport,
-    ProfileSourceConfig,
+    MergeSourceSpec, MultiAppendOutcome, MultiSheetExportInput, MultiSourceLinkIndex,
+    MultiSourceRole, MultiSourceSpec, OrphanPolicy, ParentKeyFallback, ProfileColumnConfig,
+    ProfileReconcileReport, ProfileSourceConfig,
 };
 use nestor_view::ViewState;
 use std::collections::{HashMap, HashSet};
@@ -62,8 +62,16 @@ use workers::*;
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ExcelImportMode {
     NewFile,
+    NewSheet,
     AppendCurrent,
     Merge,
+}
+
+impl ExcelImportMode {
+    #[must_use]
+    pub const fn is_new_tree(self) -> bool {
+        matches!(self, Self::NewFile | Self::NewSheet)
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -391,6 +399,8 @@ pub enum ExcelExportWorkerMsg {
 pub struct ExcelExportWizardState {
     pub step: ExcelExportStep,
     pub dest_path: PathBuf,
+    /// `false` = Aba atual (padrão); `true` = Todas as abas (`T26`).
+    pub export_all_sheets: bool,
     pub opts: ExcelExportOptions,
     pub block_checks: HashMap<TypeId, bool>,
     pub field_checks: HashMap<TypeId, HashMap<FieldId, bool>>,
@@ -429,6 +439,7 @@ impl ExcelExportWizardState {
         Self {
             step: ExcelExportStep::Options,
             dest_path,
+            export_all_sheets: false,
             opts: ExcelExportOptions {
                 is_en: !locale.uses_decimal_comma(),
                 locale: Some(locale),
@@ -617,14 +628,26 @@ fn draw_import_wizard(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
                 wiz.warnings = rep.warnings.clone();
                 wiz.step = ExcelImportStep::Done;
 
-                app.release_current_lock();
-                app.document = std::sync::Arc::new(rep.document);
-                app.history.clear();
-                app.view = ViewState::new();
-                app.current_path = None;
-                app.sync_warning = None;
-                app.rebuild_view_and_layout();
-                app.select_first_cell();
+                if wiz.mode == ExcelImportMode::NewSheet {
+                    let suggested_tab = if wiz.is_multi() {
+                        wiz.file_path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(&wiz.root_block_name)
+                            .to_string()
+                    } else {
+                        wiz.selected_sheet_name().to_string()
+                    };
+                    let lbl = app.t().tabs.op_import_new_sheet.clone();
+                    app.insert_imported_sheet(&suggested_tab, rep.document, ViewState::new(), &lbl);
+                } else {
+                    app.release_current_lock();
+                    app.history.clear();
+                    app.current_path = None;
+                    app.doc_identity = None;
+                    app.sync_warning = None;
+                    app.replace_with_single_document(rep.document, ViewState::new());
+                }
                 app.error_banner = None;
                 app.status_message = fmt2(&ex.imp_summary, rep.rows_imported, rep.cols_imported);
             }
@@ -811,7 +834,72 @@ fn draw_import_wizard(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
                     .show_separator_line(false)
                     .show_inside(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 8.0;
-                        draw_mode_segmented_control(ui, &mut wiz.mode, ex, &wt, pal);
+                        let new_sheet_lbl = app.t().tabs.dest_new_sheet.clone();
+                        draw_mode_segmented_control(
+                            ui,
+                            &mut wiz.mode,
+                            ex,
+                            &new_sheet_lbl,
+                            &wt,
+                            pal,
+                        );
+                        if matches!(
+                            wiz.mode,
+                            ExcelImportMode::AppendCurrent | ExcelImportMode::Merge
+                        ) && app.sheets.len() > 1
+                        {
+                            let sheet_choices: Vec<(nestor_core::SheetId, String)> = app
+                                .sheets
+                                .iter()
+                                .map(|s| (s.meta.id, s.meta.name.clone()))
+                                .collect();
+                            let active_sid = app.active_sheet_id;
+                            let active_sname = app.active_sheet_name().to_string();
+                            let dst_lbl = app.t().tabs.dest_sheet_label.clone();
+                            let mut next_sheet: Option<nestor_core::SheetId> = None;
+                            ui.horizontal(|ui| {
+                                wiz_dropdown(
+                                    ui,
+                                    "xl_imp_target_sheet",
+                                    Some(&dst_lbl),
+                                    &active_sname,
+                                    260.0,
+                                    &wt,
+                                    |ui| {
+                                        for (sid, sname) in &sheet_choices {
+                                            if ui
+                                                .selectable_label(*sid == active_sid, sname)
+                                                .clicked()
+                                            {
+                                                next_sheet = Some(*sid);
+                                                ui.memory_mut(|m| m.close_popup());
+                                            }
+                                        }
+                                    },
+                                );
+                            });
+                            if let Some(sid) = next_sheet {
+                                if app.switch_to_sheet(sid) {
+                                    wiz.doc_block_options = app
+                                        .document
+                                        .schema
+                                        .preorder_types()
+                                        .into_iter()
+                                        .map(|(tid, _)| {
+                                            (tid, app.document.schema.block_path(tid).join(" › "))
+                                        })
+                                        .collect();
+                                    wiz.target_type = app.document.schema.root_type;
+                                    wiz.selected_grid_record = None;
+                                    wiz.append_mappings.clear();
+                                    wiz.merge_cols.clear();
+                                    wiz.merge_keys.clear();
+                                    wiz.merge_keys_seeded = false;
+                                    wiz.clear_merge_preview();
+                                    wiz.cached_target_fields = None;
+                                }
+                            }
+                        }
                         if is_multi_tree {
                             let has_root = wiz
                                 .multi_specs
@@ -843,7 +931,7 @@ fn draw_import_wizard(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
                             .iter()
                             .map(|&(spec_idx, depth, _)| {
                                 let sp = &wiz.multi_specs[spec_idx];
-                                let cnt = if wiz.mode == ExcelImportMode::NewFile {
+                                let cnt = if wiz.mode.is_new_tree() {
                                     let link_idx = if matches!(
                                         sp.role,
                                         MultiSourceRole::ChildOfImported { .. }
@@ -1049,7 +1137,7 @@ fn draw_import_wizard(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
                         );
                     }
                 }
-                (true, ExcelImportMode::NewFile) => {
+                (true, ExcelImportMode::NewFile | ExcelImportMode::NewSheet) => {
                     start_multi_import_worker(
                         &mut wiz,
                         &currency_sym,
@@ -1072,7 +1160,7 @@ fn draw_import_wizard(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
                         ctx.clone(),
                     );
                 }
-                (false, ExcelImportMode::NewFile) => {
+                (false, ExcelImportMode::NewFile | ExcelImportMode::NewSheet) => {
                     start_import_worker(&mut wiz, &currency_sym, is_en, ctx.clone());
                 }
                 (false, ExcelImportMode::AppendCurrent) => {
@@ -1150,7 +1238,7 @@ fn compute_import_footer_state<'a>(
                     .any(|s| matches!(s.role, MultiSourceRole::Root))
             } else {
                 match wiz.mode {
-                    ExcelImportMode::NewFile => true,
+                    ExcelImportMode::NewFile | ExcelImportMode::NewSheet => true,
                     ExcelImportMode::AppendCurrent => {
                         if let Some((parent_tid, _)) = doc.schema.parent_of_type(wiz.target_type) {
                             resolve_parent_for_child_block(
@@ -1368,6 +1456,33 @@ fn draw_export_wizard(ctx: &egui::Context, app: &mut EditorApp, pal: &Palette) {
                             match wiz.step {
                                 ExcelExportStep::Options => {
                                     let mut invalidate_preflight = false;
+                                    if app.sheets.len() > 1 {
+                                        let tabs_t = &app.t().tabs;
+                                        draw_wizard_card(ui, &wt, |ui| {
+                                            ui.horizontal(|ui| {
+                                                if ui
+                                                    .selectable_label(
+                                                        !wiz.export_all_sheets,
+                                                        &tabs_t.scope_current_sheet,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    wiz.export_all_sheets = false;
+                                                    invalidate_preflight = true;
+                                                }
+                                                if ui
+                                                    .selectable_label(
+                                                        wiz.export_all_sheets,
+                                                        &tabs_t.scope_all_sheets,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    wiz.export_all_sheets = true;
+                                                    invalidate_preflight = true;
+                                                }
+                                            });
+                                        });
+                                    }
                                     draw_wizard_card(ui, &wt, |ui| {
                                         draw_section_label(
                                             ui,
@@ -2102,6 +2217,7 @@ fn snapshot_wizard_profile(wiz: &ExcelImportWizardState, doc: &Document) -> Impo
         .unwrap_or_else(|| wiz.root_block_name.clone());
     let mode = match wiz.mode {
         ExcelImportMode::NewFile => "novo",
+        ExcelImportMode::NewSheet => "nova_aba",
         ExcelImportMode::AppendCurrent => "incrementar",
         ExcelImportMode::Merge => "mesclar",
     };
@@ -2162,8 +2278,10 @@ fn snapshot_wizard_profile(wiz: &ExcelImportWizardState, doc: &Document) -> Impo
             .collect(),
     };
     ImportProfileConfig {
-        version: 1,
+        version: 2,
         mode: mode.to_string(),
+        target_sheet_uuid: None,
+        target_sheet_name: None,
         sources: vec![ProfileSourceConfig {
             source_kind: info
                 .map(|s| {
@@ -2210,6 +2328,7 @@ pub(crate) fn apply_profile_config_to_wizard(
     wiz.mode = match cfg.mode.as_str() {
         "merge" | "mesclar" => ExcelImportMode::Merge,
         "append" | "incrementar" => ExcelImportMode::AppendCurrent,
+        "nova_aba" | "new_sheet" => ExcelImportMode::NewSheet,
         _ => ExcelImportMode::NewFile,
     };
     if let Some(psrc) = cfg.sources.first() {

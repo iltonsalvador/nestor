@@ -29,6 +29,16 @@ ignore = [
     # a leitura de planilhas do Nestor usa `quick-xml 0.42`, já corrigida.
     { id = "RUSTSEC-2026-0194", reason = "Somente via zbus_xml 4.0 (accesskit AT-SPI D-Bus local), não processa XML externo" },
     { id = "RUSTSEC-2026-0195", reason = "Somente via zbus_xml 4.0 (accesskit AT-SPI D-Bus local), não processa XML externo" },
+    # `zbus 4.4.0` (`eframe 0.31 -> accesskit_unix 0.13`) e `zbus 5.19.0` (`rfd 0.15 -> ashpd 0.11`).
+    # Justificativa: mesmo `eframe 0.38.1 -> accesskit_unix 0.24.2` ainda depende de `zbus ^5.19` (correção exige `zbus >= 6.9.0`).
+    # Impacto no Nestor: DoS local apenas no barramento de sessão D-Bus do próprio usuário no Linux
+    # (acessibilidade AT-SPI / portal de arquivos), sem impacto em Windows, sem exposição de rede,
+    # sem confidencialidade (C:N) ou integridade (I:N) e sem afetar .eda ou servidor local do dashboard.
+    # Condição de remoção: remover assim que `accesskit_unix` (no eframe adotado) usar `zbus >= 6.9.0`
+    # e `rfd` for atualizado para `>= 0.17` (sem ashpd/zbus) ou `ashpd >= 0.14` com `zbus >= 6.9.0`.
+    { id = "RUSTSEC-2026-0724", reason = "Transitiva apenas em Linux via accesskit_unix (zbus 4.4) e rfd/ashpd (zbus 5.19); sem upgrade compatível (mesmo accesskit_unix 0.24.2 exige zbus ^5.19); impacto limitado a DoS local no session bus sem afetar dados/rede. Remover ao atualizar eframe/accesskit_unix para zbus >= 6.9.0 e rfd >= 0.17." },
+    { id = "RUSTSEC-2026-0740", reason = "Transitiva apenas em Linux via eframe 0.31 -> accesskit_unix 0.13 (zbus 4.4.0 sem correção na série 4.x; zbus 5.x já atualizado para 5.19.2); impacto limitado a DoS local no session bus AT-SPI sem exposição de rede ou dados/.eda. Remover ao atualizar eframe/accesskit_unix." },
+    { id = "RUSTSEC-2026-0741", reason = "Transitiva apenas em Linux via eframe 0.31 -> accesskit_unix 0.13 (zvariant 4.2.0 sem correção na série 4.x; zvariant 5.x já atualizado para 5.15.2); impacto limitado a DoS local no session bus AT-SPI sem exposição de rede ou dados/.eda. Remover ao atualizar eframe/accesskit_unix." },
 ]
 
 [bans]

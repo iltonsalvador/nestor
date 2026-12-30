@@ -58,6 +58,18 @@ fn main() {
     }
     let app_icon_path = manifest_dir.join("src").join("app_icon.rs");
     println!("cargo:rerun-if-changed={}", app_icon_path.display());
+    let vendor_manifest_path = workspace_root
+        .join("crates")
+        .join("dashboard")
+        .join("assets")
+        .join("vendor")
+        .join("echarts.manifest.json");
+    let third_party_notices_path = workspace_root.join("THIRD_PARTY_NOTICES");
+    println!("cargo:rerun-if-changed={}", vendor_manifest_path.display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        third_party_notices_path.display()
+    );
 
     let commit = git_short_commit(&workspace_root);
     let build_date = resolve_build_date();
@@ -79,6 +91,19 @@ fn main() {
             if !txt.ends_with('\n') {
                 notices.push('\n');
             }
+            notices.push('\n');
+        }
+    }
+
+    if let Ok(manifest_txt) = fs::read_to_string(&vendor_manifest_path) {
+        let ver = extract_json_string(&manifest_txt, "version").unwrap_or_else(|| "6.1.0".into());
+        let lic =
+            extract_json_string(&manifest_txt, "license").unwrap_or_else(|| "Apache-2.0".into());
+        enriched.push(("apache-echarts (frontend)".to_string(), ver, Some(lic)));
+    }
+    if let Ok(extra_notices) = fs::read_to_string(&third_party_notices_path) {
+        notices.push_str(&extra_notices);
+        if !extra_notices.ends_with('\n') {
             notices.push('\n');
         }
     }
@@ -138,6 +163,17 @@ fn main() {
 
 fn rust_str(s: &str) -> String {
     serde_json_escape(s)
+}
+
+fn extract_json_string(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let pos = json.find(&needle)?;
+    let rest = &json[pos + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    let after = after.strip_prefix('"')?;
+    let end = after.find('"')?;
+    Some(after[..end].to_string())
 }
 
 fn serde_json_escape(s: &str) -> String {

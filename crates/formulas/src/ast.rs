@@ -23,7 +23,7 @@
 
 use crate::catalog::FuncId;
 use crate::error::FormulaError;
-use nestor_core::{Decimal, FieldId, TypeId};
+use nestor_core::{Decimal, FieldId, SheetId, TypeId};
 use serde::{Deserialize, Serialize};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -117,9 +117,19 @@ pub enum ParsedExprKind {
         block_path: Vec<String>,
         column: String,
     },
+    CrossSheetField {
+        sheet_name: String,
+        block_path: Vec<String>,
+        column: String,
+    },
     BareIdent(String),
     CanonicalField(FieldId),
     CanonicalScoped {
+        type_id: TypeId,
+        field_id: FieldId,
+    },
+    CanonicalCrossSheet {
+        sheet_id: SheetId,
         type_id: TypeId,
         field_id: FieldId,
     },
@@ -175,6 +185,12 @@ pub enum CompiledExpr {
         field_id: FieldId,
     },
     AllUnresolved,
+    AllCrossSheet {
+        sheet_id: SheetId,
+        target_type: TypeId,
+        field_id: FieldId,
+    },
+    AllCrossSheetUnresolved,
     SameParent {
         target_type: TypeId,
         field_id: FieldId,

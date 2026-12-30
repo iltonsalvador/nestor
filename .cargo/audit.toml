@@ -4,6 +4,17 @@ ignore = [
     # `quick-xml 0.30` apenas via `zbus_xml 4.0` (accesskit AT-SPI D-Bus local no `eframe 0.31`).
     "RUSTSEC-2026-0194",
     "RUSTSEC-2026-0195",
+    # `zbus 4.4.0` (`eframe 0.31 -> accesskit_unix 0.13`) e `zbus 5.19.0` (`rfd 0.15 -> ashpd 0.11`).
+    # Justificativa: mesmo `eframe 0.38.1 -> accesskit_unix 0.24.2` ainda exige `zbus ^5.19` (fix exige `>= 6.9.0`).
+    # Impacto no Nestor: DoS local apenas no barramento de sessão D-Bus do próprio usuário no Linux
+    # (AT-SPI / portal de arquivos); sem efeito no Windows, sem exposição de rede, C:N / I:N.
+    # Condição de remoção: quando `eframe`/`accesskit_unix` migrarem para `zbus >= 6.9.0` e `rfd >= 0.17` (ou `ashpd` com `zbus >= 6.9.0`).
+    "RUSTSEC-2026-0724",
+    # `zbus 4.4.0` e `zvariant 4.2.0` transitivos apenas em Linux via `eframe 0.31 -> accesskit_unix 0.13`
+    # (ramo `rfd/ashpd` já atualizado para `zbus 5.19.2` e `zvariant 5.15.2`); sem patch na série 4.x,
+    # impacto limitado a DoS local no session bus AT-SPI sem exposição de rede ou dados/.eda.
+    "RUSTSEC-2026-0740",
+    "RUSTSEC-2026-0741",
     # Avisos informativos de manutenção sem CVEs abertos
     "RUSTSEC-2026-0543",
     "RUSTSEC-2024-0436",

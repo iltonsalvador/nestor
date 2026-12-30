@@ -31,7 +31,7 @@ use super::model::{
 };
 use nestor_core::{
     CellAddress, CellOverride, Document, FieldId, Format, RecordId, RecordSubtree, ScalarKind,
-    TypeId,
+    SheetId, TypeId,
 };
 use nestor_format::{resolve_format, NumberLocale};
 use nestor_import_export::format_typed_value_for_tsv;
@@ -42,6 +42,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 /// Constrói o `InternalClipboard` (e seu TSV tipado correspondente) para a seleção ativa.
 #[must_use]
 pub fn capture_selection(
+    source_sheet_id: SheetId,
     doc: &Document,
     view: &ViewState,
     cache: &ViewCache,
@@ -67,6 +68,7 @@ pub fn capture_selection(
     };
 
     Some(InternalClipboard {
+        source_sheet_id,
         op,
         tsv_text,
         payload,

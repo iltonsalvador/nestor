@@ -27,13 +27,46 @@ use crate::ast::{
     Span, UnaryOp,
 };
 use crate::catalog::{func_meta, lookup_func_by_name, FuncId, FuncMeta, FUNCTION_CATALOG};
-use crate::dag::{analyze_expr, DependencyGraph};
+use crate::dag::{analyze_expr, DependencyGraph, WorkbookDependencyGraph};
 use crate::error::FormulaError;
 use crate::lexer::{tokenize, TokenKind};
 use crate::parser::parse_formula;
-use nestor_core::{FieldId, Format, NumberFormat, ScalarKind, Schema, TypeId};
+use nestor_core::{
+    CrossSheetDep, FieldId, Format, NumberFormat, ScalarKind, Schema, SheetId, TypeId,
+};
 use nestor_i18n::{fmt1, fmt2, fmt4};
 use std::collections::HashSet;
+
+/// Referência leve a uma aba (id, nome atual e schema) para compilação e tradução de
+/// fórmulas entre abas (`T37`, `T38`).
+#[derive(Clone, Debug)]
+pub struct SheetSchemaRef<'a> {
+    pub id: SheetId,
+    pub name: &'a str,
+    pub schema: &'a Schema,
+}
+
+/// Contexto multi-abas leve usado na compilação, tradução e validação de ciclos (`T37`–`T40`).
+#[derive(Clone, Debug, Default)]
+pub struct WorkbookFormulaContext<'a> {
+    pub active_sheet_id: Option<SheetId>,
+    pub sheets: Vec<SheetSchemaRef<'a>>,
+}
+
+impl<'a> WorkbookFormulaContext<'a> {
+    #[must_use]
+    pub fn sheet_by_id(&self, id: SheetId) -> Option<&SheetSchemaRef<'a>> {
+        self.sheets.iter().find(|s| s.id == id)
+    }
+
+    #[must_use]
+    pub fn sheet_by_name(&self, name: &str) -> Option<&SheetSchemaRef<'a>> {
+        let norm = name.trim().to_lowercase();
+        self.sheets
+            .iter()
+            .find(|s| s.name.trim().to_lowercase() == norm)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FormulaCompileError {
@@ -47,6 +80,7 @@ pub struct CompiledFormula {
     pub canonical: String,
     pub expr: CompiledExpr,
     pub deps: HashSet<FieldId>,
+    pub cross_sheet_deps: Vec<CrossSheetDep>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,7 +172,7 @@ pub fn compile_user_formula(
         message: e.message,
         code: None,
     })?;
-    let expr = compile_user_node(&parsed, context_type, schema, locale, false)?;
+    let expr = compile_user_node(&parsed, context_type, schema, None, locale, false)?;
     let meta = analyze_expr(&expr, context_type, schema);
 
     if let Some(fid) = target_field {
@@ -157,27 +191,141 @@ pub fn compile_user_formula(
         }
     }
 
-    let canonical = format_compiled(&expr, context_type, schema, FormulaLocale::Canonical);
+    let canonical =
+        format_compiled_in_workbook(&expr, context_type, schema, None, FormulaLocale::Canonical);
     Ok(CompiledFormula {
         canonical,
         expr,
         deps: meta.deps,
+        cross_sheet_deps: Vec::new(),
     })
 }
 
-/// Compila AST já parseado em modo canônico (aceitando `@F`/`@B`/`@C` mesmo para IDs excluídos -> `UnresolvedRef`).
+/// Compila fórmula digitada pelo usuário em um workbook multi-abas (`T37`, `T38`, `T40`),
+/// resolvendo `TUDO(Aba!Bloco[Col])` para `@X(sheet_uuid, type_uuid, field_uuid)` e
+/// detectando ciclos de 1, 2 ou N abas via [`WorkbookDependencyGraph`].
+pub fn compile_user_formula_in_workbook(
+    raw: &str,
+    active_sheet_id: SheetId,
+    context_type: TypeId,
+    target_field: Option<FieldId>,
+    wb_ctx: &WorkbookFormulaContext<'_>,
+    wb_dag: &WorkbookDependencyGraph,
+    locale: FormulaLocale,
+) -> Result<CompiledFormula, FormulaCompileError> {
+    let schema = wb_ctx
+        .sheet_by_id(active_sheet_id)
+        .map(|s| s.schema)
+        .ok_or_else(|| FormulaCompileError {
+            span: Span::new(0, raw.len()),
+            message: locale
+                .i18n_locale()
+                .strings()
+                .formulas
+                .compile
+                .block_not_found
+                .clone(),
+            code: Some(FormulaError::Ref),
+        })?;
+    let parsed = parse_formula(raw, locale).map_err(|e| FormulaCompileError {
+        span: e.span,
+        message: e.message,
+        code: None,
+    })?;
+    let expr = compile_user_node(&parsed, context_type, schema, Some(wb_ctx), locale, false)?;
+    let meta = analyze_expr(&expr, context_type, schema);
+
+    if let Some(fid) = target_field {
+        let mut all_deps: HashSet<(SheetId, FieldId)> =
+            meta.deps.iter().map(|&d| (active_sheet_id, d)).collect();
+        for &(src_sid, _, src_fid) in &meta.cross_sheet_deps {
+            all_deps.insert((src_sid, src_fid));
+        }
+        if wb_dag.would_cycle((active_sheet_id, fid), &all_deps) {
+            return Err(FormulaCompileError {
+                span: Span::new(0, raw.len()),
+                message: locale
+                    .i18n_locale()
+                    .strings()
+                    .formulas
+                    .compile
+                    .circular_reference
+                    .clone(),
+                code: Some(FormulaError::Cycle),
+            });
+        }
+    }
+
+    let canonical = format_compiled_in_workbook(
+        &expr,
+        context_type,
+        schema,
+        Some(wb_ctx),
+        FormulaLocale::Canonical,
+    );
+    let cross_sheet_deps = target_field
+        .map(|tfid| {
+            meta.cross_sheet_deps
+                .iter()
+                .map(
+                    |&(source_sheet_id, source_type_id, source_field_id)| CrossSheetDep {
+                        target_sheet_id: active_sheet_id,
+                        target_field_id: tfid,
+                        source_sheet_id,
+                        source_type_id,
+                        source_field_id,
+                    },
+                )
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(CompiledFormula {
+        canonical,
+        expr,
+        deps: meta.deps,
+        cross_sheet_deps,
+    })
+}
+
+/// Compila AST já parseado em modo canônico (aceitando `@F`/`@B`/`@C`/`@X` mesmo para IDs excluídos).
 pub fn compile_parsed_expr(
     node: &ParsedNode,
     context_type: TypeId,
     schema: &Schema,
 ) -> Result<CompiledExpr, FormulaCompileError> {
-    compile_user_node(node, context_type, schema, FormulaLocale::Canonical, true)
+    compile_user_node(
+        node,
+        context_type,
+        schema,
+        None,
+        FormulaLocale::Canonical,
+        true,
+    )
+}
+
+/// Compila AST já parseado em modo canônico com contexto multi-abas (`T38`).
+pub fn compile_parsed_expr_in_workbook(
+    node: &ParsedNode,
+    context_type: TypeId,
+    schema: &Schema,
+    wb_ctx: Option<&WorkbookFormulaContext<'_>>,
+) -> Result<CompiledExpr, FormulaCompileError> {
+    compile_user_node(
+        node,
+        context_type,
+        schema,
+        wb_ctx,
+        FormulaLocale::Canonical,
+        true,
+    )
 }
 
 fn compile_user_node(
     node: &ParsedNode,
     context_type: TypeId,
     schema: &Schema,
+    wb_ctx: Option<&WorkbookFormulaContext<'_>>,
     locale: FormulaLocale,
     allow_unresolved_canonical: bool,
 ) -> Result<CompiledExpr, FormulaCompileError> {
@@ -244,6 +392,63 @@ fn compile_user_node(
                 })
             }
         }
+        ParsedExprKind::CanonicalCrossSheet {
+            sheet_id,
+            type_id,
+            field_id,
+        } => {
+            if allow_unresolved_canonical {
+                if let Some(ctx) = wb_ctx {
+                    if ctx
+                        .sheet_by_id(*sheet_id)
+                        .and_then(|s| s.schema.type_def(*type_id))
+                        .and_then(|td| td.field(*field_id))
+                        .is_some_and(|f| f.is_scalar())
+                    {
+                        Ok(CompiledExpr::AllCrossSheet {
+                            sheet_id: *sheet_id,
+                            target_type: *type_id,
+                            field_id: *field_id,
+                        })
+                    } else {
+                        Ok(CompiledExpr::AllCrossSheetUnresolved)
+                    }
+                } else {
+                    Ok(CompiledExpr::AllCrossSheet {
+                        sheet_id: *sheet_id,
+                        target_type: *type_id,
+                        field_id: *field_id,
+                    })
+                }
+            } else {
+                Err(FormulaCompileError {
+                    span: node.span,
+                    message: cmp.invalid_block_ref.clone(),
+                    code: Some(FormulaError::Ref),
+                })
+            }
+        }
+        ParsedExprKind::CrossSheetField {
+            sheet_name,
+            block_path,
+            column,
+        } => {
+            // Decisão #6 / T37: referências a outra aba exigem TUDO(Aba!Bloco[Col]) explicitamente.
+            let all_name = func_meta(FuncId::All).name_for_locale(i18n_loc);
+            let blk = block_path.join(" › ");
+            let sh = format_block_segment(sheet_name);
+            Err(FormulaCompileError {
+                span: node.span,
+                message: fmt4(
+                    &cmp.unrelated_block_use_scope,
+                    sheet_name,
+                    all_name,
+                    format!("{sh}!{blk}"),
+                    column,
+                ),
+                code: Some(FormulaError::Ref),
+            })
+        }
         ParsedExprKind::SameRowField(col_name) => {
             let norm = col_name.trim().to_lowercase();
             let found = schema
@@ -293,6 +498,7 @@ fn compile_user_node(
                 expr,
                 context_type,
                 schema,
+                wb_ctx,
                 locale,
                 allow_unresolved_canonical,
             )?),
@@ -301,6 +507,7 @@ fn compile_user_node(
             inner,
             context_type,
             schema,
+            wb_ctx,
             locale,
             allow_unresolved_canonical,
         )?))),
@@ -308,6 +515,7 @@ fn compile_user_node(
             inner,
             context_type,
             schema,
+            wb_ctx,
             locale,
             allow_unresolved_canonical,
         ),
@@ -317,6 +525,7 @@ fn compile_user_node(
                 left,
                 context_type,
                 schema,
+                wb_ctx,
                 locale,
                 allow_unresolved_canonical,
             )?),
@@ -324,6 +533,7 @@ fn compile_user_node(
                 right,
                 context_type,
                 schema,
+                wb_ctx,
                 locale,
                 allow_unresolved_canonical,
             )?),
@@ -365,6 +575,7 @@ fn compile_user_node(
                     arg,
                     context_type,
                     schema,
+                    wb_ctx,
                     locale,
                     allow_unresolved_canonical,
                     meta.id == FuncId::SameParent,
@@ -377,6 +588,7 @@ fn compile_user_node(
                     a,
                     context_type,
                     schema,
+                    wb_ctx,
                     locale,
                     allow_unresolved_canonical,
                 )?);
@@ -393,6 +605,7 @@ fn compile_scope_wrapper_arg(
     arg: &ParsedNode,
     context_type: TypeId,
     schema: &Schema,
+    wb_ctx: Option<&WorkbookFormulaContext<'_>>,
     locale: FormulaLocale,
     allow_unresolved_canonical: bool,
     is_same_parent: bool,
@@ -432,6 +645,105 @@ fn compile_scope_wrapper_arg(
     };
 
     match &arg.kind {
+        ParsedExprKind::CanonicalCrossSheet {
+            sheet_id,
+            type_id,
+            field_id,
+        } => {
+            if is_same_parent {
+                return Err(invalid_ref_err(arg.span));
+            }
+            if let Some(ctx) = wb_ctx {
+                if ctx
+                    .sheet_by_id(*sheet_id)
+                    .and_then(|s| s.schema.type_def(*type_id))
+                    .and_then(|td| td.field(*field_id))
+                    .is_some_and(|f| f.is_scalar())
+                {
+                    Ok(CompiledExpr::AllCrossSheet {
+                        sheet_id: *sheet_id,
+                        target_type: *type_id,
+                        field_id: *field_id,
+                    })
+                } else if allow_unresolved_canonical {
+                    Ok(CompiledExpr::AllCrossSheetUnresolved)
+                } else {
+                    Err(invalid_ref_err(arg.span))
+                }
+            } else {
+                // Sem contexto multi-abas: preserva IDs canônicos para roundtrip/avaliação posterior.
+                Ok(CompiledExpr::AllCrossSheet {
+                    sheet_id: *sheet_id,
+                    target_type: *type_id,
+                    field_id: *field_id,
+                })
+            }
+        }
+        ParsedExprKind::CrossSheetField {
+            sheet_name,
+            block_path,
+            column,
+        } => {
+            if is_same_parent {
+                return Err(FormulaCompileError {
+                    span: arg.span,
+                    message: fmt1(&cmp.invalid_scope_ref, fn_label),
+                    code: Some(FormulaError::Ref),
+                });
+            }
+            let Some(ctx) = wb_ctx else {
+                return Err(FormulaCompileError {
+                    span: arg.span,
+                    message: fmt1(&cmp.unknown_block, sheet_name),
+                    code: Some(FormulaError::Ref),
+                });
+            };
+            let Some(target_sheet) = ctx.sheet_by_name(sheet_name) else {
+                return Err(FormulaCompileError {
+                    span: arg.span,
+                    message: fmt1(&cmp.unknown_block, sheet_name),
+                    code: Some(FormulaError::Ref),
+                });
+            };
+            let target_tid = resolve_block_path(
+                block_path,
+                target_sheet.schema.root_type,
+                target_sheet.schema,
+                true,
+                arg.span,
+                locale,
+            )?;
+            let col_norm = column.trim().to_lowercase();
+            let Some(td) = target_sheet.schema.type_def(target_tid) else {
+                return Err(FormulaCompileError {
+                    span: arg.span,
+                    message: cmp.block_not_found.clone(),
+                    code: Some(FormulaError::Ref),
+                });
+            };
+            let Some(field) = td
+                .scalar_fields()
+                .find(|f| f.name.trim().to_lowercase() == col_norm)
+            else {
+                return Err(FormulaCompileError {
+                    span: arg.span,
+                    message: fmt2(&cmp.column_not_found_in_block, column, &td.name),
+                    code: Some(FormulaError::Name),
+                });
+            };
+            if ctx.active_sheet_id == Some(target_sheet.id) {
+                Ok(CompiledExpr::All {
+                    target_type: target_tid,
+                    field_id: field.id,
+                })
+            } else {
+                Ok(CompiledExpr::AllCrossSheet {
+                    sheet_id: target_sheet.id,
+                    target_type: target_tid,
+                    field_id: field.id,
+                })
+            }
+        }
         ParsedExprKind::CanonicalScoped { type_id, field_id } => {
             if schema
                 .type_def(*type_id)
@@ -634,7 +946,7 @@ fn resolve_block_path(
     })
 }
 
-/// Converte uma fórmula canônica armazenada no `.eda` para exibição localizada (`PT-BR` ou `EN`).
+/// Converte uma fórmula canônica armazenada no `.eda` para exibição localizada (`PT-BR`..`ZH-CN`).
 #[must_use]
 pub fn canonical_to_display(
     canonical: &str,
@@ -642,13 +954,26 @@ pub fn canonical_to_display(
     schema: &Schema,
     locale: FormulaLocale,
 ) -> String {
+    canonical_to_display_in_workbook(canonical, context_type, schema, None, locale)
+}
+
+/// Converte fórmula canônica (incluindo `@X(sheet, type, field)`) para exibição localizada
+/// usando os nomes vivos das abas, blocos e colunas (`T38`).
+#[must_use]
+pub fn canonical_to_display_in_workbook(
+    canonical: &str,
+    context_type: TypeId,
+    schema: &Schema,
+    wb_ctx: Option<&WorkbookFormulaContext<'_>>,
+    locale: FormulaLocale,
+) -> String {
     let Ok(parsed) = parse_formula(canonical, FormulaLocale::Canonical) else {
         return canonical.to_string();
     };
-    let Ok(expr) = compile_parsed_expr(&parsed, context_type, schema) else {
+    let Ok(expr) = compile_parsed_expr_in_workbook(&parsed, context_type, schema, wb_ctx) else {
         return canonical.to_string();
     };
-    format_compiled(&expr, context_type, schema, locale)
+    format_compiled_in_workbook(&expr, context_type, schema, wb_ctx, locale)
 }
 
 #[must_use]
@@ -658,7 +983,21 @@ pub fn format_compiled(
     schema: &Schema,
     locale: FormulaLocale,
 ) -> String {
-    format!("={}", format_inner(expr, context_type, schema, locale, 0))
+    format_compiled_in_workbook(expr, context_type, schema, None, locale)
+}
+
+#[must_use]
+pub fn format_compiled_in_workbook(
+    expr: &CompiledExpr,
+    context_type: TypeId,
+    schema: &Schema,
+    wb_ctx: Option<&WorkbookFormulaContext<'_>>,
+    locale: FormulaLocale,
+) -> String {
+    format!(
+        "={}",
+        format_inner(expr, context_type, schema, wb_ctx, locale, 0)
+    )
 }
 
 fn precedence(expr: &CompiledExpr) -> u8 {
@@ -685,6 +1024,7 @@ fn format_inner(
     expr: &CompiledExpr,
     context_type: TypeId,
     schema: &Schema,
+    wb_ctx: Option<&WorkbookFormulaContext<'_>>,
     locale: FormulaLocale,
     parent_prec: u8,
 ) -> String {
@@ -733,10 +1073,40 @@ fn format_inner(
             );
             format!("{fn_name}({inner})")
         }
-        CompiledExpr::AllUnresolved => {
+        CompiledExpr::AllUnresolved | CompiledExpr::AllCrossSheetUnresolved => {
             let fn_name = fn_name_for(func_meta(FuncId::All));
             let ref_err = FormulaError::Ref.code_for_locale(i18n_loc);
             format!("{fn_name}({ref_err})")
+        }
+        CompiledExpr::AllCrossSheet {
+            sheet_id,
+            target_type,
+            field_id,
+        } => {
+            let fn_name = fn_name_for(func_meta(FuncId::All));
+            if locale == FormulaLocale::Canonical {
+                format!(
+                    "{fn_name}(@X({}, {}, {}))",
+                    sheet_id.0, target_type.0, field_id.0
+                )
+            } else {
+                let ref_err = FormulaError::Ref.code_for_locale(i18n_loc);
+                if let Some(sheet) = wb_ctx.and_then(|c| c.sheet_by_id(*sheet_id)) {
+                    if let Some(f) = sheet
+                        .schema
+                        .type_def(*target_type)
+                        .and_then(|td| td.field(*field_id))
+                    {
+                        let sh = format_block_segment(sheet.name);
+                        let blk = minimal_unique_block_display(*target_type, sheet.schema);
+                        format!("{fn_name}({sh}!{blk}[{}])", f.name)
+                    } else {
+                        format!("{fn_name}({ref_err})")
+                    }
+                } else {
+                    format!("{fn_name}({ref_err})")
+                }
+            }
         }
         CompiledExpr::SameParent {
             target_type,
@@ -766,13 +1136,13 @@ fn format_inner(
             };
             format!(
                 "{sym}{}",
-                format_inner(expr, context_type, schema, locale, prec)
+                format_inner(expr, context_type, schema, wb_ctx, locale, prec)
             )
         }
         CompiledExpr::Percent(inner) => {
             format!(
                 "{}%",
-                format_inner(inner, context_type, schema, locale, prec)
+                format_inner(inner, context_type, schema, wb_ctx, locale, prec)
             )
         }
         CompiledExpr::Binary { op, left, right } => {
@@ -790,13 +1160,13 @@ fn format_inner(
                 BinaryOp::Gt => ">",
                 BinaryOp::Ge => ">=",
             };
-            let l = format_inner(left, context_type, schema, locale, prec);
+            let l = format_inner(left, context_type, schema, wb_ctx, locale, prec);
             let r_prec = if matches!(op, BinaryOp::Sub | BinaryOp::Div | BinaryOp::Pow) {
                 prec + 1
             } else {
                 prec
             };
-            let r = format_inner(right, context_type, schema, locale, r_prec);
+            let r = format_inner(right, context_type, schema, wb_ctx, locale, r_prec);
             if *op == BinaryOp::Pow {
                 format!("{l}^{r}")
             } else {
@@ -814,7 +1184,7 @@ fn format_inner(
             };
             let formatted_args: Vec<String> = args
                 .iter()
-                .map(|a| format_inner(a, context_type, schema, locale, 0))
+                .map(|a| format_inner(a, context_type, schema, wb_ctx, locale, 0))
                 .collect();
             format!("{fn_name}({})", formatted_args.join(sep))
         }
@@ -969,6 +1339,32 @@ pub fn format_click_reference(
     })
 }
 
+/// Gera referência entre abas (`TUDO(Aba!Bloco[Col])`) ao clicar em uma coluna de outra aba
+/// durante edição de fórmula (`T43`).
+#[must_use]
+pub fn format_cross_sheet_click_reference(
+    sheet_name: &str,
+    clicked_type: TypeId,
+    clicked_field: FieldId,
+    target_schema: &Schema,
+    locale: FormulaLocale,
+) -> Option<String> {
+    let td = target_schema.type_def(clicked_type)?;
+    let f = td.field(clicked_field)?;
+    if !f.is_scalar() {
+        return None;
+    }
+    let sh = format_block_segment(sheet_name);
+    let blk = minimal_unique_block_display(clicked_type, target_schema);
+    let fm = func_meta(FuncId::All);
+    let fn_name = if locale == FormulaLocale::Canonical {
+        fm.canonical
+    } else {
+        fm.name_for_locale(locale.i18n_locale())
+    };
+    Some(format!("{fn_name}({sh}!{blk}[{}])", f.name))
+}
+
 /// Atualiza o campo `formula` de todas as colunas caso uma operação de schema renomeou não quebre IDs,
 /// e também ajuda a construir referência para ajuste em duplicação de coluna (F38).
 #[must_use]
@@ -1031,6 +1427,7 @@ pub fn infer_formula_kind_and_format(
         CompiledExpr::Boolean(_) => (ScalarKind::Boolean, None),
         CompiledExpr::Error(_)
         | CompiledExpr::AllUnresolved
+        | CompiledExpr::AllCrossSheetUnresolved
         | CompiledExpr::SameParentUnresolved => (ScalarKind::Text, None),
         CompiledExpr::Ref(r) => match r {
             FieldRef::SameRow(fid) | FieldRef::Scoped { field_id: fid, .. } => {
@@ -1055,6 +1452,7 @@ pub fn infer_formula_kind_and_format(
                 (ScalarKind::Text, None)
             }
         }
+        CompiledExpr::AllCrossSheet { .. } => (ScalarKind::Number, None),
         CompiledExpr::Binary { op, left, right } => match op {
             BinaryOp::Eq
             | BinaryOp::Ne

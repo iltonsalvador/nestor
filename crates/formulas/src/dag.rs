@@ -23,19 +23,152 @@
 use crate::ast::{CompiledExpr, FieldRef, FormulaLocale};
 use crate::catalog::func_meta;
 use crate::parser::parse_formula;
-use crate::translate::compile_parsed_expr;
-use nestor_core::{CellOverride, Document, FieldId, Schema, TypeId};
+use crate::translate::{
+    compile_parsed_expr, compile_parsed_expr_in_workbook, WorkbookFormulaContext,
+};
+use nestor_core::{CellOverride, CrossSheetDep, Document, FieldId, Schema, SheetId, TypeId};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Clone, Debug, Default)]
 pub struct ColumnMeta {
     pub deps: HashSet<FieldId>,
+    pub cross_sheet_deps: HashSet<(SheetId, TypeId, FieldId)>,
     pub uses_visible_scope: bool,
     pub uses_sibling_position: bool,
     pub uses_sibling_count: bool,
     pub is_volatile: bool,
     pub all_blocks: HashSet<TypeId>,
     pub same_parent_blocks: HashSet<TypeId>,
+}
+
+/// Grafo dirigido global de dependências entre colunas em todas as abas (`T40`),
+/// operando sobre `(SheetId, FieldId)` usando apenas schemas (funciona mesmo quando
+/// abas intermediárias estão `Unloaded`).
+#[derive(Clone, Debug, Default)]
+pub struct WorkbookDependencyGraph {
+    /// `(sheet_id, field_id) -> conjunto de `(dep_sheet_id, dep_field_id)` dos quais depende`.
+    pub dependencies: HashMap<(SheetId, FieldId), HashSet<(SheetId, FieldId)>>,
+    /// `(src_sheet_id, src_field_id) -> conjunto de `(dst_sheet_id, dst_field_id)` que dependem dele`.
+    pub dependents: HashMap<(SheetId, FieldId), HashSet<(SheetId, FieldId)>>,
+}
+
+impl WorkbookDependencyGraph {
+    #[must_use]
+    pub fn from_context(wb_ctx: &WorkbookFormulaContext<'_>) -> Self {
+        let mut graph = Self::default();
+        for sheet in &wb_ctx.sheets {
+            let sid = sheet.id;
+            for (tid, td) in &sheet.schema.types {
+                for f in td.scalar_fields() {
+                    let Some(canon) = &f.formula else {
+                        continue;
+                    };
+                    let Ok(parsed) = parse_formula(canon, FormulaLocale::Canonical) else {
+                        continue;
+                    };
+                    let Ok(expr) =
+                        compile_parsed_expr_in_workbook(&parsed, *tid, sheet.schema, Some(wb_ctx))
+                    else {
+                        continue;
+                    };
+                    let m = analyze_expr(&expr, *tid, sheet.schema);
+                    let src_node = (sid, f.id);
+                    for dep_fid in m.deps {
+                        let dep_node = (sid, dep_fid);
+                        graph
+                            .dependencies
+                            .entry(src_node)
+                            .or_default()
+                            .insert(dep_node);
+                        graph
+                            .dependents
+                            .entry(dep_node)
+                            .or_default()
+                            .insert(src_node);
+                    }
+                    for (dep_sid, _dep_tid, dep_fid) in m.cross_sheet_deps {
+                        let dep_node = (dep_sid, dep_fid);
+                        graph
+                            .dependencies
+                            .entry(src_node)
+                            .or_default()
+                            .insert(dep_node);
+                        graph
+                            .dependents
+                            .entry(dep_node)
+                            .or_default()
+                            .insert(src_node);
+                    }
+                }
+            }
+        }
+        graph
+    }
+
+    /// Detecta se atribuir `new_deps` à coluna `target` criaria ciclo direto ou transitivo
+    /// entre 1, 2 ou N abas (`T40`).
+    #[must_use]
+    pub fn would_cycle(
+        &self,
+        target: (SheetId, FieldId),
+        new_deps: &HashSet<(SheetId, FieldId)>,
+    ) -> bool {
+        if new_deps.contains(&target) {
+            return true;
+        }
+        let mut visited = HashSet::new();
+        let mut queue: VecDeque<(SheetId, FieldId)> = new_deps.iter().copied().collect();
+        while let Some(cur) = queue.pop_front() {
+            if cur == target {
+                return true;
+            }
+            if !visited.insert(cur) {
+                continue;
+            }
+            if let Some(next_deps) = self.dependencies.get(&cur) {
+                for &d in next_deps {
+                    if !visited.contains(&d) {
+                        queue.push_back(d);
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Extrai todas as arestas `CrossSheetDep` (`@X(...)`) de uma fórmula canônica (`T38`, `T39`).
+#[must_use]
+pub fn extract_cross_sheet_deps_from_canonical(
+    canonical: &str,
+    target_sheet_id: SheetId,
+    target_field_id: FieldId,
+) -> Vec<CrossSheetDep> {
+    let Ok(tokens) = crate::lexer::tokenize(canonical, FormulaLocale::Canonical) else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for tok in tokens {
+        if let crate::lexer::TokenKind::CanonicalCrossSheet {
+            sheet_id,
+            type_id,
+            field_id,
+        } = tok.kind
+        {
+            let dep = CrossSheetDep {
+                target_sheet_id,
+                target_field_id,
+                source_sheet_id: sheet_id,
+                source_type_id: type_id,
+                source_field_id: field_id,
+            };
+            if seen.insert(dep) {
+                out.push(dep);
+            }
+        }
+    }
+    out
 }
 
 /// Grafo dirigido acíclico de dependências entre colunas e coleções do schema.
@@ -242,6 +375,7 @@ fn walk_expr(expr: &CompiledExpr, context_type: TypeId, schema: &Schema, meta: &
         | CompiledExpr::Boolean(_)
         | CompiledExpr::Error(_)
         | CompiledExpr::AllUnresolved
+        | CompiledExpr::AllCrossSheetUnresolved
         | CompiledExpr::SameParentUnresolved => {}
         CompiledExpr::Ref(r) => match r {
             FieldRef::SameRow(fid) => {
@@ -275,6 +409,14 @@ fn walk_expr(expr: &CompiledExpr, context_type: TypeId, schema: &Schema, meta: &
             meta.deps.insert(*field_id);
             meta.all_blocks.insert(*target_type);
             add_collection_lineage_deps(schema, *target_type, None, &mut meta.deps);
+        }
+        CompiledExpr::AllCrossSheet {
+            sheet_id,
+            target_type,
+            field_id,
+        } => {
+            meta.cross_sheet_deps
+                .insert((*sheet_id, *target_type, *field_id));
         }
         CompiledExpr::SameParent {
             target_type,

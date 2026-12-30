@@ -15,27 +15,27 @@
 // You should have received a copy of the GNU General Public License
 // along with nestor.  If not, see <https://www.gnu.org/licenses/>.
 
-//! Journal append-only de recuperação (`.recovery.oplog`, Onda 2 de M7).
+//! Journal append-only multi-abas de recuperação (`.recovery.oplog` v3, `.eda` v7).
 //!
-//! Grava apenas operações incrementais (`Operation`) após o último save, com CRC32
-//! por quadro e vínculo estrito a `(document_id, base_revision)` do `.eda` base.
+//! Grava efeitos concretos (`WorkbookReplayEffect`) com `SheetId`, CRC32 por quadro e
+//! vínculo estrito a `(document_id, base_revision)` do `.eda` base ou do snapshot `.recovery`.
 //! Quadros parciais ou corrompidos no final do arquivo são truncados sem perder os
-//! quadros íntegros anteriores (`docs/08-evolucao-persistencia.md`).
+//! quadros íntegros anteriores (`proposta-abas.md` §2.4.3).
 
 use crate::StoreError;
-use nestor_core::Operation;
+use nestor_core::{Operation, SheetId, WorkbookReplayEffect};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const OPLOG_MAGIC: &[u8; 4] = b"EDAL";
-const OPLOG_VERSION: u16 = 1;
+const OPLOG_VERSION: u16 = 3;
 const OPLOG_HEADER_LEN: usize = 4 + 2 + 16 + 8 + 8; // 38 bytes
 const OPLOG_FRAME_HEADER_LEN: usize = 8 + 4 + 4; // seq + len + crc32 = 16 bytes
-const MAX_FRAME_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_FRAME_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
 
-/// Identidade estável de um arquivo `.eda` para vincular o `.recovery.oplog`.
+/// Identidade estável de um arquivo `.eda` (ou snapshot `.recovery`) para vincular o `.recovery.oplog`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct DocumentIdentity {
     pub document_id: [u8; 16],
@@ -50,11 +50,11 @@ pub struct OplogHeader {
     pub created_at_ms: u64,
 }
 
-/// Resultado da leitura de um `.recovery.oplog`.
+/// Resultado da leitura de um `.recovery.oplog` multi-abas.
 #[derive(Clone, Debug)]
 pub struct OplogReadResult {
     pub header: OplogHeader,
-    pub operations: Vec<Operation>,
+    pub effects: Vec<WorkbookReplayEffect>,
     /// `true` quando o último quadro estava parcial/corrompido (ex.: queda de energia) e foi descartado.
     pub truncated_tail: bool,
 }
@@ -127,22 +127,27 @@ fn header_matches_file(path: &Path, expected: DocumentIdentity) -> bool {
     if f.read_exact(&mut hdr).is_err() {
         return false;
     }
-    decode_header(&hdr).is_some_and(|h| h.identity == expected)
+    decode_header(&hdr).is_some_and(|h| h.version == OPLOG_VERSION && h.identity == expected)
 }
 
-/// Anexa uma operação ao `.recovery.oplog` em $O(\Delta)$, criando/recriando o cabeçalho quando necessário.
-pub fn append_oplog_operation(
+/// Anexa um efeito concreto multi-abas (`WorkbookReplayEffect`) ao `.recovery.oplog` em $O(\Delta)$.
+///
+/// Retorna `Err(StoreError::OplogFrameTooLarge)` antes de tocar no arquivo se o payload
+/// ultrapassar [`MAX_FRAME_PAYLOAD_BYTES`], permitindo fallback seguro para snapshot atômico
+/// sem corromper nem perder quadros anteriores.
+pub fn append_oplog_effect(
     doc_path: &Path,
     identity: DocumentIdentity,
     seq: u64,
-    op: &Operation,
+    effect: &WorkbookReplayEffect,
 ) -> Result<(), StoreError> {
     let path = oplog_path_for(doc_path);
-    let payload = serde_json::to_vec(op)?;
+    let payload = serde_json::to_vec(effect)?;
     if payload.len() > MAX_FRAME_PAYLOAD_BYTES {
-        return Err(StoreError::CorruptedDocument(
-            "payload de operação excede limite do oplog".into(),
-        ));
+        return Err(StoreError::OplogFrameTooLarge {
+            bytes: payload.len(),
+            limit: MAX_FRAME_PAYLOAD_BYTES,
+        });
     }
 
     let need_new_header = !path.exists() || !header_matches_file(&path, identity);
@@ -174,6 +179,25 @@ pub fn append_oplog_operation(
     Ok(())
 }
 
+/// Anexa uma operação `SheetForward` ao `.recovery.oplog` em $O(\Delta)$.
+pub fn append_oplog_operation(
+    doc_path: &Path,
+    identity: DocumentIdentity,
+    seq: u64,
+    sheet_id: SheetId,
+    op: &Operation,
+) -> Result<(), StoreError> {
+    append_oplog_effect(
+        doc_path,
+        identity,
+        seq,
+        &WorkbookReplayEffect::SheetForward {
+            sheet_id,
+            op: op.clone(),
+        },
+    )
+}
+
 /// Lê os quadros íntegros do `.recovery.oplog`, descartando eventual quadro parcial/corrompido no fim.
 pub fn read_oplog(doc_path: &Path) -> Result<Option<OplogReadResult>, StoreError> {
     let path = oplog_path_for(doc_path);
@@ -183,12 +207,12 @@ pub fn read_oplog(doc_path: &Path) -> Result<Option<OplogReadResult>, StoreError
     let bytes = fs::read(&path)?;
     let Some(header) = decode_header(&bytes) else {
         return Err(StoreError::CorruptedDocument(
-            "cabeçalho de .recovery.oplog inválido".into(),
+            "cabeçalho de .recovery.oplog inválido ou incompatível".into(),
         ));
     };
 
     let mut pos = OPLOG_HEADER_LEN;
-    let mut operations = Vec::new();
+    let mut effects = Vec::new();
     let mut truncated_tail = false;
 
     while pos < bytes.len() {
@@ -208,9 +232,9 @@ pub fn read_oplog(doc_path: &Path) -> Result<Option<OplogReadResult>, StoreError
             truncated_tail = true;
             break;
         }
-        match serde_json::from_slice::<Operation>(payload) {
-            Ok(op) => {
-                operations.push(op);
+        match serde_json::from_slice::<WorkbookReplayEffect>(payload) {
+            Ok(effect) => {
+                effects.push(effect);
                 pos = payload_start + len;
             }
             Err(_) => {
@@ -222,7 +246,7 @@ pub fn read_oplog(doc_path: &Path) -> Result<Option<OplogReadResult>, StoreError
 
     Ok(Some(OplogReadResult {
         header,
-        operations,
+        effects,
         truncated_tail,
     }))
 }
@@ -254,6 +278,7 @@ mod tests {
             document_id: [0xAB; 16],
             revision: 3,
         };
+        let sid = SheetId::new();
         let rid = RecordId::new();
         let fid = FieldId::new();
 
@@ -262,12 +287,12 @@ mod tests {
                 address: CellAddress::new(rid, fid),
                 value: Value::Text(format!("val-{seq}")),
             });
-            append_oplog_operation(&doc, id, seq, &op).unwrap();
+            append_oplog_operation(&doc, id, seq, sid, &op).unwrap();
         }
 
         let res = read_oplog(&doc).unwrap().unwrap();
         assert_eq!(res.header.identity, id);
-        assert_eq!(res.operations.len(), 1000);
+        assert_eq!(res.effects.len(), 1000);
         assert!(!res.truncated_tail);
 
         // Simula queda de energia truncando o último quadro em 5 bytes
@@ -277,7 +302,7 @@ mod tests {
         fs::write(&p, raw).unwrap();
 
         let recovered = read_oplog(&doc).unwrap().unwrap();
-        assert_eq!(recovered.operations.len(), 999);
+        assert_eq!(recovered.effects.len(), 999);
         assert!(recovered.truncated_tail);
 
         // Alterar a revisão base recria o oplog para a nova revisão
@@ -288,13 +313,48 @@ mod tests {
         let op_new = Operation::Data(DataOp::ClearCellValue {
             address: CellAddress::new(rid, fid),
         });
-        append_oplog_operation(&doc, next_id, 1, &op_new).unwrap();
+        append_oplog_operation(&doc, next_id, 1, sid, &op_new).unwrap();
         let res2 = read_oplog(&doc).unwrap().unwrap();
         assert_eq!(res2.header.identity, next_id);
-        assert_eq!(res2.operations.len(), 1);
+        assert_eq!(res2.effects.len(), 1);
         assert!(!res2.truncated_tail);
 
         remove_oplog(&doc);
         assert!(!p.exists());
+    }
+
+    #[test]
+    fn oplog_rejects_frame_over_32_mib_without_corrupting_existing_frames() {
+        let doc = temp_doc("over32");
+        let id = DocumentIdentity {
+            document_id: [0xCD; 16],
+            revision: 1,
+        };
+        let sid = SheetId::new();
+        let rid = RecordId::new();
+        let fid = FieldId::new();
+
+        let small = Operation::Data(DataOp::SetCellValue {
+            address: CellAddress::new(rid, fid),
+            value: Value::Text("integro".into()),
+        });
+        append_oplog_operation(&doc, id, 1, sid, &small).unwrap();
+
+        let huge = Operation::Data(DataOp::SetCellValue {
+            address: CellAddress::new(rid, fid),
+            value: Value::Text("X".repeat(MAX_FRAME_PAYLOAD_BYTES + 1024)),
+        });
+        let err = append_oplog_operation(&doc, id, 2, sid, &huge).unwrap_err();
+        assert!(matches!(
+            err,
+            StoreError::OplogFrameTooLarge { bytes, limit }
+                if bytes > MAX_FRAME_PAYLOAD_BYTES && limit == MAX_FRAME_PAYLOAD_BYTES
+        ));
+
+        let res = read_oplog(&doc).unwrap().unwrap();
+        assert_eq!(res.effects.len(), 1);
+        assert!(!res.truncated_tail);
+
+        remove_oplog(&doc);
     }
 }

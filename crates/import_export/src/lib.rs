@@ -34,10 +34,10 @@ pub use csv::{
     import_csv_new_document_with_col_prefix, inspect_csv, CsvExportResult, CsvPreview,
 };
 pub use excel_export::{
-    export_document_to_xlsx, preflight_excel_export, sanitize_xml_text, significant_digit_count,
-    ExcelExportOptions, ExcelExportPreflight, ExcelExportResult, ExportSanitizeStats,
-    ExportedBlockMeta, ParentKeyDecision, ParentKeyFallback, EXCEL_MAX_CELL_CHARS, EXCEL_MAX_COLS,
-    EXCEL_MAX_ROWS,
+    allocate_xlsx_names, export_document_to_xlsx, export_workbook_to_xlsx, preflight_excel_export,
+    sanitize_xml_text, significant_digit_count, ExcelExportOptions, ExcelExportPreflight,
+    ExcelExportResult, ExportSanitizeStats, ExportedBlockMeta, MultiSheetExportInput,
+    ParentKeyDecision, ParentKeyFallback, EXCEL_MAX_CELL_CHARS, EXCEL_MAX_COLS, EXCEL_MAX_ROWS,
 };
 pub use excel_extras::{
     build_import_blocks_from_eda_plan, decode_text_bytes_auto, detect_delimited_separator,
@@ -73,8 +73,8 @@ pub use excel_validation::{
     ProfileSourceConfig, ValidationSeverity,
 };
 pub use json::{
-    export_json, import_json, inspect_json, inspect_json_with_locale, inspect_json_with_root_name,
-    ImportReport, JsonImportOptions, JsonPreview, MAX_IMPORT_BYTES,
+    export_json, export_workbook_json, import_json, inspect_json, inspect_json_with_locale,
+    inspect_json_with_root_name, ImportReport, JsonImportOptions, JsonPreview, MAX_IMPORT_BYTES,
 };
 pub use tsv::{
     build_paste_batch, format_typed_value_for_tsv, parse_tsv_matrix, selection_to_tsv,

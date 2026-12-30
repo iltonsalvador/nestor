@@ -60,11 +60,19 @@ pub fn draw_title_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
         {
             app.save();
         }
+        let undo_tip = match (app.history.next_undo_sheet(), app.history.next_undo_label()) {
+            (Some(sid), Some(lbl)) if sid != app.active_sheet_id => {
+                let sname = app.sheet_name(sid).unwrap_or("");
+                format!("{} — [{}] {}", t.title_bar.undo_tooltip, sname, lbl)
+            }
+            (_, Some(lbl)) => format!("{} — {}", t.title_bar.undo_tooltip, lbl),
+            _ => t.title_bar.undo_tooltip.clone(),
+        };
         if title_icon_btn(
             &mut left_ui,
             Icon::Undo,
             egui::vec2(26.0, btn_h),
-            &t.title_bar.undo_tooltip,
+            &undo_tip,
             normal_fill,
             hover_fill,
             app.history.can_undo(),
@@ -73,11 +81,19 @@ pub fn draw_title_bar(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
         {
             app.undo();
         }
+        let redo_tip = match (app.history.next_redo_sheet(), app.history.next_redo_label()) {
+            (Some(sid), Some(lbl)) if sid != app.active_sheet_id => {
+                let sname = app.sheet_name(sid).unwrap_or("");
+                format!("{} — [{}] {}", t.title_bar.redo_tooltip, sname, lbl)
+            }
+            (_, Some(lbl)) => format!("{} — {}", t.title_bar.redo_tooltip, lbl),
+            _ => t.title_bar.redo_tooltip.clone(),
+        };
         if title_icon_btn(
             &mut left_ui,
             Icon::Redo,
             egui::vec2(26.0, btn_h),
-            &t.title_bar.redo_tooltip,
+            &redo_tip,
             normal_fill,
             hover_fill,
             app.history.can_redo(),
@@ -1348,6 +1364,26 @@ pub fn draw_ribbon(ui: &mut egui::Ui, app: &mut EditorApp, pal: &Palette) {
                     {
                         app.view.clear_all_filters();
                         app.rebuild_view_and_layout_responsive(Some(ui.ctx()));
+                    }
+
+                    let dash_open = app.is_dashboard_open();
+                    let dash_enabled = app.active_sheet_kind().is_data();
+                    if ribbon_tall_btn(
+                        ui,
+                        Icon::TabChart,
+                        &t.dashboard.ribbon_btn,
+                        &t.dashboard.ribbon_tip,
+                        pal,
+                        TallBtnStyle {
+                            has_dropdown: false,
+                            accent: pal.group_data,
+                            active: dash_open,
+                            enabled: dash_enabled,
+                        },
+                    )
+                    .clicked()
+                    {
+                        app.open_dashboard_for_active_sheet(ui.ctx());
                     }
 
                     let more_open = app

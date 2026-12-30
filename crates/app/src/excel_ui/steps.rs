@@ -256,7 +256,7 @@ pub(super) fn draw_origin_step_body(
         draw_wizard_card(ui, wt, |ui| {
             draw_section_label(ui, &ex.profile_load_label, wt);
             let cur_p = wiz.selected_profile_name.as_deref().unwrap_or("-");
-            let saved_profiles = app.document.import_profiles.clone();
+            let saved_profiles = app.workbook_import_profiles.clone();
             let mut chosen_profile: Option<(String, ImportProfileConfig)> = None;
             ui.horizontal_wrapped(|ui| {
                 wiz_dropdown(ui, "xl_saved_profile_pick", None, cur_p, 250.0, wt, |ui| {
@@ -443,7 +443,7 @@ pub(super) fn draw_destination_step_body(
         .unwrap_or_default();
 
     match wiz.mode {
-        ExcelImportMode::NewFile => {
+        ExcelImportMode::NewFile | ExcelImportMode::NewSheet => {
             draw_single_new_root_card(ui, wiz, card_w, ex, wt, pal);
         }
         ExcelImportMode::AppendCurrent => {
@@ -1038,7 +1038,7 @@ pub(super) fn draw_columns_step_body(
                     });
             }
         }
-        (true, ExcelImportMode::NewFile) => {
+        (true, ExcelImportMode::NewFile | ExcelImportMode::NewSheet) => {
             let tab = wiz
                 .active_multi_col_tab
                 .min(wiz.multi_specs.len().saturating_sub(1));
@@ -1306,7 +1306,7 @@ pub(super) fn draw_columns_step_body(
                 }
             }
         }
-        (false, ExcelImportMode::NewFile) => {
+        (false, ExcelImportMode::NewFile | ExcelImportMode::NewSheet) => {
             if let Some(prev) = &mut wiz.preview {
                 ui.horizontal(|ui| {
                     ui.strong(wiz.root_block_name.as_str());

@@ -24,6 +24,7 @@
 pub mod atomic_fs;
 pub mod charts;
 pub mod conditional;
+pub mod dashboard;
 pub mod date;
 pub mod decimal;
 pub mod document;
@@ -35,6 +36,7 @@ pub mod record;
 pub mod schema;
 pub mod synthetic;
 pub mod value;
+pub mod workbook;
 
 pub use charts::{
     BlockChartDef, ChartKind, GanttChartConfig, GanttScaleScope, GANTT_DEFAULT_DONE_COLOR,
@@ -44,6 +46,15 @@ pub use conditional::{
     ColorScaleStop, ConditionalFormatRule, ConditionalRuleKind, DataBarFill, HighlightCondition,
     IconSetStyle, IconThreshold, RelativeDateKind, ThresholdValue,
 };
+pub use dashboard::{
+    builtin_dashboard_palettes, check_palette_contrast, normalize_hex_color, wcag_contrast_ratio,
+    ColorBinding, ColorRole, DashboardAggKind, DashboardDef, DashboardImageAsset,
+    DashboardIssueKind, DashboardPage, DashboardPalette, DashboardPaletteExport,
+    DashboardSchemaIssue, DashboardSheetLink, DashboardWidget, GridRect, PaletteContrastWarning,
+    PaletteScales, PaletteVariant, WidgetFieldBinding, DASHBOARD_SCHEMA_VERSION,
+    DEFAULT_BAR_MAX_ITEMS, DEFAULT_DASHBOARD_GRID_COLUMNS, ECHARTS_WIDGET_TYPES,
+    PALETTE_EXPORT_SCHEMA, PALETTE_EXPORT_VERSION,
+};
 pub use date::{DateError, NaiveDate};
 pub use decimal::{Decimal, DecimalError};
 pub use document::{Document, ImportHistoryEntry, ImportProfileRecord, RecordKey};
@@ -51,10 +62,10 @@ pub use format_model::{
     Alignment, BoolFormat, ColorRgba, CurrencyPosition, DateFormat, Format, NegativeStyle,
     NumberFormat, SpecialFormat, TextScript, UnderlineStyle,
 };
-pub use history::{OperationError, UndoHistory};
+pub use history::{apply_replay_effect, InverseAction, OperationError, ReplayEffect, UndoHistory};
 pub use ids::{
     CellAddress, ChartId, ColumnGroupId, ConditionalFormatId, CustomFormatId, FieldId, OperationId,
-    RecordId, TypeId,
+    RecordId, SheetId, TypeId, WidgetId,
 };
 pub use operation::{ChangeInvalidation, DataOp, FormatOp, Operation, OperationEnvelope, SchemaOp};
 pub use record::{FieldMap, Record, RecordSubtree};
@@ -65,6 +76,14 @@ pub use schema::{
 pub use value::{
     format_duration_hms, format_time_hm, format_time_hms, parse_datetime_value,
     parse_duration_seconds, parse_raw_for_kind, parse_time_seconds, CellOverride, Value,
+};
+pub use workbook::{
+    apply_workbook_replay_effect, clone_sheet_deterministic, derive_cloned_uuid,
+    next_duplicate_sheet_name, remap_canonical_formula_tokens, sanitize_sheet_name,
+    validate_sheet_name, CrossSheetDep, MultiSheetMutation, SheetCloneIdMap, SheetEntry, SheetKind,
+    SheetMeta, SheetNameError, SheetSnapshotPayload, Workbook, WorkbookChange, WorkbookHistory,
+    WorkbookMetaInverse, WorkbookMetaOp, WorkbookMetaOutcome, WorkbookReplayEffect,
+    WorkbookStepTarget, MAX_SHEET_NAME_CHARS,
 };
 
 #[cfg(test)]

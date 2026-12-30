@@ -121,7 +121,7 @@ pub(super) fn plan_paste_records_target(
         },
         &mut acc,
     );
-    finalize_accumulator(ctx.doc, &grid.cut_addrs, mode, skip_invalid, acc)
+    finalize_accumulator(ctx, &grid.cut_addrs, mode, skip_invalid, acc)
 }
 
 fn visible_target_columns(ctx: &PasteContext<'_>, target_type: TypeId) -> Vec<(TypeId, FieldId)> {
@@ -142,17 +142,28 @@ fn plan_paste_internal_subtrees(
     ctx: &PasteContext<'_>,
     target: SubtreePasteTarget<'_>,
 ) -> PastePlanOutput {
-    let Some(mapping) =
-        match_compatible_schema(&ctx.doc.schema, target.source_type, target.target_type)
-    else {
+    let cross_sheet = ctx
+        .source_doc
+        .filter(|(src_sid, _)| *src_sid != ctx.target_sheet_id);
+    let src_doc = cross_sheet.map_or(ctx.doc, |(_, d)| d);
+    let Some(mapping) = match_compatible_schema(
+        &src_doc.schema,
+        &ctx.doc.schema,
+        target.source_type,
+        target.target_type,
+    ) else {
         return PastePlanOutput::Error(incompatible_schema_error(
+            src_doc,
             ctx.doc,
             target.source_type,
             target.target_type,
         ));
     };
 
-    if target.is_cut && is_record_inside_any(ctx.doc, target.anchor_rid, target.source_ids) {
+    if target.is_cut
+        && cross_sheet.is_none()
+        && is_record_inside_any(ctx.doc, target.anchor_rid, target.source_ids)
+    {
         return PastePlanOutput::Error(PasteError::CutTargetInsideSource);
     }
 
@@ -174,14 +185,25 @@ fn plan_paste_internal_subtrees(
         }
     }
 
+    let mut source_cut_clear_ops = None;
     let cut_cleared = if target.is_cut {
-        append_cut_record_deletes(ctx.doc, target.source_ids, &mut ops)
+        if let Some((src_sid, sdoc)) = cross_sheet {
+            let mut src_ops = Vec::new();
+            let cleared = append_cut_record_deletes(sdoc, target.source_ids, &mut src_ops);
+            if cleared {
+                source_cut_clear_ops = Some((src_sid, src_ops));
+            }
+            cleared
+        } else {
+            append_cut_record_deletes(ctx.doc, target.source_ids, &mut ops)
+        }
     } else {
         false
     };
 
     PastePlanOutput::Ready {
         operations: ops,
+        source_cut_clear_ops,
         summary: PasteSummary {
             changed_cells,
             skipped_calc: 0,
@@ -192,13 +214,18 @@ fn plan_paste_internal_subtrees(
     }
 }
 
-fn incompatible_schema_error(doc: &Document, src: TypeId, dst: TypeId) -> PasteError {
-    let source_block = doc
+fn incompatible_schema_error(
+    src_doc: &Document,
+    dst_doc: &Document,
+    src: TypeId,
+    dst: TypeId,
+) -> PasteError {
+    let source_block = src_doc
         .schema
         .type_def(src)
         .map(|t| t.name.clone())
         .unwrap_or_default();
-    let target_block = doc
+    let target_block = dst_doc
         .schema
         .type_def(dst)
         .map(|t| t.name.clone())

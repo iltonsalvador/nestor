@@ -3,12 +3,12 @@
 ;
 ; Instalador Windows (Inno Setup 6) para o Nestor — Editor de Dados Aninhados.
 ; Compilação via CLI:
-;   iscc /DAppVersion=0.4.0 /DBinPath=target\x86_64-pc-windows-msvc\release\nestor.exe ^
+;   iscc /DAppVersion=0.5.1 /DBinPath=target\x86_64-pc-windows-msvc\release\nestor.exe ^
 ;        /DIconPath=staging\icons\nestor.ico /DOutputDir=dist ^
-;        /DOutputBaseFilename=nestor-v0.4.0-x86_64-windows-setup packaging\windows\nestor.iss
+;        /DOutputBaseFilename=nestor-v0.5.1-x86_64-windows-setup packaging\windows\nestor.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.4.0"
+  #define AppVersion "0.5.1"
 #endif
 #ifndef BinPath
   #define BinPath "..\..\target\x86_64-pc-windows-msvc\release\nestor.exe"
@@ -20,7 +20,7 @@
   #define OutputDir "..\..\dist"
 #endif
 #ifndef OutputBaseFilename
-  #define OutputBaseFilename "nestor-v0.4.0-x86_64-windows-setup"
+  #define OutputBaseFilename "nestor-v0.5.1-x86_64-windows-setup"
 #endif
 
 [Setup]

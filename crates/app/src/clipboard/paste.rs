@@ -34,7 +34,7 @@ use super::paste_records::plan_paste_records_target;
 use super::validate::{parse_and_validate_str, validate_copied_cell_for_target};
 use nestor_core::{
     CellAddress, CellOverride, DataOp, Document, Format, FormatOp, NaiveDate, Operation,
-    ScalarKind, TypeId, Value,
+    ScalarKind, SheetId, TypeId, Value,
 };
 use nestor_format::NumberLocale;
 use nestor_formulas::{compile_canonical_expr, CompiledExpr};
@@ -77,9 +77,12 @@ impl SourceGrid {
     }
 }
 
-/// Parâmetros imutáveis para planejamento de colagem.
+/// Parâmetros imutáveis para planejamento de colagem (mesma aba ou entre abas — `T25`).
 pub struct PasteContext<'a> {
+    pub target_sheet_id: SheetId,
     pub doc: &'a Document,
+    /// Documento da aba de origem quando a cópia/recorte veio de outra aba.
+    pub source_doc: Option<(SheetId, &'a Document)>,
     pub view: &'a ViewState,
     pub cache: &'a ViewCache,
     pub layout: &'a LayoutEngine,
@@ -138,7 +141,7 @@ pub fn plan_paste(
     if let Err(err) = res {
         return PastePlanOutput::Error(err);
     }
-    finalize_accumulator(ctx.doc, &grid.cut_addrs, mode, skip_invalid, acc)
+    finalize_accumulator(ctx, &grid.cut_addrs, mode, skip_invalid, acc)
 }
 
 fn check_special_mode_prereq(
@@ -259,7 +262,7 @@ fn columns_payload_to_grid(blocks: &[CopiedColumnBlock], is_cut: bool) -> Source
 }
 
 pub(super) fn finalize_accumulator(
-    doc: &Document,
+    ctx: &PasteContext<'_>,
     cut_addrs: &[CellAddress],
     mode: PasteSpecialMode,
     skip_invalid: bool,
@@ -273,8 +276,35 @@ pub(super) fn finalize_accumulator(
     }
     acc.summary.skipped_invalid = acc.issues.len();
 
+    let mut source_cut_clear_ops = None;
     if !cut_addrs.is_empty() && (!acc.ops.is_empty() || acc.summary.created_records > 0) {
-        append_deferred_cut_cell_clears(doc, cut_addrs, mode, &mut acc);
+        if let Some((src_sid, src_doc)) = ctx.source_doc {
+            if src_sid != ctx.target_sheet_id {
+                let mut src_ops = Vec::new();
+                let mut seen = HashSet::new();
+                for &addr in cut_addrs {
+                    if !seen.insert(addr) {
+                        continue;
+                    }
+                    let is_calc = src_doc
+                        .schema
+                        .find_field(addr.field_id)
+                        .is_some_and(|(_, f)| f.is_calculated());
+                    if is_calc && mode != PasteSpecialMode::FormatOnly {
+                        continue;
+                    }
+                    push_single_cut_clear_ops(src_doc, addr, mode, &mut src_ops);
+                }
+                if !src_ops.is_empty() {
+                    acc.summary.cut_cleared = true;
+                    source_cut_clear_ops = Some((src_sid, src_ops));
+                }
+            } else {
+                append_deferred_cut_cell_clears(ctx.doc, cut_addrs, mode, &mut acc);
+            }
+        } else {
+            append_deferred_cut_cell_clears(ctx.doc, cut_addrs, mode, &mut acc);
+        }
     }
 
     if acc.ops.is_empty() && acc.summary.skipped_calc == 0 && acc.summary.skipped_invalid == 0 {
@@ -282,6 +312,7 @@ pub(super) fn finalize_accumulator(
     }
     PastePlanOutput::Ready {
         operations: acc.ops,
+        source_cut_clear_ops,
         summary: acc.summary,
     }
 }

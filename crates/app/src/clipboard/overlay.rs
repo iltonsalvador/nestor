@@ -37,6 +37,9 @@ pub fn draw_clipboard_origin_dashed_border(
     let Some(cb) = &app.internal_clipboard else {
         return;
     };
+    if cb.source_sheet_id != app.active_sheet_id {
+        return;
+    }
     let origin_boxes = compute_origin_screen_rects(app, &cb.origin_selection, plan, body_rect);
     let color = match cb.op {
         ClipboardOpKind::Copy => pal.accent,

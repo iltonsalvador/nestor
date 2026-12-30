@@ -27,7 +27,7 @@ use crate::menu::{
 };
 use crate::state::EditorApp;
 use crate::theme::Palette;
-use nestor_core::{CellAddress, FieldId, TypeId};
+use nestor_core::{CellAddress, FieldId, SheetId, TypeId};
 use nestor_formulas::{
     completion_context, CompletionContext, CompletionItemKind, FormulaCompileError, FuncCategory,
     FuncMeta, HighlightedRef, FUNCTION_CATALOG,
@@ -58,6 +58,7 @@ impl FormulaTarget {
 
 #[derive(Clone, Debug)]
 pub struct FormulaEditSession {
+    pub origin_sheet_id: SheetId,
     pub target: FormulaTarget,
     pub buffer: String,
     pub cursor_byte: usize,

@@ -961,9 +961,9 @@ pub(super) fn handle_grid_scroll_and_keys(
             app.navigate(MoveDirection::Home, shift);
         } else if i.key_pressed(egui::Key::End) {
             app.navigate(MoveDirection::End, shift);
-        } else if i.key_pressed(egui::Key::PageUp) {
+        } else if !cmd && i.key_pressed(egui::Key::PageUp) {
             app.navigate(MoveDirection::PageUp, shift);
-        } else if i.key_pressed(egui::Key::PageDown) {
+        } else if !cmd && i.key_pressed(egui::Key::PageDown) {
             app.navigate(MoveDirection::PageDown, shift);
         } else if i.key_pressed(egui::Key::ArrowLeft) {
             app.navigate(MoveDirection::Left, shift);

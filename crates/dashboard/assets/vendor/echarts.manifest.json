@@ -1,0 +1,37 @@
+{
+  "package": "echarts",
+  "version": "6.1.0",
+  "license": "Apache-2.0",
+  "homepage": "https://echarts.apache.org",
+  "file": "echarts.nestor.min.js.gz",
+  "raw_bytes": 767689,
+  "gzip_bytes": 260329,
+  "raw_sha256": "eb478fd3445dcce9204fffb618da37b4b7052121df78449f438ece665a9df1be",
+  "gzip_sha256": "c63bd6028763c52861e0c6bb35d55c99f29f1b01c30bd5b920bf5547e1b9ed58",
+  "charts": [
+    "Bar",
+    "Line",
+    "Pie",
+    "Scatter",
+    "Heatmap",
+    "Funnel",
+    "Treemap",
+    "Gauge"
+  ],
+  "components": [
+    "Title",
+    "Tooltip",
+    "Grid",
+    "Legend",
+    "MarkLine",
+    "MarkPoint",
+    "MarkArea",
+    "VisualMap",
+    "DataZoom",
+    "Aria"
+  ],
+  "renderers": [
+    "Canvas",
+    "SVG"
+  ]
+}

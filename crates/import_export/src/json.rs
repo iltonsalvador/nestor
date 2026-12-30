@@ -274,6 +274,34 @@ pub fn import_json(
 
 /// Exporta o documento (ou apenas os registros visíveis se `cache` for informado) em JSON hierárquico.
 pub fn export_json(doc: &Document, cache: Option<&ViewCache>) -> Result<String, ImportExportError> {
+    let arr = export_document_json_array(doc, cache);
+    Ok(serde_json::to_string_pretty(&JsonVal::Array(arr))?)
+}
+
+/// Exporta todas as abas de um `Workbook` em ordem visual para JSON hierárquico (`T28`).
+pub fn export_workbook_json(
+    wb: &nestor_core::Workbook,
+    active_cache: Option<(nestor_core::SheetId, &ViewCache)>,
+) -> Result<String, ImportExportError> {
+    let mut sheets_arr = Vec::with_capacity(wb.sheets.len());
+    for entry in &wb.sheets {
+        if !entry.meta.kind.is_data() {
+            continue;
+        }
+        let cache_for_sheet = active_cache.and_then(|(sid, c)| (sid == entry.meta.id).then_some(c));
+        let records = export_document_json_array(&entry.doc, cache_for_sheet);
+        let mut obj = Map::new();
+        obj.insert("name".to_string(), JsonVal::String(entry.meta.name.clone()));
+        obj.insert("records".to_string(), JsonVal::Array(records));
+        sheets_arr.push(JsonVal::Object(obj));
+    }
+    let mut root = Map::new();
+    root.insert("title".to_string(), JsonVal::String(wb.title.clone()));
+    root.insert("sheets".to_string(), JsonVal::Array(sheets_arr));
+    Ok(serde_json::to_string_pretty(&JsonVal::Object(root))?)
+}
+
+fn export_document_json_array(doc: &Document, cache: Option<&ViewCache>) -> Vec<JsonVal> {
     let fallback_eval = if cache.is_none() {
         Some(nestor_formulas::EvalCache::new(doc))
     } else {
@@ -289,7 +317,7 @@ pub fn export_json(doc: &Document, cache: Option<&ViewCache>) -> Result<String, 
             arr.push(val);
         }
     }
-    Ok(serde_json::to_string_pretty(&JsonVal::Array(arr))?)
+    arr
 }
 
 fn export_record(
@@ -665,4 +693,29 @@ fn display_type_name(type_key: &str) -> String {
         .rsplit_once(" › ")
         .map(|(_, last)| last.to_string())
         .unwrap_or_else(|| type_key.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_workbook_json_preserves_all_sheets_in_visual_order_t28() {
+        let (doc_a, _) = nestor_core::synthetic::build_demo_document();
+        let (doc_b, _) = nestor_core::synthetic::build_demo_document();
+        let mut wb = nestor_core::Workbook::from_single_document(doc_a, "Vendas");
+        wb.sheets.push(nestor_core::SheetEntry {
+            meta: nestor_core::SheetMeta::new("Estoque"),
+            doc: doc_b,
+            dashboard: None,
+        });
+        let raw = export_workbook_json(&wb, None).unwrap();
+        let parsed: JsonVal = serde_json::from_str(&raw).unwrap();
+        let sheets = parsed["sheets"].as_array().unwrap();
+        assert_eq!(sheets.len(), 2);
+        assert_eq!(sheets[0]["name"].as_str(), Some("Vendas"));
+        assert_eq!(sheets[1]["name"].as_str(), Some("Estoque"));
+        assert!(!sheets[0]["records"].as_array().unwrap().is_empty());
+        assert!(!sheets[1]["records"].as_array().unwrap().is_empty());
+    }
 }

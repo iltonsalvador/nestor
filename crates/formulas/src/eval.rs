@@ -31,13 +31,35 @@ use crate::translate::compile_parsed_expr;
 use crate::value::{EvalValue, LookupKey};
 use nestor_core::{
     CellAddress, CellOverride, ChangeInvalidation, Decimal, Document, FieldId, NaiveDate, RecordId,
-    TypeId,
+    SheetId, TypeId,
 };
 use nestor_format::{apply_custom_format, localized_to_canonical, NumberLocale};
 use nestor_i18n::Locale;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, RwLock};
+
+thread_local! {
+    static CROSS_SHEET_EVAL_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+const MAX_CROSS_SHEET_EVAL_DEPTH: u32 = 32;
+
+/// Dados somente leitura de uma aba externa expostos para avaliação de fórmulas entre abas (`T41`, `T42`).
+#[derive(Clone, Debug)]
+pub struct ExternalSheetData {
+    pub doc: Arc<Document>,
+    pub data_revision: u64,
+}
+
+/// Snapshot compartilhado (`Arc`) de abas externas referenciadas por fórmulas `@X(...)`.
+pub type CrossSheetSnapshot = Arc<HashMap<SheetId, ExternalSheetData>>;
+
+#[derive(Clone, Debug)]
+struct CrossLookupIndex {
+    by_key: HashMap<LookupKey, Vec<RecordId>>,
+}
 
 /// Hasher rápido sem dependências externas para mapas em memória do avaliador (`[E02]`).
 #[derive(Clone, Debug, Default)]
@@ -377,6 +399,11 @@ struct EvalCacheState {
     lookup_indexes: FastMap<(TypeId, FieldId), DeltaLookupIndex>,
     all_agg_cache: HashMap<(FuncId, TypeId, FieldId), EvalValue>,
     running_sum_cache: HashMap<(ParentScopeKey, FieldId), RunningSumPrefix>,
+    cross_sheets: CrossSheetSnapshot,
+    cross_sheet_revs: HashMap<SheetId, u64>,
+    cross_sheet_eval_caches: HashMap<(SheetId, u64), Arc<EvalCache>>,
+    cross_all_agg_cache: HashMap<(FuncId, SheetId, TypeId, FieldId, u64), EvalValue>,
+    cross_lookup_indexes: HashMap<(SheetId, TypeId, FieldId, u64), CrossLookupIndex>,
     eval_stack: Vec<CellAddress>,
     volatile_date: NaiveDate,
     volatile_time_secs: u32,
@@ -398,6 +425,11 @@ impl Default for EvalCacheState {
             lookup_indexes: FastMap::default(),
             all_agg_cache: HashMap::new(),
             running_sum_cache: HashMap::new(),
+            cross_sheets: Arc::new(HashMap::new()),
+            cross_sheet_revs: HashMap::new(),
+            cross_sheet_eval_caches: HashMap::new(),
+            cross_all_agg_cache: HashMap::new(),
+            cross_lookup_indexes: HashMap::new(),
             eval_stack: Vec::with_capacity(16),
             volatile_date: d,
             volatile_time_secs: s,
@@ -429,6 +461,32 @@ impl EvalCache {
         let cache = Self::default();
         cache.rebuild_schema(doc);
         cache
+    }
+
+    /// Anexa ou atualiza o snapshot de abas externas para avaliação de fórmulas `@X(...)` (`T41`, `T42`).
+    /// Retorna `true` se alguma revisão de aba externa mudou e invalidou valores em cache.
+    pub fn set_cross_sheets(&self, snap: CrossSheetSnapshot) -> bool {
+        let mut st = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let new_revs: HashMap<SheetId, u64> = snap
+            .iter()
+            .map(|(&sid, ext)| (sid, ext.data_revision))
+            .collect();
+        if st.cross_sheet_revs == new_revs {
+            st.cross_sheets = snap;
+            return false;
+        }
+        st.cross_sheets = snap;
+        st.cross_sheet_revs = new_revs.clone();
+        st.values.clear();
+        st.all_agg_cache.clear();
+        st.running_sum_cache.clear();
+        st.cross_sheet_eval_caches
+            .retain(|(sid, rev), _| new_revs.get(sid) == Some(rev));
+        st.cross_all_agg_cache
+            .retain(|(_, sid, _, _, rev), _| new_revs.get(sid) == Some(rev));
+        st.cross_lookup_indexes
+            .retain(|(sid, _, _, rev), _| new_revs.get(sid) == Some(rev));
+        true
     }
 
     pub fn rebuild_schema(&self, doc: &Document) {
@@ -1511,10 +1569,18 @@ fn eval_expr(
         CompiledExpr::Text(s) => EvalValue::Text(s.clone()),
         CompiledExpr::Boolean(b) => EvalValue::Boolean(*b),
         CompiledExpr::Error(e) => EvalValue::Error(*e),
-        CompiledExpr::AllUnresolved | CompiledExpr::SameParentUnresolved => {
-            EvalValue::Error(FormulaError::Ref)
-        }
+        CompiledExpr::AllUnresolved
+        | CompiledExpr::AllCrossSheetUnresolved
+        | CompiledExpr::SameParentUnresolved => EvalValue::Error(FormulaError::Ref),
         CompiledExpr::Ref(r) => eval_field_ref(st, doc, scope, record_id, r, is_en, false, stack),
+        CompiledExpr::AllCrossSheet {
+            sheet_id,
+            target_type,
+            field_id,
+        } => match eval_cross_sheet_column(st, *sheet_id, *target_type, *field_id, is_en) {
+            Ok(list) => EvalValue::List(list),
+            Err(err) => EvalValue::Error(err),
+        },
         CompiledExpr::All {
             target_type,
             field_id,
@@ -2285,6 +2351,34 @@ fn eval_call(
                     }
                     return res;
                 }
+                if let CompiledExpr::AllCrossSheet {
+                    sheet_id,
+                    target_type,
+                    field_id,
+                } = &args[0]
+                {
+                    let Some(rev) = st.cross_sheets.get(sheet_id).map(|e| e.data_revision) else {
+                        return EvalValue::Error(FormulaError::Ref);
+                    };
+                    let key = (func, *sheet_id, *target_type, *field_id, rev);
+                    if let Some(cached) = st.cross_all_agg_cache.get(&key) {
+                        return cached.clone();
+                    }
+                    let res = match eval_cross_sheet_column(
+                        st,
+                        *sheet_id,
+                        *target_type,
+                        *field_id,
+                        is_en,
+                    ) {
+                        Ok(items) => eval_agg(func, &items),
+                        Err(e) => EvalValue::Error(e),
+                    };
+                    if !matches!(res, EvalValue::Error(FormulaError::Cycle)) {
+                        st.cross_all_agg_cache.insert(key, res.clone());
+                    }
+                    return res;
+                }
             }
             let mut items = Vec::new();
             for a in args {
@@ -2701,6 +2795,120 @@ fn all_expr_ids(expr: &CompiledExpr) -> Option<(TypeId, FieldId)> {
     }
 }
 
+fn all_cross_sheet_ids(expr: &CompiledExpr) -> Option<(SheetId, TypeId, FieldId)> {
+    match expr {
+        CompiledExpr::AllCrossSheet {
+            sheet_id,
+            target_type,
+            field_id,
+        } => Some((*sheet_id, *target_type, *field_id)),
+        _ => None,
+    }
+}
+
+fn ensure_cross_sheet_eval_cache(
+    st: &mut EvalCacheState,
+    sheet_id: SheetId,
+) -> Result<(Arc<Document>, u64, Arc<EvalCache>), FormulaError> {
+    let Some(ext) = st.cross_sheets.get(&sheet_id) else {
+        return Err(FormulaError::Ref);
+    };
+    let doc = Arc::clone(&ext.doc);
+    let rev = ext.data_revision;
+    if let Some(cache) = st.cross_sheet_eval_caches.get(&(sheet_id, rev)) {
+        return Ok((doc, rev, Arc::clone(cache)));
+    }
+    let cache = Arc::new(EvalCache::new(&doc));
+    cache.set_cross_sheets(Arc::clone(&st.cross_sheets));
+    st.cross_sheet_eval_caches
+        .insert((sheet_id, rev), Arc::clone(&cache));
+    Ok((doc, rev, cache))
+}
+
+fn eval_cross_sheet_column(
+    st: &mut EvalCacheState,
+    sheet_id: SheetId,
+    target_type: TypeId,
+    field_id: FieldId,
+    is_en: bool,
+) -> Result<Vec<EvalValue>, FormulaError> {
+    let depth = CROSS_SHEET_EVAL_DEPTH.with(Cell::get);
+    if depth >= MAX_CROSS_SHEET_EVAL_DEPTH {
+        return Err(FormulaError::Cycle);
+    }
+    let (ext_doc, _rev, ext_cache) = ensure_cross_sheet_eval_cache(st, sheet_id)?;
+    if ext_doc
+        .schema
+        .type_def(target_type)
+        .and_then(|td| td.field(field_id))
+        .is_none()
+    {
+        return Err(FormulaError::Ref);
+    }
+    let mut rids = Vec::new();
+    for &root_id in &ext_doc.root_records {
+        collect_all_records_of_type_phys(&ext_doc, root_id, target_type, &mut rids);
+    }
+    CROSS_SHEET_EVAL_DEPTH.with(|c| c.set(depth + 1));
+    let mut out = Vec::with_capacity(rids.len());
+    for rid in rids {
+        out.push(ext_cache.eval_cell(
+            &ext_doc,
+            &AllRecordsScope,
+            CellAddress::new(rid, field_id),
+            is_en,
+        ));
+    }
+    CROSS_SHEET_EVAL_DEPTH.with(|c| c.set(depth));
+    Ok(out)
+}
+
+fn ensure_cross_lookup_index(
+    st: &mut EvalCacheState,
+    sheet_id: SheetId,
+    target_type: TypeId,
+    key_field: FieldId,
+    is_en: bool,
+) -> Result<(Arc<Document>, u64, Arc<EvalCache>), FormulaError> {
+    let depth = CROSS_SHEET_EVAL_DEPTH.with(Cell::get);
+    if depth >= MAX_CROSS_SHEET_EVAL_DEPTH {
+        return Err(FormulaError::Cycle);
+    }
+    let (ext_doc, rev, ext_cache) = ensure_cross_sheet_eval_cache(st, sheet_id)?;
+    if ext_doc
+        .schema
+        .type_def(target_type)
+        .and_then(|td| td.field(key_field))
+        .is_none()
+    {
+        return Err(FormulaError::Ref);
+    }
+    let idx_key = (sheet_id, target_type, key_field, rev);
+    st.cross_lookup_indexes.entry(idx_key).or_insert_with(|| {
+        let mut rids = Vec::new();
+        for &root_id in &ext_doc.root_records {
+            collect_all_records_of_type_phys(&ext_doc, root_id, target_type, &mut rids);
+        }
+        let mut by_key: HashMap<LookupKey, Vec<RecordId>> =
+            HashMap::with_capacity(rids.len().min(4096));
+        CROSS_SHEET_EVAL_DEPTH.with(|c| c.set(depth + 1));
+        for rid in rids {
+            let v = ext_cache.eval_cell(
+                &ext_doc,
+                &AllRecordsScope,
+                CellAddress::new(rid, key_field),
+                is_en,
+            );
+            if let Some(k) = v.to_lookup_key() {
+                by_key.entry(k).or_default().push(rid);
+            }
+        }
+        CROSS_SHEET_EVAL_DEPTH.with(|c| c.set(depth));
+        CrossLookupIndex { by_key }
+    });
+    Ok((ext_doc, rev, ext_cache))
+}
+
 fn exact_eq_key(crit: &EvalValue) -> Option<LookupKey> {
     match crit {
         EvalValue::Text(s) => {
@@ -2993,6 +3201,55 @@ fn eval_lookup(
     is_en: bool,
     stack: &mut Vec<CellAddress>,
 ) -> EvalValue {
+    // Fast path O(1) para `BUSCAR(valor; TUDO(OutraAba!Bloco[Chave]); TUDO(OutraAba!Bloco[Res]))` (`T42`).
+    if let (Some((key_sid, key_tid, key_fid)), Some((res_sid, res_tid, res_fid))) =
+        (all_cross_sheet_ids(&args[1]), all_cross_sheet_ids(&args[2]))
+    {
+        if key_sid == res_sid && key_tid == res_tid {
+            let needle = eval_expr(st, doc, scope, record_id, &args[0], is_en, stack);
+            if let EvalValue::Error(e) = needle {
+                return EvalValue::Error(e);
+            }
+            let (ext_doc, rev, ext_cache) =
+                match ensure_cross_lookup_index(st, key_sid, key_tid, key_fid, is_en) {
+                    Ok(v) => v,
+                    Err(e) => return EvalValue::Error(e),
+                };
+            if ext_doc
+                .schema
+                .type_def(res_tid)
+                .and_then(|td| td.field(res_fid))
+                .is_none()
+            {
+                return EvalValue::Error(FormulaError::Ref);
+            }
+            let Some(lk) = needle.to_lookup_key() else {
+                return EvalValue::Error(FormulaError::NotFound);
+            };
+            let target_rid_opt = st
+                .cross_lookup_indexes
+                .get(&(key_sid, key_tid, key_fid, rev))
+                .and_then(|idx| idx.by_key.get(&lk))
+                .and_then(|v| v.first().copied());
+            if let Some(target_rid) = target_rid_opt {
+                let depth = CROSS_SHEET_EVAL_DEPTH.with(Cell::get);
+                if depth >= MAX_CROSS_SHEET_EVAL_DEPTH {
+                    return EvalValue::Error(FormulaError::Cycle);
+                }
+                CROSS_SHEET_EVAL_DEPTH.with(|c| c.set(depth + 1));
+                let val = ext_cache.eval_cell(
+                    &ext_doc,
+                    &AllRecordsScope,
+                    CellAddress::new(target_rid, res_fid),
+                    is_en,
+                );
+                CROSS_SHEET_EVAL_DEPTH.with(|c| c.set(depth));
+                return val;
+            }
+            return EvalValue::Error(FormulaError::NotFound);
+        }
+    }
+
     // Fast path O(1) quando ambas as colunas usam `TUDO(...)` (F28) com índice delta (`[E02]`).
     if let (Some((key_tid, key_fid)), Some((res_tid, res_fid))) =
         (all_expr_ids(&args[1]), all_expr_ids(&args[2]))

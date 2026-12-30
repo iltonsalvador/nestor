@@ -883,7 +883,7 @@ pub(super) fn draw_context_menu(ctx: &egui::Context, app: &mut EditorApp, pal: &
     }
 }
 
-pub(super) const THEME_COLOR_RGBS: [[[u8; 3]; 10]; 6] = [
+pub(crate) const THEME_COLOR_RGBS: [[[u8; 3]; 10]; 6] = [
     [
         [255, 255, 255],
         [0, 0, 0],
@@ -958,7 +958,7 @@ pub(super) const THEME_COLOR_RGBS: [[[u8; 3]; 10]; 6] = [
     ],
 ];
 
-pub(super) const STANDARD_COLOR_RGBS: [[u8; 3]; 10] = [
+pub(crate) const STANDARD_COLOR_RGBS: [[u8; 3]; 10] = [
     [192, 0, 0],
     [255, 0, 0],
     [255, 192, 0],

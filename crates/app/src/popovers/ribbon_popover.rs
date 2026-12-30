@@ -246,8 +246,16 @@ pub(super) fn draw_ribbon_popover(ctx: &egui::Context, app: &mut EditorApp, pal:
                     )
                     .1
                     {
-                        app.export_json_dialog(false);
+                        app.export_json_dialog(false, false);
                         keep_open = false;
+                    }
+                    if app.sheets.len() > 1 {
+                        let all_lbl =
+                            format!("{} ({})", t.ribbon.exp_json_all, t.tabs.scope_all_sheets);
+                        if menu_item(ui, MenuItem::new(&all_lbl).icon(Icon::ExportSheet), pal).1 {
+                            app.export_json_dialog(false, true);
+                            keep_open = false;
+                        }
                     }
                     if menu_item(
                         ui,
@@ -256,7 +264,7 @@ pub(super) fn draw_ribbon_popover(ctx: &egui::Context, app: &mut EditorApp, pal:
                     )
                     .1
                     {
-                        app.export_json_dialog(true);
+                        app.export_json_dialog(true, false);
                         keep_open = false;
                     }
                     if menu_item(
@@ -667,6 +675,17 @@ pub(super) fn draw_ribbon_popover(ctx: &egui::Context, app: &mut EditorApp, pal:
                     menu_separator(ui, pal);
                     if menu_item(
                         ui,
+                        MenuItem::new(&t.dashboard.more_browser_settings).icon(Icon::Globe),
+                        pal,
+                    )
+                    .1
+                    {
+                        app.open_dashboard_browser_settings();
+                        keep_open = false;
+                    }
+                    menu_separator(ui, pal);
+                    if menu_item(
+                        ui,
                         MenuItem::new(&t.ribbon.more_about)
                             .icon(Icon::QuestionMark)
                             .shortcut("F1"),
@@ -1068,11 +1087,11 @@ pub(super) fn draw_format_catalog_menu(
                 }
             }
 
-            // 7. Meus formatos (R110) + Personalizado… (R107)
-            if !app.document.schema.custom_formats.is_empty() {
+            // 7. Meus formatos (R110) + Personalizado… (R107, arquivo-level T02)
+            if !app.workbook_custom_formats.is_empty() {
                 menu_separator(ui, pal);
                 menu_section_label(ui, &t.ribbon.sec_my_formats, pal);
-                let saved = app.document.schema.custom_formats.clone();
+                let saved = app.workbook_custom_formats.clone();
                 for cf in saved {
                     let pv = apply_custom_format(&sample_num, &cf.canonical, loc).text;
                     if menu_item(

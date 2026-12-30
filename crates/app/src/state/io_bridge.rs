@@ -24,7 +24,15 @@ impl EditorApp {
         target_block: &str,
         cfg: &nestor_import_export::ImportProfileConfig,
     ) {
-        let Ok(config_json) = serde_json::to_string(cfg) else {
+        let mut cfg_enriched = cfg.clone();
+        cfg_enriched.version = cfg_enriched.version.max(2);
+        if cfg_enriched.target_sheet_uuid.is_none() {
+            cfg_enriched.target_sheet_uuid = Some(self.active_sheet_id.0.to_string());
+        }
+        if cfg_enriched.target_sheet_name.is_none() {
+            cfg_enriched.target_sheet_name = Some(self.active_sheet_name().to_string());
+        }
+        let Ok(config_json) = serde_json::to_string(&cfg_enriched) else {
             return;
         };
         let secs = std::time::SystemTime::now()
@@ -34,27 +42,31 @@ impl EditorApp {
         let now_str = format!("unix:{secs}");
         self.cancel_background_view_rebuild();
         let trimmed = name.trim().to_string();
-        let profiles = &mut std::sync::Arc::make_mut(&mut self.document).import_profiles;
+        let active_sid = self.active_sheet_id;
+        let profiles = &mut self.workbook_import_profiles;
         if let Some(existing) = profiles
             .iter_mut()
             .find(|p| p.name.eq_ignore_ascii_case(&trimmed))
         {
+            existing.sheet_id = Some(active_sid);
             existing.target_block = target_block.to_string();
             existing.updated_at = now_str;
-            existing.format_version = cfg.version;
+            existing.format_version = cfg_enriched.version;
             existing.config_json = config_json;
         } else {
             profiles.push(nestor_core::ImportProfileRecord {
                 id: format!("prof-{}-{secs}", RecordId::new().0),
                 name: trimmed,
                 kind: "importacao".to_string(),
+                sheet_id: Some(active_sid),
                 target_block: target_block.to_string(),
                 created_at: now_str.clone(),
                 updated_at: now_str,
-                format_version: cfg.version,
+                format_version: cfg_enriched.version,
                 config_json,
             });
         }
+        self.view_dirty = true;
     }
 
     pub(crate) fn apply_excel_merge(
@@ -75,23 +87,21 @@ impl EditorApp {
             .map(|t| t.name.clone())
             .unwrap_or_default();
         self.cancel_background_view_rebuild();
-        std::sync::Arc::make_mut(&mut self.document)
-            .import_history
-            .insert(
-                0,
-                nestor_import_export::make_import_history_entry(
-                    source_path,
-                    "mesclar",
-                    vec![block_name],
-                    outcome.inserted,
-                    outcome.updated,
-                    outcome.deleted,
-                    outcome.ignored,
-                    outcome.error_count,
-                    profile_used,
-                    backup_path,
-                ),
-            );
+        let mut hist_entry = nestor_import_export::make_import_history_entry(
+            source_path,
+            "mesclar",
+            vec![block_name],
+            outcome.inserted,
+            outcome.updated,
+            outcome.deleted,
+            outcome.ignored,
+            outcome.error_count,
+            profile_used,
+            backup_path,
+        );
+        hist_entry.sheet_id = Some(self.active_sheet_id);
+        hist_entry.sheet_name = Some(self.active_sheet_name().to_string());
+        self.workbook_import_history.insert(0, hist_entry);
         if !outcome.operations.is_empty() {
             self.apply_op(Operation::Batch(outcome.operations), &lbl);
         }
@@ -269,13 +279,12 @@ impl EditorApp {
     }
 
     pub fn sync_address_bar_from_cell(&mut self, addr: CellAddress) {
-        let loc = self.formula_locale();
         self.address_bar_buffer = if let Some(ov) = self.document.cell_overrides.get(&addr) {
             match ov {
                 CellOverride::Literal(v) => self.format_cell_for_edit(addr, v),
                 CellOverride::Formula(canon) => {
                     if let Some(rec) = self.document.record(addr.record_id) {
-                        canonical_to_display(canon, rec.type_id, &self.document.schema, loc)
+                        self.display_formula_canonical(canon, rec.type_id, &self.document.schema)
                     } else {
                         canon.clone()
                     }
@@ -283,7 +292,7 @@ impl EditorApp {
             }
         } else if let Some((tid, field)) = self.document.schema.find_field(addr.field_id) {
             if let Some(canon) = &field.formula {
-                canonical_to_display(canon, tid, &self.document.schema, loc)
+                self.display_formula_canonical(canon, tid, &self.document.schema)
             } else {
                 let val = self.document.cell_value(addr).clone();
                 self.format_cell_for_edit(addr, &val)
@@ -297,12 +306,23 @@ impl EditorApp {
 
     pub fn apply_op(&mut self, op: Operation, label: &str) {
         self.cancel_background_view_rebuild();
-        let op_for_oplog = self.current_path.as_ref().map(|_| op.clone());
-        match self
-            .history
-            .apply(std::sync::Arc::make_mut(&mut self.document), op, label)
-        {
-            Ok(inv) => {
+        let active_sid = self.active_sheet_id;
+        let old_root_name = self.active_root_block_name_owned();
+        match self.history.apply_sheet_op_direct(
+            active_sid,
+            std::sync::Arc::make_mut(&mut self.document),
+            op,
+            label,
+        ) {
+            Ok((inv, effect)) => {
+                self.bump_active_sheet_data_revision();
+                if inv.schema_changed {
+                    self.sync_active_tab_name_if_root_renamed(old_root_name.as_deref());
+                }
+                if inv.schema_changed || inv.full_rebuild {
+                    self.sync_workbook_cross_sheet_deps();
+                    let _ = self.sync_active_sheet_cross_sheets(false);
+                }
                 self.view_cache.eval_cache.refresh_volatiles();
                 let report = self
                     .view_cache
@@ -317,7 +337,9 @@ impl EditorApp {
                 self.formula_errors_dirty = true;
                 self.formatted_cell_cache.invalidate_on_change(&inv);
                 self.doc_revision = self.doc_revision.wrapping_add(1);
-                self.error_banner = None;
+                if !self.recovery_error_active {
+                    self.error_banner = None;
+                }
                 self.status_message = label.to_string();
                 if let Some(GridTarget::Cell(addr)) = self.active_target {
                     if self.document.record(addr.record_id).is_some() {
@@ -328,8 +350,8 @@ impl EditorApp {
                 }
                 self.update_quick_summary();
                 self.maybe_refresh_lock_heartbeat();
-                if let Some(op_delta) = op_for_oplog {
-                    self.append_recovery_oplog_async(op_delta);
+                if self.current_path.is_some() {
+                    self.append_recovery_effect_async(effect);
                 }
             }
             Err(e) => {
@@ -341,75 +363,299 @@ impl EditorApp {
     pub fn undo(&mut self) {
         self.cancel_background_view_rebuild();
         self.edit_session = None;
+        self.tab_rename = None;
         self.undo_toast = None;
-        match self
+        let Some(target) = self.history.peek_undo_target() else {
+            return;
+        };
+        let prev_label = self
             .history
-            .undo(std::sync::Arc::make_mut(&mut self.document))
-        {
-            Ok(Some(inv)) => {
-                let report = self
-                    .view_cache
-                    .apply_invalidation(&self.document, &self.view, &inv);
-                self.layout.apply_invalidation(
-                    &self.document,
-                    &self.view,
-                    &self.view_cache,
-                    &inv,
-                    &report,
-                );
-                self.formula_errors_dirty = true;
-                self.formatted_cell_cache.invalidate_on_change(&inv);
-                self.doc_revision = self.doc_revision.wrapping_add(1);
-                self.status_message = self.t().messages.undone.clone();
-                self.error_banner = None;
-                if let Some(GridTarget::Cell(addr)) = self.active_target {
-                    if self.document.record(addr.record_id).is_some() {
-                        self.sync_address_bar_from_cell(addr);
-                    } else {
-                        self.select_first_cell();
-                    }
+            .next_undo_label()
+            .unwrap_or(&self.t().messages.undone)
+            .to_string();
+        match target {
+            WorkbookStepTarget::Sheet(target_sheet) => {
+                let switched = target_sheet != self.active_sheet_id;
+                if switched {
+                    self.switch_to_sheet_unchecked(target_sheet);
                 }
-                self.update_quick_summary();
+                let old_root_name = self.active_root_block_name_owned();
+                match self
+                    .history
+                    .undo_sheet_direct(target_sheet, std::sync::Arc::make_mut(&mut self.document))
+                {
+                    Ok(Some((inv, effect))) => {
+                        self.bump_active_sheet_data_revision();
+                        if inv.schema_changed {
+                            self.sync_active_tab_name_if_root_renamed(old_root_name.as_deref());
+                        }
+                        if inv.schema_changed || inv.full_rebuild {
+                            self.sync_workbook_cross_sheet_deps();
+                            let _ = self.sync_active_sheet_cross_sheets(false);
+                        }
+                        let report =
+                            self.view_cache
+                                .apply_invalidation(&self.document, &self.view, &inv);
+                        self.layout.apply_invalidation(
+                            &self.document,
+                            &self.view,
+                            &self.view_cache,
+                            &inv,
+                            &report,
+                        );
+                        self.formula_errors_dirty = true;
+                        self.formatted_cell_cache.invalidate_on_change(&inv);
+                        self.doc_revision = self.doc_revision.wrapping_add(1);
+                        self.status_message = if switched {
+                            fmt2(
+                                &self.t().tabs.undone_in_sheet,
+                                self.active_sheet_name(),
+                                &prev_label,
+                            )
+                        } else {
+                            self.t().messages.undone.clone()
+                        };
+                        if !self.recovery_error_active {
+                            self.error_banner = None;
+                        }
+                        if let Some(GridTarget::Cell(addr)) = self.active_target {
+                            if self.document.record(addr.record_id).is_some() {
+                                self.sync_address_bar_from_cell(addr);
+                            } else {
+                                self.select_first_cell();
+                            }
+                        }
+                        self.update_quick_summary();
+                        self.maybe_refresh_lock_heartbeat();
+                        if self.current_path.is_some() {
+                            self.append_recovery_effect_async(effect);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => self.error_banner = Some(self.format_op_error(&e)),
+                }
             }
-            Ok(None) => {}
-            Err(e) => self.error_banner = Some(self.format_op_error(&e)),
+            WorkbookStepTarget::MultiSheet(sheet_ids) => {
+                let primary = sheet_ids.last().copied().unwrap_or(self.active_sheet_id);
+                let switched = primary != self.active_sheet_id;
+                if switched {
+                    self.switch_to_sheet_unchecked(primary);
+                }
+                let active_id = self.active_sheet_id;
+                let needed: HashSet<SheetId> = sheet_ids.into_iter().collect();
+                for &sid in &needed {
+                    let _ = self.ensure_sheet_loaded(sid);
+                }
+                let res = {
+                    let mut docs: HashMap<SheetId, &mut Document> =
+                        HashMap::with_capacity(needed.len());
+                    if needed.contains(&active_id) {
+                        docs.insert(active_id, std::sync::Arc::make_mut(&mut self.document));
+                    }
+                    for slot in &mut self.sheets {
+                        let sid = slot.meta.id;
+                        if sid != active_id && needed.contains(&sid) {
+                            if let Some(parked) = slot.parked.as_mut() {
+                                if let Some(arc_doc) = parked.doc_mut() {
+                                    docs.insert(sid, std::sync::Arc::make_mut(arc_doc));
+                                }
+                            }
+                        }
+                    }
+                    self.history.undo_multi_sheet_direct(&mut docs)
+                };
+                match res {
+                    Ok(Some((invalidations, effect))) => {
+                        let status = if switched {
+                            fmt2(
+                                &self.t().tabs.undone_in_sheet,
+                                self.active_sheet_name(),
+                                &prev_label,
+                            )
+                        } else {
+                            self.t().messages.undone.clone()
+                        };
+                        self.finish_multi_sheet_mutation(&invalidations, &status, effect);
+                    }
+                    Ok(None) => {}
+                    Err(e) => self.error_banner = Some(self.format_op_error(&e)),
+                }
+            }
+            WorkbookStepTarget::Meta => {
+                let mut active_id = self.active_sheet_id;
+                let mut metas: Vec<SheetMeta> =
+                    self.sheets.iter().map(|s| s.meta.clone()).collect();
+                match self.history.undo_meta_light(
+                    &mut active_id,
+                    &mut metas,
+                    &mut self.workbook_custom_formats,
+                ) {
+                    Ok(Some((outcome, effect))) => {
+                        self.apply_meta_outcome(outcome);
+                        self.doc_revision = self.doc_revision.wrapping_add(1);
+                        self.status_message = self.t().messages.undone.clone();
+                        if !self.recovery_error_active {
+                            self.error_banner = None;
+                        }
+                        self.maybe_refresh_lock_heartbeat();
+                        if self.current_path.is_some() {
+                            self.append_recovery_effect_async(effect);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => self.error_banner = Some(self.format_op_error(&e)),
+                }
+            }
         }
     }
 
     pub fn redo(&mut self) {
         self.cancel_background_view_rebuild();
         self.edit_session = None;
-        match self
+        self.tab_rename = None;
+        let Some(target) = self.history.peek_redo_target() else {
+            return;
+        };
+        let next_label = self
             .history
-            .redo(std::sync::Arc::make_mut(&mut self.document))
-        {
-            Ok(Some(inv)) => {
-                let report = self
-                    .view_cache
-                    .apply_invalidation(&self.document, &self.view, &inv);
-                self.layout.apply_invalidation(
-                    &self.document,
-                    &self.view,
-                    &self.view_cache,
-                    &inv,
-                    &report,
-                );
-                self.formula_errors_dirty = true;
-                self.formatted_cell_cache.invalidate_on_change(&inv);
-                self.doc_revision = self.doc_revision.wrapping_add(1);
-                self.status_message = self.t().messages.redone.clone();
-                self.error_banner = None;
-                if let Some(GridTarget::Cell(addr)) = self.active_target {
-                    if self.document.record(addr.record_id).is_some() {
-                        self.sync_address_bar_from_cell(addr);
-                    } else {
-                        self.select_first_cell();
-                    }
+            .next_redo_label()
+            .unwrap_or(&self.t().messages.redone)
+            .to_string();
+        match target {
+            WorkbookStepTarget::Sheet(target_sheet) => {
+                let switched = target_sheet != self.active_sheet_id;
+                if switched {
+                    self.switch_to_sheet_unchecked(target_sheet);
                 }
-                self.update_quick_summary();
+                let old_root_name = self.active_root_block_name_owned();
+                match self
+                    .history
+                    .redo_sheet_direct(target_sheet, std::sync::Arc::make_mut(&mut self.document))
+                {
+                    Ok(Some((inv, effect))) => {
+                        self.bump_active_sheet_data_revision();
+                        if inv.schema_changed {
+                            self.sync_active_tab_name_if_root_renamed(old_root_name.as_deref());
+                        }
+                        if inv.schema_changed || inv.full_rebuild {
+                            self.sync_workbook_cross_sheet_deps();
+                            let _ = self.sync_active_sheet_cross_sheets(false);
+                        }
+                        let report =
+                            self.view_cache
+                                .apply_invalidation(&self.document, &self.view, &inv);
+                        self.layout.apply_invalidation(
+                            &self.document,
+                            &self.view,
+                            &self.view_cache,
+                            &inv,
+                            &report,
+                        );
+                        self.formula_errors_dirty = true;
+                        self.formatted_cell_cache.invalidate_on_change(&inv);
+                        self.doc_revision = self.doc_revision.wrapping_add(1);
+                        self.status_message = if switched {
+                            fmt2(
+                                &self.t().tabs.redone_in_sheet,
+                                self.active_sheet_name(),
+                                &next_label,
+                            )
+                        } else {
+                            self.t().messages.redone.clone()
+                        };
+                        if !self.recovery_error_active {
+                            self.error_banner = None;
+                        }
+                        if let Some(GridTarget::Cell(addr)) = self.active_target {
+                            if self.document.record(addr.record_id).is_some() {
+                                self.sync_address_bar_from_cell(addr);
+                            } else {
+                                self.select_first_cell();
+                            }
+                        }
+                        self.update_quick_summary();
+                        self.maybe_refresh_lock_heartbeat();
+                        if self.current_path.is_some() {
+                            self.append_recovery_effect_async(effect);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => self.error_banner = Some(self.format_op_error(&e)),
+                }
             }
-            Ok(None) => {}
-            Err(e) => self.error_banner = Some(self.format_op_error(&e)),
+            WorkbookStepTarget::MultiSheet(sheet_ids) => {
+                let primary = sheet_ids.last().copied().unwrap_or(self.active_sheet_id);
+                let switched = primary != self.active_sheet_id;
+                if switched {
+                    self.switch_to_sheet_unchecked(primary);
+                }
+                let active_id = self.active_sheet_id;
+                let needed: HashSet<SheetId> = sheet_ids.into_iter().collect();
+                for &sid in &needed {
+                    let _ = self.ensure_sheet_loaded(sid);
+                }
+                let res = {
+                    let mut docs: HashMap<SheetId, &mut Document> =
+                        HashMap::with_capacity(needed.len());
+                    if needed.contains(&active_id) {
+                        docs.insert(active_id, std::sync::Arc::make_mut(&mut self.document));
+                    }
+                    for slot in &mut self.sheets {
+                        let sid = slot.meta.id;
+                        if sid != active_id && needed.contains(&sid) {
+                            if let Some(parked) = slot.parked.as_mut() {
+                                if let Some(arc_doc) = parked.doc_mut() {
+                                    docs.insert(sid, std::sync::Arc::make_mut(arc_doc));
+                                }
+                            }
+                        }
+                    }
+                    self.history.redo_multi_sheet_direct(&mut docs)
+                };
+                match res {
+                    Ok(Some((invalidations, effect))) => {
+                        let status = if switched {
+                            fmt2(
+                                &self.t().tabs.redone_in_sheet,
+                                self.active_sheet_name(),
+                                &next_label,
+                            )
+                        } else {
+                            self.t().messages.redone.clone()
+                        };
+                        self.finish_multi_sheet_mutation(&invalidations, &status, effect);
+                    }
+                    Ok(None) => {}
+                    Err(e) => self.error_banner = Some(self.format_op_error(&e)),
+                }
+            }
+            WorkbookStepTarget::Meta => {
+                let title = self.document.title.clone();
+                let mut active_id = self.active_sheet_id;
+                let mut metas: Vec<SheetMeta> =
+                    self.sheets.iter().map(|s| s.meta.clone()).collect();
+                match self.history.redo_meta_light(
+                    &title,
+                    &mut active_id,
+                    &mut metas,
+                    &mut self.workbook_custom_formats,
+                ) {
+                    Ok(Some((outcome, effect))) => {
+                        self.apply_meta_outcome(outcome);
+                        self.doc_revision = self.doc_revision.wrapping_add(1);
+                        self.status_message = self.t().messages.redone.clone();
+                        if !self.recovery_error_active {
+                            self.error_banner = None;
+                        }
+                        self.maybe_refresh_lock_heartbeat();
+                        if self.current_path.is_some() {
+                            self.append_recovery_effect_async(effect);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => self.error_banner = Some(self.format_op_error(&e)),
+                }
+            }
         }
     }
 
@@ -453,6 +699,7 @@ impl EditorApp {
             self.status_message.clone()
         };
         self.view_rebuild_generation = self.view_rebuild_generation.wrapping_add(1);
+        let sheet_id = self.active_sheet_id;
         let generation = self.view_rebuild_generation;
         let doc_revision = self.doc_revision;
         let doc_snap = std::sync::Arc::clone(&self.document);
@@ -479,6 +726,7 @@ impl EditorApp {
                     &cancel_bg,
                 )
                 .map(|new_layout| BackgroundViewRebuildResult {
+                    sheet_id,
                     generation,
                     doc_revision,
                     view_cache: new_cache,
@@ -514,26 +762,19 @@ impl EditorApp {
         self.flush_background_tasks();
         self.release_current_lock();
         let t = self.t();
-        self.document = std::sync::Arc::new(Document::new_empty_with_root(
-            &t.app.untitled,
-            &t.schema_defaults.root_type_name,
-        ));
+        let empty_doc =
+            Document::new_empty_with_root(&t.app.untitled, &t.schema_defaults.root_type_name);
         self.history.clear();
         self.doc_identity = None;
-        self.oplog_seq = 0;
+        self.recovery_error_active = false;
         self.last_lock_heartbeat = None;
         self.pending_auto_infer_columns.clear();
         self.internal_clipboard = None;
-        self.view = ViewState::new();
         self.current_path = None;
         self.sync_warning = None;
         self.edit_session = None;
         self.view_dirty = false;
-        self.active_level_filter = None;
-        self.scroll_x = 0.0;
-        self.scroll_y = 0.0;
-        self.rebuild_view_and_layout();
-        self.select_first_cell();
+        self.replace_with_single_document(empty_doc, ViewState::new());
         self.status_message = self.t().messages.new_doc_created.clone();
         self.error_banner = None;
     }
@@ -602,7 +843,7 @@ impl EditorApp {
             let (tx, rx) = std::sync::mpsc::channel();
             let join = std::thread::spawn(move || {
                 let store = SqliteStore::new();
-                let res = store.load(&path_bg);
+                let res = store.load_lazy(&path_bg);
                 let identity = res
                     .as_ref()
                     .ok()
@@ -620,7 +861,7 @@ impl EditorApp {
             return;
         }
 
-        let res = self.store.load(&path);
+        let res = self.store.load_lazy(&path);
         let identity = res
             .as_ref()
             .ok()
@@ -643,35 +884,40 @@ impl EditorApp {
             result,
         } = loaded;
         match result {
-            Ok((doc, view)) => {
+            Ok((wb, views)) => {
                 let t0 = std::time::Instant::now();
                 self.release_current_lock();
                 self.doc_lock = Some(lock);
                 self.last_lock_heartbeat = Some(std::time::Instant::now());
                 self.doc_identity = identity;
-                self.oplog_seq = 0;
+                self.recovery_error_active = false;
                 self.sync_warning = detect_sync_or_network_path(&path);
-                self.document = std::sync::Arc::new(doc);
-                self.view = view;
                 self.history.clear();
                 self.pending_auto_infer_columns.clear();
                 self.internal_clipboard = None;
                 self.view_dirty = false;
                 self.current_path = Some(path.clone());
                 self.edit_session = None;
-                self.scroll_x = 0.0;
-                self.scroll_y = 0.0;
                 self.session_state.record_recent_file(&path);
                 self.save_session_state();
-                self.rebuild_view_and_layout();
-                self.select_first_cell();
+                let discarded_dashboards = wb.discarded_dashboards.clone();
+                self.install_lazy_workbook(wb, views);
                 tracing::info!(
                     layout_ms = t0.elapsed().as_millis() as u64,
+                    sheets = self.sheets.len(),
                     records = self.document.total_records(),
-                    "applied opened document to UI"
+                    "applied opened v7 workbook to UI"
                 );
                 self.status_message = fmt1(&self.t().messages.opened_path, path.display());
-                self.error_banner = None;
+                if discarded_dashboards.is_empty() {
+                    self.error_banner = None;
+                } else {
+                    let sheets_list = discarded_dashboards.join(", ");
+                    self.error_banner = Some(fmt1(
+                        &self.t().messages.legacy_dashboards_discarded,
+                        sheets_list,
+                    ));
+                }
                 if has_recovery {
                     self.dialog = Some(ActiveDialog::RecoveryPrompt { path });
                 }
@@ -702,15 +948,26 @@ impl EditorApp {
         is_save_as: bool,
     ) {
         self.flush_background_tasks();
-        let doc_snap = std::sync::Arc::clone(&self.document);
-        let view_snap = self.view.clone();
+        let wb_snap = self.snapshot_workbook_arc();
         let revision = self.doc_revision;
         let history_pos = self.history.position();
         let path_bg = path.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let join = std::thread::spawn(move || {
             let store = SqliteStore::new();
-            let res = match store.save(&path_bg, &doc_snap, &view_snap) {
+            let unloaded_ids = wb_snap.unloaded_sheet_ids.clone();
+            let src_opt = wb_snap.source_path.clone();
+            let (wb, views) = wb_snap.into_workbook_and_views();
+            let save_res = if !unloaded_ids.is_empty() {
+                if let Some(src) = src_opt.as_deref() {
+                    store.save_preserving_unloaded(src, &path_bg, &wb, &views, &unloaded_ids)
+                } else {
+                    store.save(&path_bg, &wb, &views)
+                }
+            } else {
+                store.save(&path_bg, &wb, &views)
+            };
+            let res = match save_res {
                 Ok(()) => Ok(store.clear_recovery(&path_bg).err()),
                 Err(e) => Err(e),
             };
@@ -780,7 +1037,9 @@ impl EditorApp {
     #[cfg(test)]
     #[must_use]
     pub fn recovery_in_flight(&self) -> bool {
-        self.background_recovery.is_some()
+        self.background_recovery
+            .as_ref()
+            .is_some_and(|w| w.in_flight.load(std::sync::atomic::Ordering::Acquire) > 0)
     }
 
     #[must_use]
@@ -797,7 +1056,10 @@ impl EditorApp {
     pub fn has_background_tasks(&self) -> bool {
         self.background_save.is_some()
             || self.background_open.is_some()
-            || self.background_recovery.is_some()
+            || self
+                .background_recovery
+                .as_ref()
+                .is_some_and(|w| w.in_flight.load(std::sync::atomic::Ordering::Acquire) > 0)
             || self.background_view_rebuild.is_some()
             || self.background_quick_summary.is_some()
             || self.system_font_rx.is_some()
@@ -818,7 +1080,7 @@ impl EditorApp {
                     self.save_session_state();
                 }
                 self.doc_identity = res.saved_identity;
-                self.oplog_seq = 0;
+                self.recovery_error_active = false;
                 if self.doc_revision == res.revision && self.history.position() == res.history_pos {
                     self.history.mark_saved();
                     self.view_dirty = false;
@@ -868,22 +1130,7 @@ impl EditorApp {
                 }
             }
         }
-        if let Some(handle) = self.background_recovery.take() {
-            match handle.rx.try_recv() {
-                Ok(res) => {
-                    let _ = handle.join.join();
-                    if let Err(e) = res {
-                        self.error_banner = Some(self.format_store_error(&e));
-                    }
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    self.background_recovery = Some(handle);
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    let _ = handle.join.join();
-                }
-            }
-        }
+        self.drain_recovery_statuses();
     }
 
     pub fn poll_background_tasks(&mut self) {
@@ -911,7 +1158,8 @@ impl EditorApp {
                 Ok(maybe_res) => {
                     let _ = handle.join.join();
                     if let Some(res) = maybe_res {
-                        if res.generation == self.quick_summary_generation
+                        if res.sheet_id == self.active_sheet_id
+                            && res.generation == self.quick_summary_generation
                             && res.doc_revision == self.doc_revision
                         {
                             self.quick_summary = res.quick_summary;
@@ -929,7 +1177,10 @@ impl EditorApp {
     }
 
     fn apply_background_view_rebuild(&mut self, res: BackgroundViewRebuildResult) {
-        if res.generation == self.view_rebuild_generation && res.doc_revision == self.doc_revision {
+        if res.sheet_id == self.active_sheet_id
+            && res.generation == self.view_rebuild_generation
+            && res.doc_revision == self.doc_revision
+        {
             self.view_cache = res.view_cache;
             self.layout = res.layout;
             self.formatted_cell_cache.clear();
@@ -953,13 +1204,13 @@ impl EditorApp {
                 self.apply_background_save_result(res);
             }
         }
-        if let Some(handle) = self.background_recovery.take() {
-            let received = handle.rx.recv().ok();
-            let _ = handle.join.join();
-            if let Some(Err(e)) = received {
-                self.error_banner = Some(self.format_store_error(&e));
+        if let Some(worker) = &self.background_recovery {
+            let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+            if worker.tx.send(RecoveryCommand::Flush(ack_tx)).is_ok() {
+                let _ = ack_rx.recv();
             }
         }
+        self.drain_recovery_statuses();
         if let Some(handle) = self.background_view_rebuild.take() {
             let received = handle.rx.recv().ok().flatten();
             let _ = handle.join.join();
@@ -972,7 +1223,8 @@ impl EditorApp {
             let received = handle.rx.recv().ok().flatten();
             let _ = handle.join.join();
             if let Some(res) = received {
-                if res.generation == self.quick_summary_generation
+                if res.sheet_id == self.active_sheet_id
+                    && res.generation == self.quick_summary_generation
                     && res.doc_revision == self.doc_revision
                 {
                     self.quick_summary = res.quick_summary;
@@ -981,7 +1233,7 @@ impl EditorApp {
         }
     }
 
-    fn maybe_refresh_lock_heartbeat(&mut self) {
+    pub(super) fn maybe_refresh_lock_heartbeat(&mut self) {
         let Some(lock) = &self.doc_lock else {
             return;
         };
@@ -995,33 +1247,224 @@ impl EditorApp {
         }
     }
 
-    /// Anexa o delta da operação em `.recovery.oplog` ($O(\Delta)$, Onda 2 de M7) em thread dedicada.
-    fn append_recovery_oplog_async(&mut self, op: Operation) {
+    /// Encerramento limpo da janela (tanto após salvar quanto descartando alterações):
+    /// conclui qualquer salvamento pendente, interrompe a fila de recuperação pendente sem
+    /// deixar arquivos parciais, remove `.recovery`/`.recovery.oplog` e libera a trava `.lock`.
+    pub fn prepare_clean_shutdown(&mut self) {
+        self.close_dashboard_session();
+        self.cancel_background_view_rebuild();
+        self.cancel_background_quick_summary();
+        if let Some(handle) = self.background_open.take() {
+            let _ = handle.join.join();
+        }
+        if let Some(handle) = self.background_save.take() {
+            let received = handle.rx.recv().ok();
+            let _ = handle.join.join();
+            if let Some(res) = received {
+                self.apply_background_save_result(res);
+            }
+        }
+        if let Some(worker) = &self.background_recovery {
+            worker
+                .discard_pending
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        self.shutdown_recovery_worker();
+        if let Some(path) = self.current_path.clone() {
+            if let Err(err) = self.store.clear_recovery(&path) {
+                self.error_banner = Some(self.format_store_error(&err));
+            }
+        }
+        if let Some(lock) = self.doc_lock.take() {
+            lock.release();
+        }
+    }
+
+    pub(super) fn shutdown_recovery_worker(&mut self) {
+        if let Some(mut worker) = self.background_recovery.take() {
+            let join = worker.join.take();
+            drop(worker);
+            if let Some(handle) = join {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn drain_recovery_statuses(&mut self) {
+        let mut statuses = Vec::new();
+        if let Some(worker) = &self.background_recovery {
+            while let Ok(st) = worker.status_rx.try_recv() {
+                statuses.push(st);
+            }
+        }
+        for st in statuses {
+            match st {
+                RecoveryStatus::Ok => {
+                    if self.recovery_error_active {
+                        self.recovery_error_active = false;
+                        self.error_banner = None;
+                    }
+                }
+                RecoveryStatus::Error(e) => {
+                    self.recovery_error_active = true;
+                    self.error_banner = Some(self.format_store_error(&e));
+                }
+            }
+        }
+    }
+
+    fn ensure_recovery_worker(&mut self) -> &BackgroundRecoveryWorker {
+        if self.background_recovery.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel::<RecoveryCommand>();
+            let (status_tx, status_rx) = std::sync::mpsc::channel::<RecoveryStatus>();
+            let in_flight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let in_flight_bg = std::sync::Arc::clone(&in_flight);
+            let discard_pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let discard_bg = std::sync::Arc::clone(&discard_pending);
+            let join = std::thread::spawn(move || {
+                let store = SqliteStore::new();
+                let mut active_path: Option<PathBuf> = None;
+                let mut active_base: Option<nestor_store::DocumentIdentity> = None;
+                let mut active_oplog_anchor: Option<nestor_store::DocumentIdentity> = None;
+                let mut oplog_seq: u64 = 0;
+                let mut degraded = false;
+
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        RecoveryCommand::Append(payload) => {
+                            if discard_bg.load(std::sync::atomic::Ordering::Acquire) {
+                                in_flight_bg.fetch_sub(1, std::sync::atomic::Ordering::Release);
+                                continue;
+                            }
+                            let RecoveryAppendPayload {
+                                path,
+                                base_identity,
+                                effect,
+                                wb_snap,
+                            } = *payload;
+                            if active_path.as_ref() != Some(&path)
+                                || active_base != Some(base_identity)
+                            {
+                                active_path = Some(path.clone());
+                                active_base = Some(base_identity);
+                                active_oplog_anchor = Some(base_identity);
+                                oplog_seq = 0;
+                                degraded = false;
+                            }
+
+                            let status = if degraded {
+                                // Recuperação degradada após falha de snapshot: não gravar oplog
+                                // com lacuna; tenta restabelecer snapshot completo com todas as abas.
+                                nestor_store::remove_oplog(&path);
+                                let unloaded_ids = wb_snap.unloaded_sheet_ids.clone();
+                                let (wb, views) = wb_snap.into_workbook_and_views();
+                                match store.save_recovery_snapshot_preserving_unloaded(
+                                    &path,
+                                    Some(base_identity),
+                                    &wb,
+                                    &views,
+                                    &unloaded_ids,
+                                ) {
+                                    Ok(new_anchor) => {
+                                        active_oplog_anchor = Some(new_anchor);
+                                        oplog_seq = 0;
+                                        degraded = false;
+                                        RecoveryStatus::Ok
+                                    }
+                                    Err(e) => RecoveryStatus::Error(e),
+                                }
+                            } else {
+                                let anchor = active_oplog_anchor.unwrap_or(base_identity);
+                                oplog_seq = oplog_seq.saturating_add(1);
+                                match nestor_store::append_oplog_effect(
+                                    &path, anchor, oplog_seq, &effect,
+                                ) {
+                                    Ok(()) => RecoveryStatus::Ok,
+                                    Err(StoreError::OplogFrameTooLarge { bytes, limit }) => {
+                                        tracing::info!(
+                                            bytes,
+                                            limit,
+                                            "oplog frame exceeded limit; falling back to atomic multi-sheet .recovery snapshot"
+                                        );
+                                        let unloaded_ids = wb_snap.unloaded_sheet_ids.clone();
+                                        let (wb, views) = wb_snap.into_workbook_and_views();
+                                        match store.save_recovery_snapshot_preserving_unloaded(
+                                            &path,
+                                            Some(base_identity),
+                                            &wb,
+                                            &views,
+                                            &unloaded_ids,
+                                        ) {
+                                            Ok(new_anchor) => {
+                                                active_oplog_anchor = Some(new_anchor);
+                                                oplog_seq = 0;
+                                                RecoveryStatus::Ok
+                                            }
+                                            Err(e) => {
+                                                nestor_store::remove_oplog(&path);
+                                                degraded = true;
+                                                RecoveryStatus::Error(e)
+                                            }
+                                        }
+                                    }
+                                    Err(e) => RecoveryStatus::Error(e),
+                                }
+                            };
+                            let _ = status_tx.send(status);
+                            in_flight_bg.fetch_sub(1, std::sync::atomic::Ordering::Release);
+                        }
+                        RecoveryCommand::Flush(ack_tx) => {
+                            let _ = ack_tx.send(());
+                        }
+                    }
+                }
+            });
+            self.background_recovery = Some(BackgroundRecoveryWorker {
+                tx,
+                status_rx,
+                in_flight,
+                discard_pending,
+                join: Some(join),
+            });
+        }
+        self.background_recovery.as_ref().unwrap()
+    }
+
+    /// Enfileira o efeito concreto (`Forward` ou `Inverse`) na fila FIFO de recuperação em
+    /// segundo plano sem bloquear a thread de UI ($O(1)$). Se o quadro ultrapassar
+    /// `MAX_FRAME_PAYLOAD_BYTES` (32 MiB), a worker thread grava snapshot SQLite atômico em
+    /// `<doc>.recovery` e reancora o oplog sobre o snapshot; em caso de erro de gravação,
+    /// remove eventual oplog incompleto e sinaliza erro visível na UI sem perda silenciosa.
+    pub(super) fn append_recovery_effect_async(&mut self, effect: WorkbookReplayEffect) {
         let Some(path) = self.current_path.clone() else {
             return;
         };
+        self.drain_recovery_statuses();
         if self.doc_identity.is_none() {
             self.doc_identity = SqliteStore::read_document_identity(&path);
         }
-        let Some(identity) = self.doc_identity else {
+        let Some(base_identity) = self.doc_identity else {
             return;
         };
-        // Aguarda eventual gravação anterior de oplog (sub-milissegundo) para preservar ordem dos frames.
-        if let Some(prev) = self.background_recovery.take() {
-            let received = prev.rx.recv().ok();
-            let _ = prev.join.join();
-            if let Some(Err(e)) = received {
-                self.error_banner = Some(self.format_store_error(&e));
-            }
+        let wb_snap = self.snapshot_workbook_arc();
+        let worker = self.ensure_recovery_worker();
+        worker
+            .in_flight
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if worker
+            .tx
+            .send(RecoveryCommand::Append(Box::new(RecoveryAppendPayload {
+                path,
+                base_identity,
+                effect,
+                wb_snap,
+            })))
+            .is_err()
+        {
+            worker
+                .in_flight
+                .fetch_sub(1, std::sync::atomic::Ordering::Release);
         }
-        self.oplog_seq = self.oplog_seq.saturating_add(1);
-        let seq = self.oplog_seq;
-        let (tx, rx) = std::sync::mpsc::channel();
-        let join = std::thread::spawn(move || {
-            let res = nestor_store::append_oplog_operation(&path, identity, seq, &op);
-            let _ = tx.send(res);
-        });
-        self.background_recovery = Some(BackgroundRecoveryHandle { rx, join });
     }
 
     pub fn start_cell_edit(

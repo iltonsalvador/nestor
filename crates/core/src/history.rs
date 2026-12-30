@@ -33,6 +33,7 @@ use crate::schema::{
     UniquePolicy, UniqueScope,
 };
 use crate::value::{CellOverride, Value};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
@@ -59,9 +60,12 @@ struct HistoryEntry {
     inverse: InverseAction,
 }
 
-/// Representação interna reversa com snapshot local mínimo (sem copiar o documento inteiro).
-#[derive(Clone, Debug)]
-enum InverseAction {
+/// Representação reversa autocontida com snapshot local mínimo (sem copiar o documento inteiro).
+///
+/// Serializável para gravar o efeito concreto de `Undo` no `.recovery.oplog` de forma
+/// que o replay funcione mesmo após um salvamento (`Ctrl+S`) intermediário.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum InverseAction {
     Batch(Vec<InverseAction>),
     RestoreCellValue {
         address: CellAddress,
@@ -184,6 +188,24 @@ enum InverseAction {
     },
 }
 
+/// Efeito concreto autocontido de uma mutação (`apply`, `undo` ou `redo`) gravável no `.recovery.oplog`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum ReplayEffect {
+    Forward(Operation),
+    Inverse(InverseAction),
+}
+
+/// Reaplica diretamente um [`ReplayEffect`] sobre `doc` durante recuperação de crash.
+pub fn apply_replay_effect(
+    doc: &mut Document,
+    effect: &ReplayEffect,
+) -> Result<ChangeInvalidation, OperationError> {
+    match effect {
+        ReplayEffect::Forward(op) => apply_forward(doc, op).map(|(_, inv)| inv),
+        ReplayEffect::Inverse(inv_act) => apply_inverse(doc, inv_act),
+    }
+}
+
 /// Histórico unificado de Desfazer/Refazer para dados, schema e formatação.
 #[derive(Clone, Debug, Default)]
 pub struct UndoHistory {
@@ -270,13 +292,23 @@ impl UndoHistory {
         &mut self,
         doc: &mut Document,
     ) -> Result<Option<ChangeInvalidation>, OperationError> {
+        Ok(self.undo_with_effect(doc)?.map(|(inv, _)| inv))
+    }
+
+    /// Desfaz a última operação aplicada e retorna o efeito concreto (`ReplayEffect::Inverse`)
+    /// para registro fiel no `.recovery.oplog` (inclusive após um salvamento intermediário).
+    pub fn undo_with_effect(
+        &mut self,
+        doc: &mut Document,
+    ) -> Result<Option<(ChangeInvalidation, ReplayEffect)>, OperationError> {
         if self.cursor == 0 {
             return Ok(None);
         }
         let idx = self.cursor - 1;
-        let invalidation = apply_inverse(doc, &self.entries[idx].inverse)?;
+        let inverse = self.entries[idx].inverse.clone();
+        let invalidation = apply_inverse(doc, &inverse)?;
         self.cursor -= 1;
-        Ok(Some(invalidation))
+        Ok(Some((invalidation, ReplayEffect::Inverse(inverse))))
     }
 
     /// Refaz a próxima operação desfeita.
@@ -284,17 +316,27 @@ impl UndoHistory {
         &mut self,
         doc: &mut Document,
     ) -> Result<Option<ChangeInvalidation>, OperationError> {
+        Ok(self.redo_with_effect(doc)?.map(|(inv, _)| inv))
+    }
+
+    /// Refaz a próxima operação desfeita e retorna o efeito concreto (`ReplayEffect::Forward`)
+    /// para registro fiel no `.recovery.oplog`.
+    pub fn redo_with_effect(
+        &mut self,
+        doc: &mut Document,
+    ) -> Result<Option<(ChangeInvalidation, ReplayEffect)>, OperationError> {
         if self.cursor >= self.entries.len() {
             return Ok(None);
         }
-        let (new_inv, invalidation) = apply_forward(doc, &self.entries[self.cursor].forward)?;
+        let forward = self.entries[self.cursor].forward.clone();
+        let (new_inv, invalidation) = apply_forward(doc, &forward)?;
         self.entries[self.cursor].inverse = new_inv;
         self.cursor += 1;
-        Ok(Some(invalidation))
+        Ok(Some((invalidation, ReplayEffect::Forward(forward))))
     }
 }
 
-fn apply_forward(
+pub(crate) fn apply_forward(
     doc: &mut Document,
     op: &Operation,
 ) -> Result<(InverseAction, ChangeInvalidation), OperationError> {
@@ -1734,7 +1776,7 @@ fn apply_format_forward(
     }
 }
 
-fn apply_inverse(
+pub(crate) fn apply_inverse(
     doc: &mut Document,
     action: &InverseAction,
 ) -> Result<ChangeInvalidation, OperationError> {

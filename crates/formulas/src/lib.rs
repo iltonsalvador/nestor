@@ -35,15 +35,20 @@ pub use ast::{BinaryOp, CompiledExpr, FieldRef, FormulaLocale, Span, UnaryOp};
 pub use catalog::{
     func_meta, lookup_func_by_name, FuncCategory, FuncId, FuncMeta, FUNCTION_CATALOG,
 };
-pub use dag::DependencyGraph;
+pub use dag::{extract_cross_sheet_deps_from_canonical, DependencyGraph, WorkbookDependencyGraph};
 pub use error::FormulaError;
-pub use eval::{compile_canonical_expr, AllRecordsScope, EvalCache, VisibilityScope};
+pub use eval::{
+    compile_canonical_expr, AllRecordsScope, CrossSheetSnapshot, EvalCache, ExternalSheetData,
+    VisibilityScope,
+};
 pub use lexer::SyntaxError;
 pub use translate::{
-    block_relation, canonical_to_display, compile_user_formula, completion_context,
-    extract_formula_references, format_click_reference, infer_formula_kind_and_format,
+    block_relation, canonical_to_display, canonical_to_display_in_workbook, compile_user_formula,
+    compile_user_formula_in_workbook, completion_context, extract_formula_references,
+    format_click_reference, format_cross_sheet_click_reference, infer_formula_kind_and_format,
     minimal_unique_block_display, remap_formula_field_id, BlockRelation, CompiledFormula,
-    CompletionContext, CompletionItemKind, FormulaCompileError, HighlightedRef,
+    CompletionContext, CompletionItemKind, FormulaCompileError, HighlightedRef, SheetSchemaRef,
+    WorkbookFormulaContext,
 };
 pub use value::{EvalValue, LookupKey};
 
@@ -1782,5 +1787,362 @@ mod tests {
             250,
             "editar índice 250 deve truncar o prefixo apenas em 250, mantendo 0..250"
         );
+    }
+
+    #[test]
+    fn cross_sheet_formulas_locales_rename_cycles_lookup_and_ref_t37_t42() {
+        use nestor_core::SheetId;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        // Aba A ("Tabela Precos"): Produto, Preco
+        let sid_a = SheetId::new();
+        let mut doc_a = Document::new_empty_with_root("WB", "Produtos");
+        let tid_a = doc_a.schema.root_type;
+        let f_prod_a = FieldDef::scalar("Produto", ScalarKind::Text);
+        let fid_prod_a = f_prod_a.id;
+        let f_preco_a = FieldDef::scalar("Preco", ScalarKind::Number);
+        let fid_preco_a = f_preco_a.id;
+        doc_a.schema.type_def_mut(tid_a).unwrap().fields = vec![f_prod_a, f_preco_a];
+        let mut r_a1 = RecordSubtree::new_empty(RecordId::new(), tid_a);
+        r_a1.scalar_values
+            .insert(fid_prod_a, Value::Text("Teclado".into()));
+        r_a1.scalar_values
+            .insert(fid_preco_a, Value::Number(Decimal::from_i64(250)));
+        let mut r_a2 = RecordSubtree::new_empty(RecordId::new(), tid_a);
+        r_a2.scalar_values
+            .insert(fid_prod_a, Value::Text("Mouse".into()));
+        r_a2.scalar_values
+            .insert(fid_preco_a, Value::Number(Decimal::from_i64(80)));
+        let rid_a1 = r_a1.id;
+        doc_a.insert_subtree_at(None, 0, r_a1);
+        doc_a.insert_subtree_at(None, 1, r_a2);
+
+        // Aba B ("Vendas"): Item, Unitario (calc BUSCAR), TotalTabela (calc SOMA)
+        let sid_b = SheetId::new();
+        let mut doc_b = Document::new_empty_with_root("WB", "Pedidos");
+        let tid_b = doc_b.schema.root_type;
+        let f_item_b = FieldDef::scalar("Item", ScalarKind::Text);
+        let fid_item_b = f_item_b.id;
+        let f_unit_b = FieldDef::scalar("Unitario", ScalarKind::Number);
+        let fid_unit_b = f_unit_b.id;
+        let f_sum_b = FieldDef::scalar("TotalTabela", ScalarKind::Number);
+        let fid_sum_b = f_sum_b.id;
+        doc_b.schema.type_def_mut(tid_b).unwrap().fields = vec![f_item_b, f_unit_b, f_sum_b];
+        let mut r_b1 = RecordSubtree::new_empty(RecordId::new(), tid_b);
+        r_b1.scalar_values
+            .insert(fid_item_b, Value::Text("Mouse".into()));
+        let rid_b1 = r_b1.id;
+        doc_b.insert_subtree_at(None, 0, r_b1);
+
+        // Aba C ("Resumo"): para testar ciclo de 3 abas A -> B -> C -> A
+        let sid_c = SheetId::new();
+        let mut doc_c = Document::new_empty_with_root("WB", "Metricas");
+        let tid_c = doc_c.schema.root_type;
+        let f_c = FieldDef::scalar("Valor", ScalarKind::Number);
+        let fid_c = f_c.id;
+        doc_c.schema.type_def_mut(tid_c).unwrap().fields = vec![f_c];
+
+        let wb_ctx = WorkbookFormulaContext {
+            active_sheet_id: Some(sid_b),
+            sheets: vec![
+                SheetSchemaRef {
+                    id: sid_a,
+                    name: "Tabela Precos",
+                    schema: &doc_a.schema,
+                },
+                SheetSchemaRef {
+                    id: sid_b,
+                    name: "Vendas",
+                    schema: &doc_b.schema,
+                },
+                SheetSchemaRef {
+                    id: sid_c,
+                    name: "Resumo",
+                    schema: &doc_c.schema,
+                },
+            ],
+        };
+        let wb_dag = WorkbookDependencyGraph::from_context(&wb_ctx);
+
+        // T37: rejeita referência direta sem TUDO(...) e rejeita TUDO.PAI(...) entre abas
+        assert!(compile_user_formula_in_workbook(
+            "='Tabela Precos'!Produtos[Preco]",
+            sid_b,
+            tid_b,
+            Some(fid_sum_b),
+            &wb_ctx,
+            &wb_dag,
+            FormulaLocale::PtBr,
+        )
+        .is_err());
+        assert!(compile_user_formula_in_workbook(
+            "=SOMA(TUDO.PAI('Tabela Precos'!Produtos[Preco]))",
+            sid_b,
+            tid_b,
+            Some(fid_sum_b),
+            &wb_ctx,
+            &wb_dag,
+            FormulaLocale::PtBr,
+        )
+        .is_err());
+
+        // T37 + T38: compila SOMA e BUSCAR entre abas com forma canônica @X(...)
+        let comp_sum = compile_user_formula_in_workbook(
+            "=SOMA(TUDO('Tabela Precos'!Produtos[Preco]))",
+            sid_b,
+            tid_b,
+            Some(fid_sum_b),
+            &wb_ctx,
+            &wb_dag,
+            FormulaLocale::PtBr,
+        )
+        .unwrap();
+        assert!(comp_sum.canonical.contains("@X("));
+        assert_eq!(comp_sum.cross_sheet_deps.len(), 1);
+
+        let comp_lookup = compile_user_formula_in_workbook(
+            "=BUSCAR([Item]; TUDO('Tabela Precos'!Produtos[Produto]); TUDO('Tabela Precos'!Produtos[Preco]))",
+            sid_b,
+            tid_b,
+            Some(fid_unit_b),
+            &wb_ctx,
+            &wb_dag,
+            FormulaLocale::PtBr,
+        )
+        .unwrap();
+        assert_eq!(comp_lookup.cross_sheet_deps.len(), 2);
+
+        // Tradução nos 5 idiomas (T37) e sobrevivência a renomeação da aba (T38)
+        for loc in [
+            FormulaLocale::PtBr,
+            FormulaLocale::En,
+            FormulaLocale::Es,
+            FormulaLocale::Fr,
+            FormulaLocale::ZhCn,
+        ] {
+            let disp = canonical_to_display_in_workbook(
+                &comp_sum.canonical,
+                tid_b,
+                &doc_b.schema,
+                Some(&wb_ctx),
+                loc,
+            );
+            assert!(
+                disp.contains("'Tabela Precos'!Produtos[Preco]"),
+                "{loc:?}: {disp}"
+            );
+            let recomp = compile_user_formula_in_workbook(
+                &disp,
+                sid_b,
+                tid_b,
+                Some(fid_sum_b),
+                &wb_ctx,
+                &wb_dag,
+                loc,
+            )
+            .unwrap();
+            assert_eq!(recomp.canonical, comp_sum.canonical);
+        }
+
+        let wb_ctx_renamed = WorkbookFormulaContext {
+            active_sheet_id: Some(sid_b),
+            sheets: vec![
+                SheetSchemaRef {
+                    id: sid_a,
+                    name: "Precos2026",
+                    schema: &doc_a.schema,
+                },
+                SheetSchemaRef {
+                    id: sid_b,
+                    name: "Vendas",
+                    schema: &doc_b.schema,
+                },
+            ],
+        };
+        assert_eq!(
+            canonical_to_display_in_workbook(
+                &comp_sum.canonical,
+                tid_b,
+                &doc_b.schema,
+                Some(&wb_ctx_renamed),
+                FormulaLocale::PtBr,
+            ),
+            "=SOMA(TUDO(Precos2026!Produtos[Preco]))"
+        );
+
+        // Instala fórmulas na Aba B e avalia com CrossSheetSnapshot (T41, T42)
+        doc_b
+            .schema
+            .type_def_mut(tid_b)
+            .unwrap()
+            .fields
+            .iter_mut()
+            .find(|f| f.id == fid_sum_b)
+            .unwrap()
+            .formula = Some(comp_sum.canonical.clone());
+        doc_b
+            .schema
+            .type_def_mut(tid_b)
+            .unwrap()
+            .fields
+            .iter_mut()
+            .find(|f| f.id == fid_unit_b)
+            .unwrap()
+            .formula = Some(comp_lookup.canonical.clone());
+
+        let cache_b = EvalCache::new(&doc_b);
+        let mut snap = HashMap::new();
+        snap.insert(
+            sid_a,
+            ExternalSheetData {
+                doc: Arc::new(doc_a.clone()),
+                data_revision: 1,
+            },
+        );
+        cache_b.set_cross_sheets(Arc::new(snap));
+
+        assert_eq!(
+            cache_b.eval_cell(
+                &doc_b,
+                &AllRecordsScope,
+                CellAddress::new(rid_b1, fid_sum_b),
+                false
+            ),
+            EvalValue::Number(Decimal::from_i64(330))
+        );
+        assert_eq!(
+            cache_b.eval_cell(
+                &doc_b,
+                &AllRecordsScope,
+                CellAddress::new(rid_b1, fid_unit_b),
+                false
+            ),
+            EvalValue::Number(Decimal::from_i64(80))
+        );
+
+        // Atualizar data_revision na Aba A invalida o cache da Aba B (T42)
+        doc_a
+            .record_mut(rid_a1)
+            .unwrap()
+            .set_scalar(fid_preco_a, Value::Number(Decimal::from_i64(300)));
+        let mut snap2 = HashMap::new();
+        snap2.insert(
+            sid_a,
+            ExternalSheetData {
+                doc: Arc::new(doc_a.clone()),
+                data_revision: 2,
+            },
+        );
+        assert!(cache_b.set_cross_sheets(Arc::new(snap2)));
+        assert_eq!(
+            cache_b.eval_cell(
+                &doc_b,
+                &AllRecordsScope,
+                CellAddress::new(rid_b1, fid_sum_b),
+                false
+            ),
+            EvalValue::Number(Decimal::from_i64(380))
+        );
+
+        // Excluir Aba A do snapshot faz Aba B avaliar #REF! (T39)
+        cache_b.set_cross_sheets(Arc::new(HashMap::new()));
+        assert_eq!(
+            cache_b.eval_cell(
+                &doc_b,
+                &AllRecordsScope,
+                CellAddress::new(rid_b1, fid_sum_b),
+                false
+            ),
+            EvalValue::Error(FormulaError::Ref)
+        );
+
+        // T40: detecção de ciclos em 2 abas (A -> B -> A) e 3 abas (A -> B -> C -> A)
+        let wb_ctx_2 = WorkbookFormulaContext {
+            active_sheet_id: Some(sid_a),
+            sheets: vec![
+                SheetSchemaRef {
+                    id: sid_a,
+                    name: "Tabela Precos",
+                    schema: &doc_a.schema,
+                },
+                SheetSchemaRef {
+                    id: sid_b,
+                    name: "Vendas",
+                    schema: &doc_b.schema,
+                },
+                SheetSchemaRef {
+                    id: sid_c,
+                    name: "Resumo",
+                    schema: &doc_c.schema,
+                },
+            ],
+        };
+        let wb_dag_2 = WorkbookDependencyGraph::from_context(&wb_ctx_2);
+        // 2-tab cycle: Preco (A) -> TotalTabela (B) -> Preco (A)
+        let err_2tab = compile_user_formula_in_workbook(
+            "=SOMA(TUDO(Vendas!Pedidos[TotalTabela]))",
+            sid_a,
+            tid_a,
+            Some(fid_preco_a),
+            &wb_ctx_2,
+            &wb_dag_2,
+            FormulaLocale::PtBr,
+        )
+        .unwrap_err();
+        assert_eq!(err_2tab.code, Some(FormulaError::Cycle));
+
+        // 3-tab cycle: C depende de B (que depende de A); tentar fazer A depender de C fecha ciclo A->C->B->A
+        let comp_c = compile_user_formula_in_workbook(
+            "=SOMA(TUDO(Vendas!Pedidos[TotalTabela]))",
+            sid_c,
+            tid_c,
+            Some(fid_c),
+            &wb_ctx_2,
+            &wb_dag_2,
+            FormulaLocale::PtBr,
+        )
+        .unwrap();
+        doc_c
+            .schema
+            .type_def_mut(tid_c)
+            .unwrap()
+            .fields
+            .iter_mut()
+            .find(|f| f.id == fid_c)
+            .unwrap()
+            .formula = Some(comp_c.canonical);
+        let wb_ctx_3 = WorkbookFormulaContext {
+            active_sheet_id: Some(sid_a),
+            sheets: vec![
+                SheetSchemaRef {
+                    id: sid_a,
+                    name: "Tabela Precos",
+                    schema: &doc_a.schema,
+                },
+                SheetSchemaRef {
+                    id: sid_b,
+                    name: "Vendas",
+                    schema: &doc_b.schema,
+                },
+                SheetSchemaRef {
+                    id: sid_c,
+                    name: "Resumo",
+                    schema: &doc_c.schema,
+                },
+            ],
+        };
+        let wb_dag_3 = WorkbookDependencyGraph::from_context(&wb_ctx_3);
+        let err_3tab = compile_user_formula_in_workbook(
+            "=SOMA(TUDO(Resumo!Metricas[Valor]))",
+            sid_a,
+            tid_a,
+            Some(fid_preco_a),
+            &wb_ctx_3,
+            &wb_dag_3,
+            FormulaLocale::PtBr,
+        )
+        .unwrap_err();
+        assert_eq!(err_3tab.code, Some(FormulaError::Cycle));
     }
 }

@@ -56,22 +56,24 @@ impl SchemaMapping {
     }
 }
 
-/// Verifica se um bloco de origem pode ser colado no bloco de destino:
-/// mesmo `TypeId` OU estrutura recursivamente compatível (mesmos nomes e tipos de campos e coleções).
+/// Verifica se um bloco de origem pode ser colado no bloco de destino (na mesma aba ou
+/// entre abas distintas): mesmo `TypeId` no mesmo schema OU estrutura recursivamente
+/// compatível (mesmos nomes e tipos de campos e coleções).
 #[must_use]
 pub fn match_compatible_schema(
-    schema: &Schema,
+    src_schema: &Schema,
+    dst_schema: &Schema,
     src_type: TypeId,
     dst_type: TypeId,
 ) -> Option<SchemaMapping> {
-    if src_type == dst_type {
-        return Some(SchemaMapping::identity_for_subtree(schema, src_type));
+    if src_type == dst_type && dst_schema.type_def(dst_type).is_some() {
+        return Some(SchemaMapping::identity_for_subtree(dst_schema, src_type));
     }
     let mut mapping = SchemaMapping {
         type_map: HashMap::new(),
         field_map: HashMap::new(),
     };
-    if match_types_recursive(schema, src_type, dst_type, &mut mapping) {
+    if match_types_recursive(src_schema, dst_schema, src_type, dst_type, &mut mapping) {
         Some(mapping)
     } else {
         None
@@ -79,12 +81,14 @@ pub fn match_compatible_schema(
 }
 
 fn match_types_recursive(
-    schema: &Schema,
+    src_schema: &Schema,
+    dst_schema: &Schema,
     src_type: TypeId,
     dst_type: TypeId,
     mapping: &mut SchemaMapping,
 ) -> bool {
-    let (Some(src_td), Some(dst_td)) = (schema.type_def(src_type), schema.type_def(dst_type))
+    let (Some(src_td), Some(dst_td)) =
+        (src_schema.type_def(src_type), dst_schema.type_def(dst_type))
     else {
         return false;
     };
@@ -107,7 +111,7 @@ fn match_types_recursive(
             }
             (FieldKind::List { item_type: child_s }, FieldKind::List { item_type: child_d }) => {
                 mapping.field_map.insert(sf.id, df.id);
-                if !match_types_recursive(schema, *child_s, *child_d, mapping) {
+                if !match_types_recursive(src_schema, dst_schema, *child_s, *child_d, mapping) {
                     return false;
                 }
             }

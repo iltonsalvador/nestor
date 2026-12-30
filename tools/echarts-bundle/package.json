@@ -1,0 +1,16 @@
+{
+  "name": "nestor-echarts-bundle",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Reproducible modular Apache ECharts bundle builder for Nestor Dashboard (not required for cargo build --release).",
+  "license": "GPL-3.0-or-later",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "echarts": "6.1.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.5"
+  }
+}

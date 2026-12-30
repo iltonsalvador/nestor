@@ -19,7 +19,7 @@
 
 use nestor_core::{
     CellAddress, CellOverride, FieldId, Format, Operation, RecordId, RecordSubtree, ScalarKind,
-    TypeId, Value,
+    SheetId, TypeId, Value,
 };
 use nestor_view::Selection;
 use std::collections::HashMap;
@@ -93,6 +93,7 @@ pub enum ClipboardPayload {
 /// Estado completo de uma cópia ou recorte interno (sincronizado com o TSV gravado no SO).
 #[derive(Clone, Debug)]
 pub struct InternalClipboard {
+    pub source_sheet_id: SheetId,
     pub op: ClipboardOpKind,
     pub tsv_text: String,
     pub payload: ClipboardPayload,
@@ -152,6 +153,9 @@ pub enum PasteError {
 pub enum PastePlanOutput {
     Ready {
         operations: Vec<Operation>,
+        /// Quando o recorte adiado (`Ctrl+X`) veio de **outra aba**, contém `(source_sheet_id, clear_ops)`
+        /// para que destino e origem sejam aplicados em 1 único passo global de Undo/Redo (`T25`).
+        source_cut_clear_ops: Option<(SheetId, Vec<Operation>)>,
         summary: PasteSummary,
     },
     ValidationConflict {

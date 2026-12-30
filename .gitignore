@@ -48,6 +48,9 @@ Thumbs.db
 # Tools
 rust-code-analysis-cli
 /analise/
+/evidencias-aceite/
+**/node_modules/
+**/__pycache__/
 
 # Scripts
 *.py

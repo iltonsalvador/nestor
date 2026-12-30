@@ -695,6 +695,12 @@ pub fn check_uniqueness_violations(
 pub struct ImportProfileConfig {
     pub version: u32,
     pub mode: String,
+    /// UUID opcional da aba de destino em arquivos multi-abas (`.eda` v7, `T31`).
+    #[serde(default)]
+    pub target_sheet_uuid: Option<String>,
+    /// Nome legível da aba de destino em arquivos multi-abas (`T31`).
+    #[serde(default)]
+    pub target_sheet_name: Option<String>,
     pub sources: Vec<ProfileSourceConfig>,
     pub error_policy: ImportErrorPolicy,
     pub dirty_options: DirtySheetOptions,
@@ -706,8 +712,10 @@ pub struct ImportProfileConfig {
 impl Default for ImportProfileConfig {
     fn default() -> Self {
         Self {
-            version: 1,
+            version: 2,
             mode: "append".to_string(),
+            target_sheet_uuid: None,
+            target_sheet_name: None,
             sources: Vec::new(),
             error_policy: ImportErrorPolicy::AbortAll,
             dirty_options: DirtySheetOptions::default(),
@@ -930,8 +938,10 @@ pub fn build_export_reimport_profile(
         })
         .collect();
     ImportProfileConfig {
-        version: 1,
+        version: 2,
         mode: "merge".to_string(),
+        target_sheet_uuid: None,
+        target_sheet_name: None,
         sources,
         error_policy: ImportErrorPolicy::AbortAll,
         dirty_options: DirtySheetOptions::default(),
@@ -973,6 +983,8 @@ pub fn make_import_history_entry(
         occurred_at: format!("unix:{secs}"),
         source_file,
         mode: mode.to_string(),
+        sheet_id: None,
+        sheet_name: None,
         target_blocks,
         inserted,
         updated,

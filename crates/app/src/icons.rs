@@ -103,6 +103,72 @@ pub enum Icon {
     TextUnderline,
     TextUnderlineDouble,
     TextStrikethrough,
+    TabTable,
+    TabFinance,
+    TabCalendar,
+    TabChart,
+    TabBox,
+    TabPeople,
+    TabChecklist,
+    TabGear,
+    TabStar,
+    TabFolder,
+    TabDocument,
+    TabTag,
+}
+
+/// Chaves estáveis dos 12 ícones vetoriais de aba (`T14`), persistidas em `sheets.icon`.
+pub const TAB_ICON_KEYS: [&str; 12] = [
+    "table",
+    "finance",
+    "calendar",
+    "chart",
+    "box",
+    "people",
+    "checklist",
+    "gear",
+    "star",
+    "folder",
+    "document",
+    "tag",
+];
+
+#[must_use]
+pub fn tab_icon_from_key(key: &str) -> Option<Icon> {
+    match key {
+        "table" => Some(Icon::TabTable),
+        "finance" => Some(Icon::TabFinance),
+        "calendar" => Some(Icon::TabCalendar),
+        "chart" => Some(Icon::TabChart),
+        "box" => Some(Icon::TabBox),
+        "people" => Some(Icon::TabPeople),
+        "checklist" => Some(Icon::TabChecklist),
+        "gear" => Some(Icon::TabGear),
+        "star" => Some(Icon::TabStar),
+        "folder" => Some(Icon::TabFolder),
+        "document" => Some(Icon::TabDocument),
+        "tag" => Some(Icon::TabTag),
+        _ => None,
+    }
+}
+
+#[must_use]
+pub fn tab_icon_label<'a>(key: &'a str, tabs: &'a nestor_i18n::TabStrings) -> &'a str {
+    match key {
+        "table" => &tabs.icon_table,
+        "finance" => &tabs.icon_finance,
+        "calendar" => &tabs.icon_calendar,
+        "chart" => &tabs.icon_chart,
+        "box" => &tabs.icon_box,
+        "people" => &tabs.icon_people,
+        "checklist" => &tabs.icon_checklist,
+        "gear" => &tabs.icon_gear,
+        "star" => &tabs.icon_star,
+        "folder" => &tabs.icon_folder,
+        "document" => &tabs.icon_document,
+        "tag" => &tabs.icon_tag,
+        _ => key,
+    }
 }
 
 #[inline]
@@ -933,6 +999,134 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 thin,
             ));
             painter.line_segment([pt(r, 0.14, 0.50), pt(r, 0.86, 0.50)], stroke);
+        }
+        Icon::TabTable => {
+            let outer = Rect::from_min_max(pt(r, 0.14, 0.18), pt(r, 0.86, 0.82));
+            painter.rect_stroke(outer, CornerRadius::same(1), stroke, StrokeKind::Middle);
+            painter.line_segment([pt(r, 0.14, 0.38), pt(r, 0.86, 0.38)], thin);
+            painter.line_segment([pt(r, 0.14, 0.60), pt(r, 0.86, 0.60)], thin);
+            painter.line_segment([pt(r, 0.44, 0.38), pt(r, 0.44, 0.82)], thin);
+        }
+        Icon::TabFinance => {
+            painter.line_segment([pt(r, 0.50, 0.12), pt(r, 0.50, 0.88)], thin);
+            painter.add(Shape::line(
+                vec![
+                    pt(r, 0.70, 0.28),
+                    pt(r, 0.52, 0.22),
+                    pt(r, 0.32, 0.28),
+                    pt(r, 0.30, 0.42),
+                    pt(r, 0.50, 0.50),
+                    pt(r, 0.70, 0.58),
+                    pt(r, 0.68, 0.72),
+                    pt(r, 0.48, 0.78),
+                    pt(r, 0.28, 0.70),
+                ],
+                stroke,
+            ));
+        }
+        Icon::TabCalendar => {
+            let body = Rect::from_min_max(pt(r, 0.16, 0.24), pt(r, 0.84, 0.84));
+            painter.rect_stroke(body, CornerRadius::same(1), stroke, StrokeKind::Middle);
+            painter.line_segment([pt(r, 0.16, 0.42), pt(r, 0.84, 0.42)], thin);
+            painter.line_segment([pt(r, 0.34, 0.14), pt(r, 0.34, 0.30)], stroke);
+            painter.line_segment([pt(r, 0.66, 0.14), pt(r, 0.66, 0.30)], stroke);
+            painter.circle_filled(pt(r, 0.36, 0.60), side * 0.06, color);
+            painter.circle_filled(pt(r, 0.62, 0.60), side * 0.06, color);
+        }
+        Icon::TabChart => {
+            painter.line_segment([pt(r, 0.16, 0.82), pt(r, 0.86, 0.82)], thin);
+            let b1 = Rect::from_min_max(pt(r, 0.22, 0.54), pt(r, 0.36, 0.82));
+            let b2 = Rect::from_min_max(pt(r, 0.44, 0.34), pt(r, 0.58, 0.82));
+            let b3 = Rect::from_min_max(pt(r, 0.66, 0.20), pt(r, 0.80, 0.82));
+            painter.rect_filled(b1, CornerRadius::same(1), color);
+            painter.rect_filled(b2, CornerRadius::same(1), color);
+            painter.rect_filled(b3, CornerRadius::same(1), color);
+        }
+        Icon::TabBox => {
+            let box_r = Rect::from_min_max(pt(r, 0.18, 0.32), pt(r, 0.82, 0.84));
+            painter.rect_stroke(box_r, CornerRadius::same(1), stroke, StrokeKind::Middle);
+            let lid = Rect::from_min_max(pt(r, 0.12, 0.18), pt(r, 0.88, 0.34));
+            painter.rect_stroke(lid, CornerRadius::same(1), stroke, StrokeKind::Middle);
+            painter.line_segment([pt(r, 0.40, 0.50), pt(r, 0.60, 0.50)], thin);
+        }
+        Icon::TabPeople => {
+            painter.circle_stroke(pt(r, 0.44, 0.34), side * 0.15, stroke);
+            painter.add(Shape::line(
+                vec![
+                    pt(r, 0.16, 0.80),
+                    pt(r, 0.24, 0.60),
+                    pt(r, 0.44, 0.56),
+                    pt(r, 0.64, 0.60),
+                    pt(r, 0.72, 0.80),
+                ],
+                stroke,
+            ));
+            painter.circle_stroke(pt(r, 0.72, 0.38), side * 0.10, thin);
+            painter.add(Shape::line(
+                vec![pt(r, 0.72, 0.56), pt(r, 0.86, 0.62), pt(r, 0.90, 0.78)],
+                thin,
+            ));
+        }
+        Icon::TabChecklist => {
+            painter.add(Shape::line(
+                vec![pt(r, 0.16, 0.32), pt(r, 0.26, 0.42), pt(r, 0.42, 0.22)],
+                stroke,
+            ));
+            painter.line_segment([pt(r, 0.50, 0.32), pt(r, 0.86, 0.32)], thin);
+            painter.add(Shape::line(
+                vec![pt(r, 0.16, 0.68), pt(r, 0.26, 0.78), pt(r, 0.42, 0.58)],
+                stroke,
+            ));
+            painter.line_segment([pt(r, 0.50, 0.68), pt(r, 0.86, 0.68)], thin);
+        }
+        Icon::TabGear => {
+            let c = r.center();
+            painter.circle_stroke(c, side * 0.22, stroke);
+            painter.circle_filled(c, side * 0.08, color);
+            for i in 0..8 {
+                let ang = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let p0 = pos2(c.x + ang.cos() * side * 0.25, c.y + ang.sin() * side * 0.25);
+                let p1 = pos2(c.x + ang.cos() * side * 0.37, c.y + ang.sin() * side * 0.37);
+                painter.line_segment([p0, p1], stroke);
+            }
+        }
+        Icon::TabStar => {
+            let pts = star_polygon(r.center(), side * 0.38, side * 0.17);
+            painter.add(Shape::closed_line(pts, stroke));
+        }
+        Icon::TabFolder => {
+            let poly = vec![
+                pt(r, 0.14, 0.24),
+                pt(r, 0.42, 0.24),
+                pt(r, 0.50, 0.34),
+                pt(r, 0.86, 0.34),
+                pt(r, 0.86, 0.80),
+                pt(r, 0.14, 0.80),
+            ];
+            painter.add(Shape::closed_line(poly, stroke));
+        }
+        Icon::TabDocument => {
+            let poly = vec![
+                pt(r, 0.22, 0.14),
+                pt(r, 0.60, 0.14),
+                pt(r, 0.78, 0.32),
+                pt(r, 0.78, 0.86),
+                pt(r, 0.22, 0.86),
+            ];
+            painter.add(Shape::closed_line(poly, stroke));
+            painter.line_segment([pt(r, 0.34, 0.48), pt(r, 0.66, 0.48)], thin);
+            painter.line_segment([pt(r, 0.34, 0.64), pt(r, 0.66, 0.64)], thin);
+        }
+        Icon::TabTag => {
+            let poly = vec![
+                pt(r, 0.18, 0.18),
+                pt(r, 0.50, 0.18),
+                pt(r, 0.84, 0.52),
+                pt(r, 0.52, 0.84),
+                pt(r, 0.18, 0.50),
+            ];
+            painter.add(Shape::closed_line(poly, stroke));
+            painter.circle_filled(pt(r, 0.34, 0.34), side * 0.06, color);
         }
     }
 }

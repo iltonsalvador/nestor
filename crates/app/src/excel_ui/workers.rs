@@ -487,30 +487,69 @@ pub(super) fn start_export_worker(
     wiz.error = None;
     wiz.step = ExcelExportStep::Running;
 
-    let doc = app.document.clone();
-    let view = app.view.clone();
-    let cache = app.view_cache.clone();
     let dest = wiz.dest_path.clone();
     let opts = wiz.opts.clone();
+    let export_all = wiz.export_all_sheets && app.sheets.len() > 1;
 
-    std::thread::spawn(move || {
-        let last_emit =
-            std::sync::Mutex::new(std::time::Instant::now() - std::time::Duration::from_secs(1));
-        let res = export_document_to_xlsx(
-            &doc,
-            &view,
-            Some(&cache),
-            &dest,
-            &opts,
-            &|done, total| {
-                if should_emit_progress(&last_emit, done, total) {
-                    let _ = tx.send(ExcelExportWorkerMsg::Progress(done, total));
-                    ctx.request_repaint();
-                }
-            },
-            &cancel,
-        );
-        let _ = tx.send(ExcelExportWorkerMsg::Finished(res));
-        ctx.request_repaint();
-    });
+    if export_all {
+        let (wb, views) = app.snapshot_workbook_and_views();
+        let active_sid = app.active_sheet_id;
+        let active_cache = app.view_cache.clone();
+        std::thread::spawn(move || {
+            let last_emit = std::sync::Mutex::new(
+                std::time::Instant::now() - std::time::Duration::from_secs(1),
+            );
+            let default_view = ViewState::new();
+            let inputs: Vec<MultiSheetExportInput<'_>> = wb
+                .sheets
+                .iter()
+                .filter(|s| s.meta.kind.is_data())
+                .map(|s| MultiSheetExportInput {
+                    sheet_name: &s.meta.name,
+                    doc: &s.doc,
+                    view: views.get(&s.meta.id).unwrap_or(&default_view),
+                    cache: (s.meta.id == active_sid).then_some(&active_cache),
+                })
+                .collect();
+            let res = export_workbook_to_xlsx(
+                &inputs,
+                &dest,
+                &opts,
+                &|done, total| {
+                    if should_emit_progress(&last_emit, done, total) {
+                        let _ = tx.send(ExcelExportWorkerMsg::Progress(done, total));
+                        ctx.request_repaint();
+                    }
+                },
+                &cancel,
+            );
+            let _ = tx.send(ExcelExportWorkerMsg::Finished(res));
+            ctx.request_repaint();
+        });
+    } else {
+        let doc = app.document.clone();
+        let view = app.view.clone();
+        let cache = app.view_cache.clone();
+        std::thread::spawn(move || {
+            let last_emit = std::sync::Mutex::new(
+                std::time::Instant::now() - std::time::Duration::from_secs(1),
+            );
+            let res = export_document_to_xlsx(
+                &doc,
+                &view,
+                Some(&cache),
+                &dest,
+                &opts,
+                &|done, total| {
+                    if should_emit_progress(&last_emit, done, total) {
+                        let _ = tx.send(ExcelExportWorkerMsg::Progress(done, total));
+                        ctx.request_repaint();
+                    }
+                },
+                &cancel,
+            );
+            let _ = tx.send(ExcelExportWorkerMsg::Finished(res));
+            ctx.request_repaint();
+        });
+    }
 }

@@ -61,6 +61,7 @@ mod ribbon_popover;
 pub use conditional_ui::draw_conditional_side_panel;
 use conditional_ui::*;
 use context_menu::*;
+pub(crate) use context_menu::{STANDARD_COLOR_RGBS, THEME_COLOR_RGBS};
 use dialogs::*;
 use filter_agg::*;
 use font_ui::{
@@ -74,6 +75,7 @@ pub fn draw_popovers_and_dialogs(ctx: &egui::Context, app: &mut EditorApp, pal: 
     draw_filter_popover(ctx, app, pal);
     draw_agg_popover(ctx, app, pal);
     draw_context_menu(ctx, app, pal);
+    crate::tab_bar::draw_tab_popovers(ctx, app, pal);
     draw_column_config_popover(ctx, app, pal);
     draw_custom_format_popover(ctx, app, pal);
     draw_fx_browser_popover(ctx, app, pal);
@@ -169,7 +171,7 @@ fn custom_checkbox(ui: &mut egui::Ui, checked: bool, label: &str, pal: &Palette)
     resp.clicked()
 }
 
-fn color_swatch_btn(
+pub(crate) fn color_swatch_btn(
     ui: &mut egui::Ui,
     col: ColorRgba,
     name: &str,
@@ -196,7 +198,7 @@ fn color_swatch_btn(
     resp.on_hover_text(format!("{name} ({hex})")).clicked()
 }
 
-fn parse_hex_color(raw: &str) -> Option<ColorRgba> {
+pub(crate) fn parse_hex_color(raw: &str) -> Option<ColorRgba> {
     let hex = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
     if hex.len() != 6 || !hex.is_ascii() {
         return None;

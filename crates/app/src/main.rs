@@ -39,6 +39,7 @@ mod prefs;
 mod ribbon;
 mod state;
 mod status_bar;
+mod tab_bar;
 mod theme;
 
 use crate::prefs::{AppSessionState, UserSettings, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH};
@@ -133,12 +134,13 @@ impl eframe::App for NestorApplication {
             }
         }
         self.app.poll_background_tasks();
+        self.app.poll_dashboard_session(ctx);
         self.app.poll_system_font_task(ctx);
         if self.app.has_background_tasks() {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }
         if close_requested {
-            self.app.flush_background_tasks();
+            self.app.prepare_clean_shutdown();
         }
         if close_requested
             || self
@@ -187,10 +189,19 @@ impl eframe::App for NestorApplication {
         }
         ctx.set_zoom_factor(self.app.ui_zoom);
 
-        // Atalhos exclusivos de zoom: Ctrl+0 e Ctrl+Roda do mouse
+        // Atalhos exclusivos de zoom (Ctrl+0, Ctrl+Roda) e alternância de abas (Ctrl+PageUp/PageDown — T19)
         let mut next_zoom: Option<f32> = None;
+        let mut tab_nav: i8 = 0;
+        let can_switch_tabs = !self.app.has_open_overlay() && self.app.tab_rename.is_none();
         ctx.input(|i| {
             let cmd = i.modifiers.command || i.modifiers.ctrl;
+            if cmd && !i.modifiers.alt && !i.modifiers.shift && can_switch_tabs {
+                if i.key_pressed(egui::Key::PageUp) {
+                    tab_nav = -1;
+                } else if i.key_pressed(egui::Key::PageDown) {
+                    tab_nav = 1;
+                }
+            }
             if cmd && i.key_pressed(egui::Key::Num0) {
                 next_zoom = Some(1.0);
             } else if cmd {
@@ -208,6 +219,11 @@ impl eframe::App for NestorApplication {
                 }
             }
         });
+        if tab_nav < 0 {
+            self.app.switch_to_prev_sheet();
+        } else if tab_nav > 0 {
+            self.app.switch_to_next_sheet();
+        }
         if let Some(z) = next_zoom {
             self.app.set_ui_zoom(ctx, z);
         }
@@ -236,7 +252,9 @@ pub(crate) fn render_app_panels(ctx: &egui::Context, app: &mut EditorApp) {
             ui.spacing_mut().item_spacing.y = 0.0;
             ribbon::draw_title_bar(ui, app, &pal);
             ribbon::draw_ribbon(ui, app, &pal);
-            address_bar::draw_address_bar(ui, app, &pal);
+            if app.active_sheet_kind().is_data() {
+                address_bar::draw_address_bar(ui, app, &pal);
+            }
         });
 
     egui::TopBottomPanel::bottom("status_panel")
@@ -246,13 +264,23 @@ pub(crate) fn render_app_panels(ctx: &egui::Context, app: &mut EditorApp) {
             status_bar::draw_status_bar(ui, app, &pal);
         });
 
+    egui::TopBottomPanel::bottom("tab_bar_panel")
+        .exact_height(tab_bar::TAB_BAR_HEIGHT)
+        .frame(egui::Frame::new().fill(pal.ribbon_bg))
+        .show(ctx, |ui| {
+            tab_bar::draw_tab_bar(ui, app, &pal);
+        });
+
     popovers::draw_conditional_side_panel(ctx, app, &pal);
     charts::draw_charts_side_panel(ctx, app, &pal);
 
     egui::CentralPanel::default()
         .frame(egui::Frame::new().fill(pal.band_even))
-        .show(ctx, |ui| {
-            grid_widget::draw_grid(ui, app, &pal);
+        .show(ctx, |ui| match app.active_sheet_kind() {
+            nestor_core::SheetKind::Data => grid_widget::draw_grid(ui, app, &pal),
+            nestor_core::SheetKind::Dashboard | nestor_core::SheetKind::Custom(_) => {
+                tab_bar::draw_non_data_sheet_canvas(ui, app, &pal);
+            }
         });
 
     popovers::draw_popovers_and_dialogs(ctx, app, &pal);
@@ -387,6 +415,7 @@ fn main() -> eframe::Result<()> {
                 &cli_imp.doc_path,
                 &cli_imp.profile_name,
                 &cli_imp.source_path,
+                cli_imp.sheet_selector.as_deref(),
                 locale,
             ) {
                 Ok(msg) => {
@@ -438,7 +467,7 @@ fn main() -> eframe::Result<()> {
             skip_next = false;
             continue;
         }
-        if a == "--lang" || a == "--import-profile" || a == "--source" {
+        if a == "--lang" || a == "--import-profile" || a == "--source" || a == "--sheet" {
             skip_next = true;
             continue;
         }
@@ -516,6 +545,7 @@ struct CliImportArgs {
     profile_name: String,
     source_path: std::path::PathBuf,
     doc_path: std::path::PathBuf,
+    sheet_selector: Option<String>,
 }
 
 fn parse_cli_import_args(args: &[String], locale: Locale) -> Result<Option<CliImportArgs>, String> {
@@ -523,6 +553,7 @@ fn parse_cli_import_args(args: &[String], locale: Locale) -> Result<Option<CliIm
     let mut profile: Option<String> = None;
     let mut source: Option<std::path::PathBuf> = None;
     let mut doc: Option<std::path::PathBuf> = None;
+    let mut sheet_selector: Option<String> = None;
     let mut i = 1;
     while i < args.len() {
         let a = &args[i];
@@ -540,6 +571,14 @@ fn parse_cli_import_args(args: &[String], locale: Locale) -> Result<Option<CliIm
             source = Some(std::path::PathBuf::from(val));
         } else if let Some(val) = a.strip_prefix("--source=") {
             source = Some(std::path::PathBuf::from(val));
+        } else if a == "--sheet" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| "faltou o argumento de --sheet".to_string())?;
+            sheet_selector = Some(val.clone());
+        } else if let Some(val) = a.strip_prefix("--sheet=") {
+            sheet_selector = Some(val.to_string());
         } else if a == "--lang" {
             i += 1;
         } else if !a.starts_with('-') && doc.is_none() {
@@ -557,15 +596,17 @@ fn parse_cli_import_args(args: &[String], locale: Locale) -> Result<Option<CliIm
             profile_name,
             source_path,
             doc_path,
+            sheet_selector,
         })),
     }
 }
 
-/// Executa um perfil salvo de importação em lote sem interface gráfica (`I99`).
+/// Executa um perfil salvo de importação em lote sem interface gráfica (`I99`, `T32`).
 fn run_headless_import_profile(
     doc_path: &std::path::Path,
     profile_name: &str,
     source_path: &std::path::Path,
+    sheet_selector: Option<&str>,
     locale: Locale,
 ) -> Result<String, String> {
     use nestor_core::{Operation, UndoHistory};
@@ -584,14 +625,53 @@ fn run_headless_import_profile(
     let is_en = !locale.uses_decimal_comma();
     let _doc_lock = DocumentLock::acquire(doc_path).map_err(|e| e.to_string())?;
     let store = SqliteStore::new();
-    let (mut doc, view) = store.load(doc_path).map_err(|e| e.to_string())?;
-    let prof_rec = doc
+    let (mut wb, views) = store.load(doc_path).map_err(|e| e.to_string())?;
+    let prof_rec = wb
         .import_profiles
         .iter()
         .find(|p| p.name.eq_ignore_ascii_case(profile_name))
         .cloned()
         .ok_or_else(|| fmt2(&t.cli.profile_not_found, profile_name, doc_path.display()))?;
     let cfg = import_profile_json(&prof_rec.config_json).map_err(|e| e.to_string())?;
+
+    // Resolução da aba destino (`T32`): --sheet > prof_rec.sheet_id > cfg.target_sheet_uuid/name > ativa
+    let target_sheet_id = if let Some(sel) = sheet_selector {
+        let trimmed = sel.trim();
+        wb.sheets
+            .iter()
+            .find(|s| {
+                s.meta.name.eq_ignore_ascii_case(trimmed)
+                    || s.meta.id.0.to_string().eq_ignore_ascii_case(trimmed)
+            })
+            .map(|s| s.meta.id)
+            .ok_or_else(|| format!("aba '{trimmed}' não encontrada em {}", doc_path.display()))?
+    } else {
+        prof_rec
+            .sheet_id
+            .filter(|sid| wb.sheet(*sid).is_some())
+            .or_else(|| {
+                cfg.target_sheet_uuid.as_deref().and_then(|u| {
+                    wb.sheets
+                        .iter()
+                        .find(|s| s.meta.id.0.to_string().eq_ignore_ascii_case(u))
+                        .map(|s| s.meta.id)
+                })
+            })
+            .or_else(|| {
+                cfg.target_sheet_name.as_deref().and_then(|n| {
+                    wb.sheets
+                        .iter()
+                        .find(|s| s.meta.name.eq_ignore_ascii_case(n))
+                        .map(|s| s.meta.id)
+                })
+            })
+            .unwrap_or(wb.active_sheet_id)
+    };
+    let target_sheet_name = wb
+        .sheet(target_sheet_id)
+        .or_else(|| wb.sheets.first())
+        .map(|s| s.meta.name.clone())
+        .unwrap_or_default();
     let psrc = cfg
         .sources
         .first()
@@ -609,6 +689,13 @@ fn run_headless_import_profile(
         })
         .or_else(|| sources.first())
         .ok_or_else(|| t.cli.no_readable_sheet.clone())?;
+
+    let sheet_idx = wb.sheet_index(target_sheet_id).unwrap_or(0);
+    let doc = &mut wb
+        .sheets
+        .get_mut(sheet_idx)
+        .ok_or_else(|| t.cli.target_block_missing.clone())?
+        .doc;
 
     let target_td = doc
         .schema
@@ -634,9 +721,9 @@ fn run_headless_import_profile(
 
     let cancel = AtomicBool::new(false);
     let mut history = UndoHistory::new();
-    let summary =
+    let (summary, mut hist_entry) =
         if cfg.mode.eq_ignore_ascii_case("merge") || cfg.mode.eq_ignore_ascii_case("mesclar") {
-            let mut merge_cols = build_merge_column_configs(&doc, target_type, &prev.columns, None);
+            let mut merge_cols = build_merge_column_configs(doc, target_type, &prev.columns, None);
             for mc in &mut merge_cols {
                 if let Some(pc) = psrc
                     .columns
@@ -672,7 +759,7 @@ fn run_headless_import_profile(
                 })
                 .collect();
             if keys.is_empty() {
-                keys = suggest_merge_keys(&doc, target_type, &prev.columns);
+                keys = suggest_merge_keys(doc, target_type, &prev.columns);
             }
             if keys.is_empty() {
                 return Err(t.cli.merge_no_key.clone());
@@ -698,7 +785,7 @@ fn run_headless_import_profile(
                 columns: merge_cols,
             };
             let outcome = build_merge_import_plan(
-                &doc,
+                doc,
                 source_path,
                 &[spec],
                 cfg.error_policy,
@@ -711,36 +798,34 @@ fn run_headless_import_profile(
             if !outcome.operations.is_empty() {
                 history
                     .apply(
-                        &mut doc,
+                        doc,
                         Operation::Batch(outcome.operations),
                         &t.cli.op_cli_merge,
                     )
                     .map_err(|e| e.to_string())?;
             }
-            doc.import_history.insert(
-                0,
-                make_import_history_entry(
-                    source_path,
-                    "cli-mesclar",
-                    vec![target_block_name],
-                    outcome.inserted,
-                    outcome.updated,
-                    outcome.deleted,
-                    outcome.ignored,
-                    outcome.error_count,
-                    Some(prof_rec.name),
-                    None,
-                ),
+            let entry = make_import_history_entry(
+                source_path,
+                "cli-mesclar",
+                vec![target_block_name],
+                outcome.inserted,
+                outcome.updated,
+                outcome.deleted,
+                outcome.ignored,
+                outcome.error_count,
+                Some(prof_rec.name),
+                None,
             );
-            fmt3(
+            let msg = fmt3(
                 &t.cli.merged_summary,
                 profile_name,
                 outcome.inserted,
                 outcome.updated,
             )
-            .replace("{3}", &outcome.error_count.to_string())
+            .replace("{3}", &outcome.error_count.to_string());
+            (msg, entry)
         } else {
-            let mut mappings = build_append_mappings(&doc, target_type, &prev.columns);
+            let mut mappings = build_append_mappings(doc, target_type, &prev.columns);
             for m in &mut mappings {
                 if let Some(pc) = psrc
                     .columns
@@ -767,38 +852,39 @@ fn run_headless_import_profile(
                 is_en,
                 columns: mappings,
             };
-            let outcome = build_append_import_plan(&doc, source_path, &spec, &|_, _| {}, &cancel)
+            let outcome = build_append_import_plan(doc, source_path, &spec, &|_, _| {}, &cancel)
                 .map_err(|e| e.to_string())?;
             let inserted = outcome.inserted_record_ids.len();
             if !outcome.operations.is_empty() {
                 history
                     .apply(
-                        &mut doc,
+                        doc,
                         Operation::Batch(outcome.operations),
                         &t.cli.op_cli_append,
                     )
                     .map_err(|e| e.to_string())?;
             }
-            doc.import_history.insert(
+            let entry = make_import_history_entry(
+                source_path,
+                "cli-incrementar",
+                vec![target_block_name],
+                inserted,
                 0,
-                make_import_history_entry(
-                    source_path,
-                    "cli-incrementar",
-                    vec![target_block_name],
-                    inserted,
-                    0,
-                    0,
-                    0,
-                    outcome.error_cell_count,
-                    Some(prof_rec.name),
-                    None,
-                ),
+                0,
+                0,
+                outcome.error_cell_count,
+                Some(prof_rec.name),
+                None,
             );
-            fmt2(&t.cli.appended_summary, profile_name, inserted)
+            (fmt2(&t.cli.appended_summary, profile_name, inserted), entry)
         };
 
+    hist_entry.sheet_id = Some(target_sheet_id);
+    hist_entry.sheet_name = Some(target_sheet_name);
+    wb.import_history.insert(0, hist_entry);
+
     store
-        .save(doc_path, &doc, &view)
+        .save(doc_path, &wb, &views)
         .map_err(|e| e.to_string())?;
     Ok(summary)
 }
@@ -865,7 +951,7 @@ mod tests {
         let doc_path = std::env::temp_dir().join(format!("nestor_cli_{ts}.eda"));
         let xl_path = std::env::temp_dir().join(format!("nestor_cli_{ts}.xlsx"));
 
-        let (mut doc, _) = build_demo_document();
+        let (doc, _) = build_demo_document();
         let export_opts = ExcelExportOptions {
             export_uid_for_all_blocks: true,
             parent_key_fallback: ParentKeyFallback::Uid,
@@ -889,22 +975,24 @@ mod tests {
             .unwrap()
             .name
             .clone();
-        doc.import_profiles.push(ImportProfileRecord {
+        let mut wb = nestor_core::Workbook::from_single_document(doc, "Pedidos");
+        wb.import_profiles.push(ImportProfileRecord {
             id: "prof-cli".into(),
             name: "ReimportCli".into(),
             kind: "importacao".into(),
+            sheet_id: Some(wb.active_sheet_id),
             target_block: root_name,
             created_at: "unix:1".into(),
             updated_at: "unix:1".into(),
             format_version: 1,
             config_json: serde_json::to_string(&cfg).unwrap(),
         });
-        SqliteStore::new()
-            .save(&doc_path, &doc, &ViewState::new())
-            .unwrap();
+        let mut views = std::collections::HashMap::new();
+        views.insert(wb.active_sheet_id, ViewState::new());
+        SqliteStore::new().save(&doc_path, &wb, &views).unwrap();
 
-        let msg =
-            run_headless_import_profile(&doc_path, "reimportcli", &xl_path, Locale::En).unwrap();
+        let msg = run_headless_import_profile(&doc_path, "reimportcli", &xl_path, None, Locale::En)
+            .unwrap();
         assert!(msg.contains("Merged via profile"));
 
         let (reloaded, _) = SqliteStore::new().load(&doc_path).unwrap();
@@ -914,12 +1002,38 @@ mod tests {
         // Com trava ativa em doc_path, CLI deve falhar respeitando o DocumentLock
         let held_lock = nestor_store::DocumentLock::acquire(&doc_path).unwrap();
         let locked_res =
-            run_headless_import_profile(&doc_path, "reimportcli", &xl_path, Locale::En);
+            run_headless_import_profile(&doc_path, "reimportcli", &xl_path, None, Locale::En);
         assert!(
             locked_res.is_err(),
             "CLI deveria respeitar DocumentLock ativo"
         );
         held_lock.release();
+
+        // T32: CLI --sheet seleciona aba específica preservando as demais intactas
+        let parsed = parse_cli_import_args(
+            &[
+                "nestor".into(),
+                "--import-profile".into(),
+                "reimportcli".into(),
+                "--source".into(),
+                xl_path.display().to_string(),
+                "--sheet".into(),
+                "Pedidos".into(),
+                doc_path.display().to_string(),
+            ],
+            Locale::PtBr,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(parsed.sheet_selector.as_deref(), Some("Pedidos"));
+        let err_missing = run_headless_import_profile(
+            &doc_path,
+            "reimportcli",
+            &xl_path,
+            Some("AbaInexistente"),
+            Locale::PtBr,
+        );
+        assert!(err_missing.is_err());
 
         let _ = std::fs::remove_file(doc_path);
         let _ = std::fs::remove_file(xl_path);

@@ -73,6 +73,10 @@ macro_rules! define_id {
     };
 }
 
+define_id!(
+    SheetId,
+    "Identificador global estável de uma aba do documento (`.eda` v7)."
+);
 define_id!(TypeId, "Identificador global de um tipo de registro.");
 define_id!(
     FieldId,
@@ -98,6 +102,10 @@ define_id!(
 define_id!(
     ChartId,
     "Identificador global de um gráfico de bloco (ex.: Gantt de irmãos)."
+);
+define_id!(
+    WidgetId,
+    "Identificador global de um componente de dashboard vinculado a uma aba de dados."
 );
 
 /// Endereço canônico de uma célula na grade, independente de nome ou posição visual.

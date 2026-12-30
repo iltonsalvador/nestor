@@ -21,6 +21,7 @@ nestor-view.workspace = true
 nestor-layout.workspace = true
 nestor-store.workspace = true
 nestor-import-export.workspace = true
+nestor-dashboard.workspace = true
 
 egui.workspace = true
 eframe.workspace = true

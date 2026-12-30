@@ -157,6 +157,7 @@ pub struct ViewState {
     pub filters: HashMap<FieldId, ColumnFilter>,
     pub sorts: HashMap<TypeId, BlockSort>,
     pub aggregations: HashMap<FieldId, Vec<AggKind>>,
+    #[serde(skip)]
     pub column_widths: HashMap<FieldId, f32>,
     #[serde(default)]
     pub row_heights: HashMap<RecordId, i64>,
@@ -290,5 +291,65 @@ impl ViewState {
             }
         }
         hidden
+    }
+
+    /// Remapeia todos os identificadores deste `ViewState` para uma aba duplicada (`T12`).
+    #[must_use]
+    pub fn remap_cloned(&self, id_map: &nestor_core::SheetCloneIdMap, include_data: bool) -> Self {
+        let mut out = Self {
+            include_filtered_in_totals: self.include_filtered_in_totals,
+            ..Self::default()
+        };
+        for &fid in &self.collapsed_blocks {
+            if let Some(&nfid) = id_map.fields.get(&fid) {
+                out.collapsed_blocks.insert(nfid);
+            }
+        }
+        for &gid in &self.collapsed_column_groups {
+            if let Some(&ngid) = id_map.column_groups.get(&gid) {
+                out.collapsed_column_groups.insert(ngid);
+            }
+        }
+        for (fid, flt) in &self.filters {
+            if let Some(&nfid) = id_map.fields.get(fid) {
+                out.filters.insert(nfid, flt.clone());
+            }
+        }
+        for (tid, srt) in &self.sorts {
+            if let (Some(&ntid), Some(&nfid)) =
+                (id_map.types.get(tid), id_map.fields.get(&srt.field_id))
+            {
+                out.sorts.insert(
+                    ntid,
+                    BlockSort {
+                        field_id: nfid,
+                        direction: srt.direction,
+                    },
+                );
+            }
+        }
+        for (fid, aggs) in &self.aggregations {
+            if let Some(&nfid) = id_map.fields.get(fid) {
+                out.aggregations.insert(nfid, aggs.clone());
+            }
+        }
+        for (fid, &w) in &self.column_widths {
+            if let Some(&nfid) = id_map.fields.get(fid) {
+                out.column_widths.insert(nfid, w);
+            }
+        }
+        if include_data {
+            for (rid, &h) in &self.row_heights {
+                if let Some(&nrid) = id_map.records.get(rid) {
+                    out.row_heights.insert(nrid, h);
+                }
+            }
+            for rid in &self.hidden_records {
+                if let Some(&nrid) = id_map.records.get(rid) {
+                    out.hidden_records.insert(nrid);
+                }
+            }
+        }
+        out
     }
 }

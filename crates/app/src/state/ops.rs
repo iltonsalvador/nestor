@@ -569,6 +569,7 @@ impl EditorApp {
 
     fn capture_selection_to_clipboard(&mut self, op: crate::clipboard::ClipboardOpKind) {
         let Some(captured) = crate::clipboard::capture_selection(
+            self.active_sheet_id,
             &self.document,
             &self.view,
             &self.view_cache,
@@ -657,8 +658,18 @@ impl EditorApp {
         mode: crate::clipboard::PasteSpecialMode,
         skip_invalid: bool,
     ) {
+        let source_doc = match &source {
+            crate::clipboard::PasteSource::Internal(cb) => {
+                let src_sid = cb.source_sheet_id;
+                self.sheet_doc(src_sid).map(|d| (src_sid, d))
+            }
+            crate::clipboard::PasteSource::ExternalTsv(_) => None,
+        };
+        let target_sheet_id = self.active_sheet_id;
         let ctx = crate::clipboard::PasteContext {
+            target_sheet_id,
             doc: &self.document,
+            source_doc,
             view: &self.view,
             cache: &self.view_cache,
             layout: &self.layout,
@@ -668,14 +679,26 @@ impl EditorApp {
         match crate::clipboard::plan_paste(&ctx, &source, &selection, mode, skip_invalid) {
             crate::clipboard::PastePlanOutput::Ready {
                 operations,
+                source_cut_clear_ops,
                 summary,
             } => {
-                if !operations.is_empty() {
-                    let lbl = if summary.cut_cleared {
-                        self.t().clipboard.op_cut_paste.clone()
-                    } else {
-                        self.t().messages.op_paste_sel.clone()
-                    };
+                let lbl = if summary.cut_cleared {
+                    self.t().clipboard.op_cut_paste.clone()
+                } else {
+                    self.t().messages.op_paste_sel.clone()
+                };
+                if let Some((src_sid, src_ops)) = source_cut_clear_ops {
+                    let mut multi = Vec::new();
+                    if !operations.is_empty() {
+                        multi.push((target_sheet_id, Operation::Batch(operations)));
+                    }
+                    if !src_ops.is_empty() {
+                        multi.push((src_sid, Operation::Batch(src_ops)));
+                    }
+                    if !multi.is_empty() {
+                        self.apply_cross_sheet_ops(multi, target_sheet_id, &lbl);
+                    }
+                } else if !operations.is_empty() {
                     self.apply_op(Operation::Batch(operations), &lbl);
                 }
                 self.internal_clipboard = None;
@@ -773,6 +796,7 @@ impl EditorApp {
 
         if needs_async {
             self.quick_summary_generation = self.quick_summary_generation.wrapping_add(1);
+            let sheet_id = self.active_sheet_id;
             let generation = self.quick_summary_generation;
             let doc_revision = self.doc_revision;
             let doc_snap = std::sync::Arc::clone(&self.document);
@@ -800,6 +824,7 @@ impl EditorApp {
                     Some(&cancel_bg),
                 );
                 let _ = tx.send(computed.map(|quick_summary| BackgroundQuickSummaryResult {
+                    sheet_id,
                     generation,
                     doc_revision,
                     quick_summary,
@@ -1114,6 +1139,9 @@ impl EditorApp {
             || self.col_config_popover.is_some()
             || self.custom_format_popover.is_some()
             || self.cell_list_dropdown.is_some()
+            || self.tab_context_menu.is_some()
+            || self.tab_delete_confirm.is_some()
+            || self.tab_list_popover.is_some()
             || self.fx_browser.is_some()
             || self.formula_help.is_some()
             || self.dialog.is_some()
@@ -1131,6 +1159,9 @@ impl EditorApp {
         self.col_config_popover = None;
         self.custom_format_popover = None;
         self.cell_list_dropdown = None;
+        self.tab_context_menu = None;
+        self.tab_delete_confirm = None;
+        self.tab_list_popover = None;
         self.fx_browser = None;
         self.formula_help = None;
     }
@@ -1158,6 +1189,7 @@ impl EditorApp {
                             bytes,
                             preview,
                             skip_scalar_arrays: false,
+                            as_new_sheet: false,
                         });
                     }
                     Err(e) => self.error_banner = Some(self.format_ie_error(&e)),
@@ -1167,7 +1199,13 @@ impl EditorApp {
         }
     }
 
-    pub fn confirm_json_import(&mut self, path: PathBuf, bytes: Vec<u8>, skip_scalar_arrays: bool) {
+    pub fn confirm_json_import(
+        &mut self,
+        path: PathBuf,
+        bytes: Vec<u8>,
+        skip_scalar_arrays: bool,
+        as_new_sheet: bool,
+    ) {
         let t = self.t();
         let title = path
             .file_stem()
@@ -1178,21 +1216,24 @@ impl EditorApp {
             &bytes,
             MAX_IMPORT_BYTES,
             &JsonImportOptions {
-                title,
+                title: title.clone(),
                 root_type_name: t.schema_defaults.root_type_name.clone(),
                 skip_scalar_arrays,
                 locale: Some(self.locale),
             },
         ) {
             Ok((doc, report)) => {
-                self.release_current_lock();
-                self.document = std::sync::Arc::new(doc);
-                self.history.clear();
-                self.view = ViewState::new();
-                self.current_path = None;
-                self.sync_warning = None;
-                self.rebuild_view_and_layout();
-                self.select_first_cell();
+                if as_new_sheet {
+                    let lbl = self.t().tabs.op_import_new_sheet.clone();
+                    self.insert_imported_sheet(&title, doc, ViewState::new(), &lbl);
+                } else {
+                    self.release_current_lock();
+                    self.history.clear();
+                    self.current_path = None;
+                    self.doc_identity = None;
+                    self.sync_warning = None;
+                    self.replace_with_single_document(doc, ViewState::new());
+                }
                 self.status_message = fmt2(
                     &self.t().messages.json_imported,
                     report.imported_records,
@@ -1204,7 +1245,7 @@ impl EditorApp {
         }
     }
 
-    pub fn export_json_dialog(&mut self, only_visible: bool) {
+    pub fn export_json_dialog(&mut self, only_visible: bool, all_sheets: bool) {
         if let Some(mut path) = self
             .new_file_dialog()
             .set_file_name(format!("{}.json", self.document.title))
@@ -1216,12 +1257,19 @@ impl EditorApp {
             }
             self.session_state.record_dialog_path(&path);
             self.save_session_state();
-            let cache_ref = if only_visible {
-                Some(&self.view_cache)
+            let res = if all_sheets && self.sheets.len() > 1 {
+                let (wb, _) = self.snapshot_workbook_and_views();
+                let active_cache = only_visible.then_some((self.active_sheet_id, &self.view_cache));
+                nestor_import_export::export_workbook_json(&wb, active_cache)
             } else {
-                None
+                let cache_ref = if only_visible {
+                    Some(&self.view_cache)
+                } else {
+                    None
+                };
+                export_json(&self.document, cache_ref)
             };
-            match export_json(&self.document, cache_ref) {
+            match res {
                 Ok(text) => {
                     if let Err(e) = std::fs::write(&path, text) {
                         self.error_banner = Some(e.to_string());
@@ -1264,6 +1312,7 @@ impl EditorApp {
                             bytes,
                             preview,
                             delimiter,
+                            as_new_sheet: false,
                         });
                     }
                     Err(e) => self.error_banner = Some(self.format_ie_error(&e)),
@@ -1273,7 +1322,13 @@ impl EditorApp {
         }
     }
 
-    pub fn confirm_csv_import(&mut self, path: PathBuf, bytes: Vec<u8>, delimiter: char) {
+    pub fn confirm_csv_import(
+        &mut self,
+        path: PathBuf,
+        bytes: Vec<u8>,
+        delimiter: char,
+        as_new_sheet: bool,
+    ) {
         let t = self.t();
         let title = path
             .file_stem()
@@ -1291,14 +1346,17 @@ impl EditorApp {
         ) {
             Ok(rep) => {
                 let count = rep.rows_imported;
-                self.release_current_lock();
-                self.document = std::sync::Arc::new(rep.document);
-                self.history.clear();
-                self.view = ViewState::new();
-                self.current_path = None;
-                self.sync_warning = None;
-                self.rebuild_view_and_layout();
-                self.select_first_cell();
+                if as_new_sheet {
+                    let lbl = self.t().tabs.op_import_new_sheet.clone();
+                    self.insert_imported_sheet(&title, rep.document, ViewState::new(), &lbl);
+                } else {
+                    self.release_current_lock();
+                    self.history.clear();
+                    self.current_path = None;
+                    self.doc_identity = None;
+                    self.sync_warning = None;
+                    self.replace_with_single_document(rep.document, ViewState::new());
+                }
                 self.status_message = fmt1(&self.t().messages.csv_imported, count);
                 self.error_banner = None;
             }

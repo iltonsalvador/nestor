@@ -739,4 +739,78 @@ mod tests {
             &Value::Text("Externo Excel".into())
         );
     }
+
+    #[test]
+    fn cross_tab_copy_and_deferred_cut_single_undo_t25() {
+        let (mut app, ids) = demo_app();
+        let s1 = app.active_sheet_id;
+        let p0 = app.document.root_records[0];
+        let src = CellAddress::new(p0, ids.ped_cliente);
+        let original_text = app.document.cell_value(src).clone();
+
+        // Duplica a aba com dados para obter aba B com schema compatível
+        let s2 = app.duplicate_sheet(s1, true).unwrap();
+        let s2_root = app.document.root_records[0];
+        let s2_cliente_fid = app
+            .document
+            .schema
+            .type_def(app.document.schema.root_type)
+            .unwrap()
+            .fields
+            .iter()
+            .find(|f| f.name == "Cliente")
+            .unwrap()
+            .id;
+        let dst = CellAddress::new(s2_root, s2_cliente_fid);
+        app.apply_op(
+            Operation::Data(nestor_core::DataOp::SetCellValue {
+                address: dst,
+                value: Value::Text("Destino Inicial".into()),
+            }),
+            "set dst",
+        );
+
+        // 1) Recorte adiado na Aba A -> troca para Aba B -> Cola na Aba B
+        assert!(app.switch_to_sheet(s1));
+        app.view.selection = Some(Selection::Cell(src));
+        app.cut_selection();
+        assert_eq!(
+            app.internal_clipboard.as_ref().map(|c| c.source_sheet_id),
+            Some(s1)
+        );
+        // Origem ainda não foi limpa antes da colagem
+        assert_eq!(app.document.cell_value(src), &original_text);
+
+        assert!(app.switch_to_sheet(s2));
+        app.view.selection = Some(Selection::Cell(dst));
+        app.paste_from_clipboard();
+
+        // Destino recebeu valor e origem na Aba A foi limpa
+        assert_eq!(app.document.cell_value(dst), &original_text);
+        assert_eq!(app.sheet_doc(s1).unwrap().cell_value(src), &Value::Null);
+
+        // 2) Um único Undo global restaura a Aba A E desfaz a colagem na Aba B!
+        app.undo();
+        assert_eq!(
+            app.sheet_doc(s2).unwrap().cell_value(dst),
+            &Value::Text("Destino Inicial".into())
+        );
+        assert_eq!(app.sheet_doc(s1).unwrap().cell_value(src), &original_text);
+
+        // 3) Um único Redo global reaplica ambos
+        app.redo();
+        assert_eq!(app.sheet_doc(s2).unwrap().cell_value(dst), &original_text);
+        assert_eq!(app.sheet_doc(s1).unwrap().cell_value(src), &Value::Null);
+
+        // 4) Excluir a aba de origem limpa o recorte pendente
+        assert!(app.switch_to_sheet(s1));
+        app.view.selection = Some(Selection::Cell(src));
+        app.cut_selection();
+        assert!(app.internal_clipboard.is_some());
+        assert!(app.delete_sheet_irreversible(s1));
+        assert!(
+            app.internal_clipboard.is_none(),
+            "excluir a aba de origem deve cancelar recorte adiado pendente"
+        );
+    }
 }

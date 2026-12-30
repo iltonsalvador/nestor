@@ -562,11 +562,13 @@ pub(super) fn draw_mode_segmented_control(
     ui: &mut egui::Ui,
     mode: &mut ExcelImportMode,
     ex: &ExcelStrings,
+    new_sheet_label: &str,
     wt: &WizardTheme,
     pal: &Palette,
 ) {
     let options = [
         (ExcelImportMode::NewFile, ex.mode_new_file.as_str()),
+        (ExcelImportMode::NewSheet, new_sheet_label),
         (ExcelImportMode::AppendCurrent, ex.mode_append.as_str()),
         (ExcelImportMode::Merge, ex.mode_merge.as_str()),
     ];
@@ -1259,7 +1261,7 @@ pub(super) fn draw_root_source_card(
                 let row_resp = ui.horizontal(|ui| {
                     draw_source_mono_badge(ui, &badge, wt, pal);
                     ui.add_space(6.0);
-                    if wiz.mode == ExcelImportMode::NewFile {
+                    if wiz.mode.is_new_tree() {
                         wiz_inline_prefixed_text_edit(
                             ui,
                             ("xl_multi_root_name", spec_idx),
@@ -1389,7 +1391,7 @@ pub(super) fn draw_child_source_card(
                 let row1 = ui.horizontal(|ui| {
                     draw_source_mono_badge(ui, &badge, wt, pal);
                     ui.add_space(6.0);
-                    if wiz.mode == ExcelImportMode::NewFile {
+                    if wiz.mode.is_new_tree() {
                         wiz_inline_prefixed_text_edit(
                             ui,
                             ("xl_multi_name", spec_idx),

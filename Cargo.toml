@@ -9,11 +9,12 @@ members = [
     "crates/view",
     "crates/import_export",
     "crates/format",
+    "crates/dashboard",
     "crates/app",
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Nested Data Editor"
@@ -29,6 +30,7 @@ nestor-layout = { path = "crates/layout" }
 nestor-view = { path = "crates/view" }
 nestor-import-export = { path = "crates/import_export" }
 nestor-format = { path = "crates/format" }
+nestor-dashboard = { path = "crates/dashboard" }
 
 # Third-party dependencies shared across workspace
 egui = { version = "0.31", default-features = false }
@@ -49,8 +51,17 @@ rust_xlsxwriter = { version = "0.105", features = ["constant_memory"] }
 encoding_rs = "0.8"
 quick-xml = { version = "0.42", features = ["encoding"] }
 zip = { version = "9.1", default-features = false, features = ["deflate"] }
+httparse = "1.10"
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+getrandom = "0.4"
 
 [profile.release]
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+# `nestor-i18n` possui structs grandes de tradução carregadas uma única vez via `OnceLock`;
+# `opt-level = 1` evita explosão quadrática do LLVM `-O3` no `#[derive(Deserialize)]` sem
+# impacto mensurável em tempo de execução.
+[profile.release.package.nestor-i18n]
+opt-level = 1

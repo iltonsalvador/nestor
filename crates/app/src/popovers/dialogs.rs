@@ -430,6 +430,7 @@ pub(super) fn draw_active_dialog(ctx: &egui::Context, app: &mut EditorApp, pal: 
             bytes,
             preview,
             skip_scalar_arrays,
+            as_new_sheet,
         } => {
             let mut do_import = false;
             egui::Window::new(&t.dialogs.json_preview_title)
@@ -481,6 +482,7 @@ pub(super) fn draw_active_dialog(ctx: &egui::Context, app: &mut EditorApp, pal: 
                         ui.checkbox(skip_scalar_arrays, &t.dialogs.json_skip_scalar_arrays);
                     }
                     ui.separator();
+                    ui.checkbox(as_new_sheet, &t.tabs.dest_new_sheet);
                     ui.horizontal(|ui| {
                         if ui.button(&t.dialogs.import_btn).clicked() {
                             do_import = true;
@@ -492,7 +494,12 @@ pub(super) fn draw_active_dialog(ctx: &egui::Context, app: &mut EditorApp, pal: 
                     });
                 });
             if do_import {
-                app.confirm_json_import(path.clone(), bytes.clone(), *skip_scalar_arrays);
+                app.confirm_json_import(
+                    path.clone(),
+                    bytes.clone(),
+                    *skip_scalar_arrays,
+                    *as_new_sheet,
+                );
             }
         }
         ActiveDialog::CsvImportPreview {
@@ -500,6 +507,7 @@ pub(super) fn draw_active_dialog(ctx: &egui::Context, app: &mut EditorApp, pal: 
             bytes,
             preview,
             delimiter,
+            as_new_sheet,
         } => {
             let mut do_import = false;
             egui::Window::new(&t.dialogs.csv_preview_title)
@@ -523,6 +531,7 @@ pub(super) fn draw_active_dialog(ctx: &egui::Context, app: &mut EditorApp, pal: 
                         .map(|(h, k)| format!("{h} ({})", app.scalar_kind_label(*k)))
                         .collect();
                     ui.label(fmt1(&t.dialogs.csv_columns_label, cols.join(", ")));
+                    ui.checkbox(as_new_sheet, &t.tabs.dest_new_sheet);
                     ui.horizontal(|ui| {
                         if ui.button(&t.dialogs.import_btn).clicked() {
                             do_import = true;
@@ -534,7 +543,38 @@ pub(super) fn draw_active_dialog(ctx: &egui::Context, app: &mut EditorApp, pal: 
                     });
                 });
             if do_import {
-                app.confirm_csv_import(path.clone(), bytes.clone(), *delimiter);
+                app.confirm_csv_import(path.clone(), bytes.clone(), *delimiter, *as_new_sheet);
+            }
+        }
+        ActiveDialog::EdaImportSheetPick {
+            path,
+            sheets,
+            selected_sheet,
+            as_new_sheet,
+        } => {
+            let mut do_import = false;
+            egui::Window::new(&t.excel.imp_eda_blocks)
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.label(fmt1(&t.dialogs.file_label, path.display()));
+                    ui.label(&t.tabs.source_sheet_label);
+                    for (sid, sname) in sheets.iter() {
+                        ui.radio_value(selected_sheet, *sid, sname);
+                    }
+                    ui.separator();
+                    ui.checkbox(as_new_sheet, &t.tabs.dest_new_sheet);
+                    ui.horizontal(|ui| {
+                        if ui.button(&t.dialogs.import_btn).clicked() {
+                            do_import = true;
+                            keep = false;
+                        }
+                        if ui.button(&t.dialogs.cancel_btn).clicked() {
+                            keep = false;
+                        }
+                    });
+                });
+            if do_import {
+                app.confirm_eda_sheet_import(path.clone(), *selected_sheet, *as_new_sheet);
             }
         }
         ActiveDialog::CsvExportPick {
@@ -543,12 +583,19 @@ pub(super) fn draw_active_dialog(ctx: &egui::Context, app: &mut EditorApp, pal: 
             only_visible,
         } => {
             let mut do_export = false;
+            let show_sheet_prefix = app.sheets.len() > 1;
+            let sheet_prefix = app.active_sheet_name().to_string();
             egui::Window::new(&t.dialogs.csv_export_title)
                 .collapsible(false)
                 .show(ctx, |ui| {
                     ui.label(&t.dialogs.csv_export_desc);
                     for (tid, _) in app.document.schema.preorder_types() {
-                        let path_lbl = app.document.schema.block_path(tid).join(" › ");
+                        let block_path = app.document.schema.block_path(tid).join(" › ");
+                        let path_lbl = if show_sheet_prefix {
+                            format!("{sheet_prefix} › {block_path}")
+                        } else {
+                            block_path
+                        };
                         ui.radio_value(selected_type, tid, path_lbl);
                     }
                     ui.horizontal(|ui| {
@@ -621,11 +668,8 @@ pub(super) fn draw_active_dialog(ctx: &egui::Context, app: &mut EditorApp, pal: 
                     ui.label(&t.dialogs.recovery_prompt);
                     ui.horizontal(|ui| {
                         if ui.button(&t.dialogs.restore_btn).clicked() {
-                            if let Ok(Some((rdoc, rview))) = app.store.load_recovery(path) {
-                                app.document = std::sync::Arc::new(rdoc);
-                                app.view = rview;
-                                app.rebuild_view_and_layout();
-                                app.select_first_cell();
+                            if let Ok(Some((rwb, rviews))) = app.store.load_recovery(path) {
+                                app.install_workbook(rwb, rviews);
                                 app.status_message = t.messages.session_recovered.clone();
                             }
                             keep = false;
@@ -693,6 +737,186 @@ pub(super) fn draw_active_dialog(ctx: &egui::Context, app: &mut EditorApp, pal: 
                     });
                 });
         }
+        ActiveDialog::DashboardBrowserSettings {
+            detected,
+            custom_path,
+            custom_app_mode,
+        } => {
+            use nestor_dashboard::DashboardBrowserPref;
+            let mut open = true;
+            let mut changed = false;
+            let mut cur_pref = app.prefs.dashboard_browser.clone();
+            egui::Window::new(&t.dashboard.browser_dialog_title)
+                .id(egui::Id::new("dashboard_browser_settings_win"))
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(420.0)
+                .show(ctx, |ui| {
+                    ui.label(&t.dashboard.browser_dialog_desc);
+                    ui.add_space(6.0);
+
+                    let is_auto = matches!(cur_pref, DashboardBrowserPref::Auto);
+                    if ui.radio(is_auto, &t.dashboard.browser_opt_auto).clicked() {
+                        cur_pref = DashboardBrowserPref::Auto;
+                        changed = true;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.add_space(22.0);
+                        ui.label(
+                            egui::RichText::new(&t.dashboard.browser_opt_auto_hint)
+                                .size(pal.fonts.small)
+                                .color(pal.text_muted),
+                        );
+                    });
+
+                    let is_sys = matches!(cur_pref, DashboardBrowserPref::SystemDefault);
+                    if ui.radio(is_sys, &t.dashboard.browser_opt_system).clicked() {
+                        cur_pref = DashboardBrowserPref::SystemDefault;
+                        changed = true;
+                    }
+
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(&t.dashboard.browser_opt_detected_section)
+                            .size(pal.fonts.small)
+                            .strong()
+                            .color(pal.text_muted),
+                    );
+                    if detected.is_empty() {
+                        ui.label(
+                            egui::RichText::new(&t.dashboard.browser_opt_none_detected)
+                                .size(pal.fonts.small)
+                                .color(pal.text_muted),
+                        );
+                    } else {
+                        for b in detected.iter() {
+                            let selected = matches!(
+                                &cur_pref,
+                                DashboardBrowserPref::Detected { id } if id == &b.id
+                            );
+                            if ui.radio(selected, &b.display_name).clicked() {
+                                cur_pref = DashboardBrowserPref::Detected { id: b.id.clone() };
+                                changed = true;
+                            }
+                        }
+                    }
+
+                    ui.separator();
+                    let is_custom = matches!(cur_pref, DashboardBrowserPref::Custom { .. });
+                    if ui
+                        .radio(is_custom, &t.dashboard.browser_opt_custom)
+                        .clicked()
+                    {
+                        cur_pref = DashboardBrowserPref::Custom {
+                            path: std::path::PathBuf::from(custom_path.trim()),
+                            app_mode: *custom_app_mode,
+                        };
+                        changed = true;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.add_space(22.0);
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(custom_path)
+                                .desired_width(260.0)
+                                .hint_text(&t.dashboard.browser_custom_path_hint),
+                        );
+                        if resp.changed() && matches!(cur_pref, DashboardBrowserPref::Custom { .. })
+                        {
+                            cur_pref = DashboardBrowserPref::Custom {
+                                path: std::path::PathBuf::from(custom_path.trim()),
+                                app_mode: *custom_app_mode,
+                            };
+                            changed = true;
+                        }
+                        if ui.button(&t.dashboard.browser_custom_browse).clicked() {
+                            if let Some(picked) = app.new_file_dialog().pick_file() {
+                                *custom_path = picked.display().to_string();
+                                cur_pref = DashboardBrowserPref::Custom {
+                                    path: picked,
+                                    app_mode: *custom_app_mode,
+                                };
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_space(22.0);
+                        if ui
+                            .checkbox(custom_app_mode, &t.dashboard.browser_custom_app_mode)
+                            .changed()
+                            && matches!(cur_pref, DashboardBrowserPref::Custom { .. })
+                        {
+                            cur_pref = DashboardBrowserPref::Custom {
+                                path: std::path::PathBuf::from(custom_path.trim()),
+                                app_mode: *custom_app_mode,
+                            };
+                            changed = true;
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(&t.status_bar.close).clicked() {
+                            keep = false;
+                        }
+                    });
+                });
+            if changed {
+                app.prefs.dashboard_browser = cur_pref;
+                app.save_prefs();
+            }
+            if !open {
+                keep = false;
+            }
+        }
+        ActiveDialog::DashboardLaunchFallback {
+            url,
+            reason,
+            copied,
+        } => {
+            let mut stop_server = false;
+            egui::Window::new(&t.dashboard.fallback_title)
+                .id(egui::Id::new("dashboard_launch_fallback_win"))
+                .collapsible(false)
+                .resizable(false)
+                .default_width(480.0)
+                .show(ctx, |ui| {
+                    let desc = match reason {
+                        Some(detail) => fmt1(&t.dashboard.fallback_launch_desc, detail),
+                        None => t.dashboard.fallback_timeout_desc.clone(),
+                    };
+                    ui.label(desc);
+                    ui.add_space(6.0);
+                    let mut readonly_url = url.clone();
+                    ui.add(
+                        egui::TextEdit::singleline(&mut readonly_url)
+                            .desired_width(450.0)
+                            .interactive(true),
+                    );
+                    if *copied {
+                        ui.label(
+                            egui::RichText::new(&t.dashboard.fallback_copied_msg)
+                                .size(pal.fonts.small)
+                                .color(pal.accent),
+                        );
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if primary_green_button(ui, &t.dashboard.fallback_copy_btn, pal).clicked() {
+                            app.pending_os_clipboard_text = Some(url.clone());
+                            *copied = true;
+                        }
+                        if secondary_button(ui, &t.dashboard.fallback_stop_btn, pal).clicked() {
+                            stop_server = true;
+                            keep = false;
+                        }
+                    });
+                });
+            if stop_server {
+                app.close_dashboard_session();
+            }
+        }
     }
 
     let _ = (MAX_IMPORT_BYTES, RecordSubtree::new_empty);
@@ -752,7 +976,7 @@ pub(super) fn draw_import_history_window(ctx: &egui::Context, app: &mut EditorAp
                         ui.strong(&t.excel.history_col_deleted);
                         ui.strong(&t.excel.history_col_backup);
                         ui.end_row();
-                        for entry in &app.document.import_history {
+                        for entry in &app.workbook_import_history {
                             let mode_label = localized_import_history_mode(&entry.mode, &t.excel);
                             if !filter_q.is_empty()
                                 && !entry.source_file.to_lowercase().contains(&filter_q)
