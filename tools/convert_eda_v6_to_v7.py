@@ -866,8 +866,8 @@ def convert_v6_to_v7(
         dst.close()
         dst = None
 
-        # fsync antes do rename atômico
-        with open(tmp_path, "rb") as f_sync:
+        # fsync antes do rename atômico ("r+b" é necessário no Windows para FlushFileBuffers)
+        with open(tmp_path, "r+b") as f_sync:
             os.fsync(f_sync.fileno())
         os.replace(tmp_path, dst_path)
         tmp_path = None
